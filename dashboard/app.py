@@ -8,6 +8,7 @@ from decimal import Decimal
 from html import escape
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import streamlit as st
@@ -472,7 +473,20 @@ def welcome() -> None:
                 "or AI paper decisions. The SMA paper mode works with Alpaca keys alone. "
                 "OpenAI usage may incur charges."
             )
-    st.link_button("Give Beta Feedback", "https://lockean-design-003-feedback.pages.dev/", type="primary")
+    feedback_query = urlencode({
+        "title": "[Beta Feedback] ",
+        "body": (
+            "**Mode Tested:** (Zero-Key Demo / Backtest Sandbox / Live Alpaca Paper)\n\n"
+            "**What worked smoothly:**\n\n"
+            "**Where I got stuck or saw an issue:**\n\n"
+            "**Top feature or strategy request:**\n"
+        ),
+    })
+    st.link_button(
+        "Give Beta Feedback",
+        f"https://github.com/Djcezile/Lockean-lite/issues/new?{feedback_query}",
+        type="primary",
+    )
 
 
 def run_and_record_paper_cycle(config: BetaSessionConfig) -> None:

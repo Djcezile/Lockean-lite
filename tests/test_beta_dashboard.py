@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import streamlit as st
 from streamlit.testing.v1 import AppTest
@@ -27,8 +28,25 @@ def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatc
     monkeypatch.setenv("ALPACA_API_KEY", "shared-key")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "shared-secret")
 
+    feedback = Mock(wraps=st.link_button)
+    monkeypatch.setattr(st, "link_button", feedback)
     app = AppTest.from_file(str(APP)).run()
     assert not app.exception
+    label, url = feedback.call_args.args
+    assert label == "Give Beta Feedback"
+    parsed = urlsplit(url)
+    assert parsed.scheme == "https"
+    assert parsed.netloc == "github.com"
+    assert parsed.path == "/Djcezile/Lockean-lite/issues/new"
+    assert parse_qs(parsed.query) == {
+        "title": ["[Beta Feedback] "],
+        "body": [
+            "**Mode Tested:** (Zero-Key Demo / Backtest Sandbox / Live Alpaca Paper)\n\n"
+            "**What worked smoothly:**\n\n"
+            "**Where I got stuck or saw an issue:**\n\n"
+            "**Top feature or strategy request:**\n"
+        ],
+    }
     assert [tab.label for tab in app.tabs] == [
         "Live Control Room", "Strategy Backtest Sandbox", "Decision & Authority Log",
     ]
