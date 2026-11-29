@@ -1,4 +1,7 @@
 import os
+import shutil
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -101,3 +104,28 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert not app.exception
     assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
     assert "live_decisions" not in app.session_state
+
+
+def test_dashboard_import_prefers_checkout_to_an_older_install(tmp_path):
+    import_root = APP.parents[1] / "src"
+    legacy = tmp_path / "lockean_lite"
+    shutil.copytree(import_root / "lockean_lite", legacy, ignore=shutil.ignore_patterns("__pycache__"))
+    (legacy / "alpaca_credentials.py").write_text(
+        "class AlpacaCredentials: pass\n"
+        "def load_alpaca_credentials_from_environment(): pass\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tmp_path), str(import_root)))}
+
+    process = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import dashboard.app; "
+            "from lockean_lite.alpaca_credentials import PAPER_ALPACA_URL, PaperEndpointError; "
+            "assert PAPER_ALPACA_URL == 'https://paper-api.alpaca.markets'; "
+            "assert issubclass(PaperEndpointError, ValueError)",
+        ],
+        cwd=APP.parents[1], env=env, capture_output=True, text=True, timeout=30,
+    )
+
+    assert process.returncode == 0, process.stderr

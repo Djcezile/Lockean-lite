@@ -13,9 +13,12 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+SRC = str(ROOT / "src")
+# Keep backend imports on the checked-out release even if PYTHONPATH already
+# lists src after an older installed copy of Lockean Lite.
+if SRC in sys.path:
+    sys.path.remove(SRC)
+sys.path.insert(0, SRC)
 
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.trading.enums import QueryOrderStatus
