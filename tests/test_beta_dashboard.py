@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from lockean_lite.decision_report import BetaCycleReport
@@ -31,7 +32,7 @@ def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatc
     assert [tab.label for tab in app.tabs] == [
         "Live Control Room", "Strategy Backtest Sandbox", "Decision & Authority Log",
     ]
-    assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+    assert control(app.button, "Execute 1 Automated SPY Cycle (Paper)").disabled
 
     control(app.button, "Run Historical Backtest").click().run()
     assert not app.exception
@@ -60,6 +61,8 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
     monkeypatch.setenv("ALPACA_API_KEY", "shared-key")
+    status = Mock(wraps=st.status)
+    monkeypatch.setattr(st, "status", status)
 
     app = AppTest.from_file(str(APP)).run()
     app.text_input(key="paper_key").set_value("tester-key")
@@ -73,9 +76,10 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert app.success[0].value == "Paper connection verified"
     assert factory.call_args.args == ("tester-key", "tester-secret")
 
-    control(app.button, "Run 1 Decision Cycle (SPY)").click().run()
+    control(app.button, "Execute 1 Automated SPY Cycle (Paper)").click().run()
     assert not app.exception
     cycle.assert_called_once()
+    status.assert_called_once_with("Executing automated SPY decision cycle...", expanded=True)
     config, = cycle.call_args.args
     assert (config.alpaca_key, config.alpaca_secret, config.openai_key) == (
         "tester-key", "tester-secret", "",
@@ -92,28 +96,28 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
 
     control(app.selectbox, "Decision Signal Mode").select("ai_provider").run()
     assert not app.exception
-    assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+    assert control(app.button, "Execute 1 Automated SPY Cycle (Paper)").disabled
     app.text_input(key="ai_key").set_value("tester-openai").run()
-    assert not control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+    assert not control(app.button, "Execute 1 Automated SPY Cycle (Paper)").disabled
 
     cycle.return_value = BetaCycleReport(
         "SUBMISSION_UNCONFIRMED", "paper_submission_unconfirmed",
         "Check paper orders before retrying.",
     )
-    control(app.button, "Run 1 Decision Cycle (SPY)").click().run()
+    control(app.button, "Execute 1 Automated SPY Cycle (Paper)").click().run()
     assert not app.exception
-    assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+    assert control(app.button, "Execute 1 Automated SPY Cycle (Paper)").disabled
     assert any("SUBMISSION_UNCONFIRMED" in warning.value for warning in app.warning)
     config, = cycle.call_args.args
     assert (config.signal_mode, config.openai_key) == ("ai_provider", "tester-openai")
 
     other_session = AppTest.from_file(str(APP)).run()
     assert other_session.text_input(key="paper_key").value == ""
-    assert control(other_session.button, "Run 1 Decision Cycle (SPY)").disabled
+    assert control(other_session.button, "Execute 1 Automated SPY Cycle (Paper)").disabled
 
     app.text_input(key="paper_key").set_value("new-account").run()
     assert not app.exception
-    assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+    assert control(app.button, "Execute 1 Automated SPY Cycle (Paper)").disabled
     assert "live_decisions" not in app.session_state
 
 
@@ -188,5 +192,5 @@ def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
 
     assert not app.exception
     assert any("backend is updating" in notice.value for notice in app.warning)
-    assert not any(button.label == "Run 1 Decision Cycle (SPY)" for button in app.button)
+    assert not any(button.label == "Execute 1 Automated SPY Cycle (Paper)" for button in app.button)
     cycle.assert_not_called()

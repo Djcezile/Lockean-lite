@@ -477,7 +477,12 @@ def welcome() -> None:
 
 def run_and_record_paper_cycle(config: BetaSessionConfig) -> None:
     cancel_queued_cycle()
-    with st.spinner("Evaluating one SPY paper cycle…"):
+    with st.status("Executing automated SPY decision cycle...", expanded=True):
+        st.caption("The cycle follows these stages in order and can stop early at a safety check.")
+        st.text("1. Fetching live market evidence & paper account state")
+        st.text("2. Generating signal proposal")
+        st.text("3. Verifying Lockean Authority & risk caps")
+        st.text("4. Routing to Alpaca Paper Execution Gateway")
         try:
             report = run_single_beta_cycle(config)
         except Exception:
@@ -539,7 +544,11 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
 
     needs_openai = mode == "ai_provider" and not config.openai_key
     blocked = not connected or needs_openai or st.session_state.get("paper_reconciliation_required", False)
-    if st.button("Run 1 Decision Cycle (SPY)", type="primary", disabled=blocked):
+    st.caption(
+        "Runs one complete autonomous loop: Live SPY Market Data → Signal Proposal → "
+        "Lockean Authority & Risk Check → Alpaca Paper Order Submission (if approved)."
+    )
+    if st.button("Execute 1 Automated SPY Cycle (Paper)", type="primary", disabled=blocked):
         run_and_record_paper_cycle(config)
 
     if st.session_state.get("live_decisions"):
