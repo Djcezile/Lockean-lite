@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -281,7 +281,7 @@ def live_control_room(config: BetaSessionConfig) -> None:
             )
         st.dataframe(
             position_rows,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
     else:
@@ -289,7 +289,7 @@ def live_control_room(config: BetaSessionConfig) -> None:
 
     st.markdown('<div class="section">RECENT ALPACA BROKER ORDERS</div>', unsafe_allow_html=True)
     if rows:
-        st.dataframe(rows, use_container_width=True, hide_index=True)
+        st.dataframe(rows, width="stretch", hide_index=True)
     else:
         st.caption("No recent paper orders.")
 
@@ -520,6 +520,11 @@ def open_decision_log() -> None:
 
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
+    # A Cloud source refresh can briefly leave an older backend in memory.
+    if not any(item.name == "signal_mode" and item.init for item in fields(config)):
+        cancel_queued_cycle()
+        st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
+        return
     connected = st.session_state.get("paper_connection") == "verified"
     mode = st.selectbox(
         "Decision Signal Mode", tuple(LIVE_SIGNAL_LABELS),

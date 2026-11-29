@@ -90,6 +90,12 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert not app.exception
     assert app.session_state["dashboard_tab"] == "Decision & Authority Log"
 
+    control(app.selectbox, "Decision Signal Mode").select("ai_provider").run()
+    assert not app.exception
+    assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+    app.text_input(key="ai_key").set_value("tester-openai").run()
+    assert not control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+
     cycle.return_value = BetaCycleReport(
         "SUBMISSION_UNCONFIRMED", "paper_submission_unconfirmed",
         "Check paper orders before retrying.",
@@ -98,6 +104,8 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert not app.exception
     assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
     assert any("SUBMISSION_UNCONFIRMED" in warning.value for warning in app.warning)
+    config, = cycle.call_args.args
+    assert (config.signal_mode, config.openai_key) == ("ai_provider", "tester-openai")
 
     other_session = AppTest.from_file(str(APP)).run()
     assert other_session.text_input(key="paper_key").value == ""
@@ -161,4 +169,24 @@ def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monke
     control(app.button, "Cancel Queued Cycle").click().run()
     assert not app.exception
     assert "queued_paper_cycle" not in app.session_state
+    cycle.assert_not_called()
+
+def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
+    from dataclasses import field, fields, make_dataclass
+    from lockean_lite.beta_session import BetaSessionConfig
+
+    legacy_config = make_dataclass("LegacyBetaSessionConfig", [
+        (item.name, item.type, field(default=item.default))
+        for item in fields(BetaSessionConfig)
+        if item.name != "signal_mode"
+    ])
+    cycle = Mock()
+    monkeypatch.setattr("lockean_lite.beta_session.BetaSessionConfig", legacy_config)
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+
+    app = AppTest.from_file(str(APP)).run()
+
+    assert not app.exception
+    assert any("backend is updating" in notice.value for notice in app.warning)
+    assert not any(button.label == "Run 1 Decision Cycle (SPY)" for button in app.button)
     cycle.assert_not_called()
