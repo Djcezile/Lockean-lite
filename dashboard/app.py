@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-import os
+from contextlib import contextmanager
+from dataclasses import asdict
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from html import escape
 from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
@@ -14,37 +17,38 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-# Streamlit Cloud stores secrets outside the repository. Bridge only the two
-# paper-account credentials into the environment expected by Lockean's client
-# factory. The client factory itself always creates TradingClient(..., paper=True).
-for _name in ("ALPACA_API_KEY", "ALPACA_SECRET_KEY"):
-    if not os.getenv(_name):
-        try:
-            if _name in st.secrets:
-                os.environ[_name] = str(st.secrets[_name])
-        except Exception:
-            pass
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.trading.enums import QueryOrderStatus
+from alpaca.trading.requests import GetOrdersRequest
+from requests.exceptions import Timeout
 
-from alpaca.trading.enums import QueryOrderStatus  # noqa: E402
-from alpaca.trading.requests import GetOrdersRequest  # noqa: E402
-
-from lockean_lite.alpaca_client_factory import (  # noqa: E402
-    create_paper_trading_client_from_environment,
+from lockean_lite.alpaca_client_factory import create_paper_trading_client
+from lockean_lite.backtest_runner import BacktestConfig, run_historical_backtest
+from lockean_lite.beta_session import (
+    BetaSessionConfig,
+    configure_beta_alpaca_timeouts,
+    run_single_beta_cycle,
 )
-from lockean_lite.paper_portfolio_snapshot import (  # noqa: E402
-    COMPETITION_STARTING_EQUITY,
+from lockean_lite.decision_report import BetaCycleReport
+from lockean_lite.paper_portfolio_snapshot import (
+    create_paper_portfolio_snapshot,
     read_live_paper_portfolio_snapshot,
 )
 
-MAX_MANAGED_SPREADS = 5
-MAXIMUM_ALLOWED_LOSS = Decimal("150.00")
-MAXIMUM_DAILY_LOSS = Decimal("750.00")
+
+NEW_YORK = ZoneInfo("America/New_York")
+SAMPLE_BARS = Path(__file__).with_name("sample_spy_bars.csv")
+SAMPLE_START = date(2024, 1, 2)
+SAMPLE_END = date(2024, 6, 28)
+PROTECTED_START = date(2026, 10, 20)
+PROTECTED_END = date(2026, 12, 31)
+
 
 st.set_page_config(
     page_title="Lockean Lite | Alpaca Paper Control Room",
     page_icon="🔐",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",
 )
 
 INK = "#f4f8fb"
@@ -137,7 +141,7 @@ def order_rows(client) -> list[dict[str, str]]:
     for order in orders:
         created = getattr(order, "created_at", None)
         created_text = (
-            created.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            created.astimezone(NEW_YORK).strftime("%Y-%m-%d %H:%M:%S")
             if created is not None
             else "—"
         )
@@ -164,66 +168,64 @@ def order_rows(client) -> list[dict[str, str]]:
     return rows
 
 
-@st.fragment(run_every="15s")
-def live_control_room() -> None:
-    try:
-        client = create_paper_trading_client_from_environment()
-        snapshot = read_live_paper_portfolio_snapshot(
-            trading_client=client,
-            starting_equity=COMPETITION_STARTING_EQUITY,
-        )
-        clock = client.get_clock()
-    except Exception as exc:
-        st.error(
-            "Unable to read the linked Alpaca paper account. Configure "
-            "ALPACA_API_KEY and ALPACA_SECRET_KEY in Streamlit secrets."
-        )
-        st.caption(f"Read-only telemetry error: {type(exc).__name__}")
-        return
-
-    market_colour = GREEN if clock.is_open else AMBER
-    market_text = "MARKET OPEN" if clock.is_open else "MARKET CLOSED"
+def live_control_room(config: BetaSessionConfig) -> None:
+    telemetry = st.session_state.get("paper_telemetry")
+    if telemetry is None:
+        snapshot = demo_snapshot()
+        clock = None
+        rows = []
+        refreshed = None
+    else:
+        snapshot, clock, rows, refreshed = telemetry
+    market_colour = GREEN if clock and clock.is_open else AMBER
+    market_text = ("MARKET OPEN" if clock.is_open else "MARKET CLOSED") if clock else "DEMO"
+    source = "ALPACA PAPER • ACCOUNT TELEMETRY" if clock else "PAPER ACCOUNT • SYNTHETIC DEMO"
+    description = (
+        "View your paper account and trigger a single SPY decision."
+        if clock else "Explore a sample paper account or connect your own in the sidebar."
+    )
 
     st.markdown(
         f"""
         <div class="hero">
-          <div class="eyebrow">ALPACA PAPER • LIVE READ-ONLY TELEMETRY</div>
+          <div class="eyebrow">{source}</div>
           <h1>Lockean Lite Control Room</h1>
-          <p>Same Alpaca paper account the autonomous agent trades. This dashboard cannot authorize or submit orders.</p>
+          <p>{description}</p>
           <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
             <span class="pill"><span class="dot" style="background:{market_colour}"></span>{market_text}</span>
             <span class="pill"><span class="dot" style="background:{GREEN}"></span>ACCOUNT {escape(snapshot.status)}</span>
-            <span class="pill"><span class="dot" style="background:{CYAN}"></span>AUTO REFRESH 15s</span>
           </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
+    render_cycle_action(config)
+
     cols = st.columns(4)
     cards = [
         (
             "Current Equity",
             money(snapshot.equity),
-            f"Starting equity {money(snapshot.starting_equity)}",
+            f"Reference equity {money(snapshot.starting_equity)}",
             INK,
         ),
         (
             "Total P&L",
             money(snapshot.total_pl, signed=True),
-            "Directly derived from Alpaca account equity",
+            "Compared with reference equity",
             pnl_colour(snapshot.total_pl),
         ),
         (
             "Day P&L",
             money(snapshot.day_pl, signed=True),
-            f"vs. Alpaca last equity {money(snapshot.last_equity)}",
+            f"vs. previous equity {money(snapshot.last_equity)}",
             pnl_colour(snapshot.day_pl),
         ),
         (
             "Unrealized P&L",
             money(snapshot.unrealized_pl, signed=True),
-            "Sum of live Alpaca positions",
+            "Sum of open positions",
             pnl_colour(snapshot.unrealized_pl),
         ),
     ]
@@ -233,17 +235,17 @@ def live_control_room() -> None:
 
     cols = st.columns(4)
     cards = [
-        ("Cash", money(snapshot.cash), "Alpaca paper cash", INK),
+        ("Cash", money(snapshot.cash), "Paper account cash", INK),
         ("Buying Power", money(snapshot.buying_power), "Paper account buying power", INK),
         (
             "Options Buying Power",
             money(snapshot.options_buying_power),
-            "Available from Alpaca",
+            "Available for options",
             INK,
         ),
         (
             "Managed Spreads",
-            f"{snapshot.managed_spreads} / {MAX_MANAGED_SPREADS}",
+            f"{snapshot.managed_spreads} / {config.max_position_cap}",
             f"{len(snapshot.positions)} open option legs",
             BLUE,
         ),
@@ -273,14 +275,13 @@ def live_control_room() -> None:
             hide_index=True,
         )
     else:
-        st.info("No open Alpaca paper positions.")
+        st.info("No open paper positions.")
 
     st.markdown('<div class="section">RECENT ALPACA BROKER ORDERS</div>', unsafe_allow_html=True)
-    rows = order_rows(client)
     if rows:
         st.dataframe(rows, use_container_width=True, hide_index=True)
     else:
-        st.caption("No recent orders returned by Alpaca.")
+        st.caption("No recent paper orders.")
 
     st.markdown('<div class="section">LOCKEAN SESSION CONTROLS</div>', unsafe_allow_html=True)
     c1, c2, c3, c4 = st.columns(4)
@@ -288,7 +289,7 @@ def live_control_room() -> None:
         st.markdown(
             tile(
                 "Position Cap",
-                f"{MAX_MANAGED_SPREADS} spreads",
+                f"{config.max_position_cap} spreads",
                 "New entries halt at the cap",
                 BLUE,
             ),
@@ -298,7 +299,7 @@ def live_control_room() -> None:
         st.markdown(
             tile(
                 "Per-Proposal Max Loss",
-                money(MAXIMUM_ALLOWED_LOSS),
+                money(config.maximum_allowed_loss),
                 "Enforced by Lockean Authority",
                 GREEN,
             ),
@@ -308,22 +309,23 @@ def live_control_room() -> None:
         st.markdown(
             tile(
                 "Daily Loss Halt",
-                "-" + money(MAXIMUM_DAILY_LOSS),
+                "-" + money(config.daily_loss_halt),
                 "Blocks additional entries",
                 RED,
             ),
             unsafe_allow_html=True,
         )
     with c4:
-        next_event = (
-            f"Closes {clock.next_close.astimezone().strftime('%H:%M %Z')}"
-            if clock.is_open
-            else f"Opens {clock.next_open.astimezone().strftime('%m/%d %H:%M %Z')}"
-        )
+        next_event = "Connect a paper account for market hours"
+        if clock:
+            if clock.is_open:
+                next_event = f"Closes {clock.next_close.astimezone(NEW_YORK):%H:%M %Z}"
+            else:
+                next_event = f"Opens {clock.next_open.astimezone(NEW_YORK):%m/%d %H:%M %Z}"
         st.markdown(
             tile(
                 "Alpaca Clock",
-                "OPEN" if clock.is_open else "CLOSED",
+                market_text,
                 next_event,
                 market_colour,
             ),
@@ -339,15 +341,296 @@ def live_control_room() -> None:
           <span style="color:{CYAN};font-weight:700;">Execution Gateway</span> — broker access only &nbsp;→&nbsp;
           <span style="color:#c79cff;font-weight:700;">Alpaca Paper</span>
           <div style="color:{MUTED};font-size:.78rem;margin-top:8px;">
-            Dashboard is read-only. It never imports the autonomous loop, mints receipts, or submits orders.
+            The dashboard starts a cycle. Authority approves eligible proposals and the gateway submits paper orders.
           </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    refreshed = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-    st.caption(f"Last Alpaca telemetry refresh: {refreshed}")
+    if refreshed:
+        st.caption(f"Paper telemetry as of {refreshed:%Y-%m-%d %H:%M:%S %Z}")
 
 
-live_control_room()
+@contextmanager
+def paper_client(config: BetaSessionConfig):
+    client = create_paper_trading_client(config.alpaca_key, config.alpaca_secret)
+    try:
+        configure_beta_alpaca_timeouts(client)
+        yield client
+    finally:
+        client._session.close()
+
+
+def demo_snapshot():
+    account = SimpleNamespace(
+        status="DEMO", currency="USD", equity="100480", last_equity="100300",
+        cash="100480", buying_power="100480", options_buying_power="100480",
+    )
+    return create_paper_portfolio_snapshot(account=account, positions=())
+
+
+def clear_paper_session() -> None:
+    for name in ("paper_connection", "paper_telemetry", "live_decisions", "backtest_result"):
+        st.session_state.pop(name, None)
+
+
+def refresh_paper_connection(config: BetaSessionConfig) -> None:
+    st.session_state.pop("paper_telemetry", None)
+    st.session_state.paper_connection = "checking"
+    try:
+        with paper_client(config) as client:
+            if client.get_account().id is None:
+                raise ValueError("missing paper account id")
+            st.session_state.paper_connection = "verified"
+            snapshot = read_live_paper_portfolio_snapshot(trading_client=client)
+            clock = client.get_clock()
+            st.session_state.paper_telemetry = (
+                snapshot, clock, order_rows(client), datetime.now(NEW_YORK),
+            )
+    except Exception:
+        if st.session_state.get("paper_connection") != "verified":
+            st.session_state.paper_connection = "failed"
+
+
+def sidebar_controls() -> BetaSessionConfig:
+    with st.sidebar:
+        st.header("Paper Account")
+        key = st.text_input(
+            "Alpaca Paper API Key", type="password", key="paper_key",
+            on_change=clear_paper_session,
+        )
+        secret = st.text_input(
+            "Alpaca Paper Secret Key", type="password", key="paper_secret",
+            on_change=clear_paper_session,
+        )
+        openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key")
+        st.subheader("Risk Limits")
+        position_cap = st.slider("Position Cap", 1, 5, 5)
+        proposal_loss = st.slider("Per-Proposal Max Loss", 25, 150, 150, step=5, format="$%d")
+        daily_loss = st.slider("Daily Loss Halt", 50, 750, 750, step=25, format="$%d")
+        config = BetaSessionConfig(
+            alpaca_key=key.strip(),
+            alpaca_secret=secret.strip(),
+            openai_key=openai_key.strip(),
+            max_position_cap=position_cap,
+            maximum_allowed_loss=Decimal(proposal_loss),
+            daily_loss_halt=Decimal(daily_loss),
+        )
+        if st.button("Test Paper Connection", disabled=not (key.strip() and secret.strip())):
+            with st.spinner("Checking Alpaca Paper…"):
+                refresh_paper_connection(config)
+
+        connection = st.session_state.get("paper_connection")
+        if connection == "verified":
+            st.success("Paper connection verified")
+            if "paper_telemetry" not in st.session_state:
+                st.warning("Account telemetry is unavailable. Showing the demo snapshot.")
+        elif connection == "failed":
+            st.error("Paper connection failed. Check your paper keys and try again.")
+        elif key or secret:
+            st.info("Enter both paper keys and test the connection.")
+        else:
+            st.info("Demo mode · no keys needed")
+    return config
+
+
+def welcome() -> None:
+    with st.expander("Welcome & 2-Minute Setup Guide", expanded=True):
+        demo, paper = st.columns(2)
+        with demo:
+            st.markdown("**Option A · Instant Test Drive**")
+            st.write("View sample account telemetry or run an SMA backtest on built-in synthetic SPY bars. No keys required.")
+        with paper:
+            st.markdown("**Option B · Full Paper Trading**")
+            st.markdown(
+                "1. [Create a free Alpaca account](https://app.alpaca.markets/signup) "
+                "and switch to **Paper Trading**. Your paper account uses free virtual money.\n"
+                "2. Open **API Keys**, choose **Generate New Key**, and copy the Key ID and Secret.\n"
+                "3. Paste both into the sidebar and select **Test Paper Connection**. "
+                "[Add an OpenAI key](https://platform.openai.com/api-keys) for AI backtests "
+                "or to enable paper decision cycles. OpenAI usage may incur charges."
+            )
+    st.link_button("Give Beta Feedback", "https://lockean-design-003-feedback.pages.dev/", type="primary")
+
+
+def render_cycle_action(config: BetaSessionConfig) -> None:
+    connected = st.session_state.get("paper_connection") == "verified"
+    if st.session_state.get("paper_reconciliation_required"):
+        st.warning("The previous order outcome is unconfirmed. Check your Alpaca paper orders before continuing.")
+        if st.button("I checked my paper orders"):
+            st.session_state.paper_reconciliation_required = False
+            st.rerun()
+
+    clicked = st.button(
+        "Run 1 Decision Cycle (SPY)",
+        type="primary",
+        disabled=(
+            not connected or not config.openai_key
+            or st.session_state.get("paper_reconciliation_required", False)
+        ),
+    )
+    if connected and not config.openai_key:
+        st.caption("Add an OpenAI API key to enable a paper decision cycle.")
+    if clicked:
+        with st.spinner("Evaluating one SPY paper cycle…"):
+            try:
+                report = run_single_beta_cycle(config)
+            except Exception:
+                report = BetaCycleReport(
+                    "SUBMISSION_UNCONFIRMED", "cycle_interrupted",
+                    "The cycle was interrupted. Check Alpaca paper orders before retrying.",
+                )
+        records = st.session_state.get("live_decisions", ())
+        st.session_state.live_decisions = (*records[-19:], (datetime.now(NEW_YORK), report))
+        if report.status == "SUBMISSION_UNCONFIRMED":
+            st.session_state.paper_reconciliation_required = True
+        if report.status == "SUBMITTED":
+            refresh_paper_connection(config)
+        st.rerun()
+
+    if st.session_state.get("live_decisions"):
+        _, last = st.session_state.live_decisions[-1]
+        if last.status == "SUBMITTED":
+            st.success(f"EXECUTED · {last.message} Fill status is in Recent Broker Orders.")
+        elif last.status == "SUBMISSION_UNCONFIRMED":
+            st.warning(f"SUBMISSION_UNCONFIRMED · {last.message}")
+        else:
+            st.info(f"HOLD · {last.message}")
+    if connected and st.button("Refresh Paper Telemetry"):
+        refresh_paper_connection(config)
+        st.rerun()
+
+
+def backtest_sandbox(config: BetaSessionConfig) -> None:
+    connected = st.session_state.get("paper_connection") == "verified"
+    source_options = ["Built-in SPY sample"]
+    if connected:
+        source_options.append("Alpaca IEX")
+    source = st.radio("Data Source", source_options, horizontal=True)
+    sample = source == "Built-in SPY sample"
+    today = datetime.now(NEW_YORK).date()
+    latest = today - timedelta(days=1)
+    ticker = st.text_input("Ticker", value="SPY", disabled=sample, key=f"ticker_{sample}")
+    dates = st.columns(2)
+    start = dates[0].date_input(
+        "Start Date", SAMPLE_START, max_value=SAMPLE_END if sample else latest,
+        min_value=SAMPLE_START if sample else date(2016, 1, 1), key=f"start_{sample}",
+    )
+    end = dates[1].date_input(
+        "End Date", SAMPLE_END, max_value=SAMPLE_END if sample else latest,
+        min_value=SAMPLE_START if sample else date(2016, 1, 1), key=f"end_{sample}",
+    )
+    cash, slippage, fees = st.columns(3)
+    initial = cash.number_input("Initial Cash ($)", min_value=100.0, value=10000.0, step=100.0)
+    slip = slippage.number_input("Slippage (bps)", min_value=0.0, max_value=999.0, value=5.0)
+    fee = fees.number_input("Fee per Order ($)", min_value=0.0, value=0.0, step=0.25)
+    mode = st.selectbox(
+        "Signal Mode", ("baseline_rule", "ai_provider"),
+        format_func=lambda value: (
+            "Baseline rule · SMA" if value == "baseline_rule" else "AI provider · OpenAI"
+        ),
+    )
+    if mode == "ai_provider" and not config.openai_key:
+        st.caption("Add an OpenAI API key in the sidebar to run AI backtests.")
+
+    if st.button(
+        "Run Historical Backtest", type="primary",
+        disabled=mode == "ai_provider" and not config.openai_key,
+    ):
+        st.session_state.pop("backtest_result", None)
+        if start > end:
+            st.error("Start Date must be on or before End Date.")
+            return
+        if not sample and start <= PROTECTED_END and end >= PROTECTED_START:
+            st.error("Choose dates outside the protected research window from Oct 20 to Dec 31, 2026.")
+            return
+        run_config = BacktestConfig(
+            initial_cash=Decimal(str(initial)),
+            slippage_bps=Decimal(str(slip)),
+            fee_per_order=Decimal(str(fee)),
+        )
+        args = {
+            "start": datetime.combine(start, time.min, tzinfo=NEW_YORK),
+            "end": datetime.combine(end, time.max, tzinfo=NEW_YORK),
+            "signal_mode": mode,
+            "config": run_config,
+            "openai_api_key": config.openai_key if mode == "ai_provider" else None,
+        }
+        try:
+            with st.spinner("Replaying completed bars…"):
+                if sample:
+                    result = run_historical_backtest("SPY", sample_csv=SAMPLE_BARS, **args)
+                else:
+                    data = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
+                    try:
+                        configure_beta_alpaca_timeouts(data)
+                        result = run_historical_backtest(ticker.strip().upper(), client=data, **args)
+                    finally:
+                        data._session.close()
+        except (Timeout, TimeoutError):
+            st.error("The data provider timed out. Try a shorter date range.")
+            return
+        except Exception:
+            st.error("The backtest could not complete. Check the ticker, dates, and provider credentials.")
+            return
+        if not result.equity_curve:
+            st.warning("No bars were available for this ticker and date range.")
+            return
+        st.session_state.backtest_result = (source, "SPY" if sample else ticker.strip().upper(), result)
+        st.rerun()
+
+    backtest = st.session_state.get("backtest_result")
+    if backtest:
+        label, symbol, result = backtest
+        model = "SMA baseline" if result.signal_mode == "baseline_rule" else "OpenAI"
+        st.caption(f"{symbol} · {label} · {model}")
+        metrics = st.columns(3)
+        metrics[0].metric("Total Return", f"{result.total_return_pct:.2f}%")
+        metrics[1].metric("Max Drawdown", f"{result.max_drawdown_pct:.2f}%")
+        win_rate = "—" if result.win_rate_pct is None else f"{result.win_rate_pct:.2f}%"
+        metrics[2].metric("Win Rate", win_rate)
+        summary = result.to_dict()
+        st.line_chart(summary["equity_curve"], x="timestamp", y="equity", color=CYAN)
+        st.subheader("Simulated Trade Fills")
+        if summary["trade_log"]:
+            st.dataframe(summary["trade_log"], hide_index=True)
+        else:
+            st.caption("No simulated orders filled in this run.")
+
+
+def decision_log() -> None:
+    st.subheader("Paper Decisions")
+    recent = st.session_state.get("live_decisions", ())
+    if recent:
+        st.dataframe(
+            [{"time": at.isoformat(), **asdict(report)} for at, report in reversed(recent)],
+            hide_index=True,
+        )
+    else:
+        st.caption("Run a paper cycle to see its decision and authority outcome here.")
+    st.subheader("Backtest Decisions")
+    backtest = st.session_state.get("backtest_result")
+    if backtest:
+        _, symbol, result = backtest
+        st.caption(f"{symbol} · {result.signal_mode}")
+        rows = result.to_dict()["decisions"]
+        for row in rows:
+            row["authority"] = (
+                ("AUTHORIZED" if row["status"] == "FILLED" else "REJECTED")
+                if row.pop("authority_reached") else "NOT_REACHED"
+            )
+        st.dataframe(list(reversed(rows)), hide_index=True)
+    else:
+        st.caption("Run a backtest to inspect the signals and simulated authority outcomes.")
+
+
+config = sidebar_controls()
+welcome()
+live, sandbox, log = st.tabs(["Live Control Room", "Strategy Backtest Sandbox", "Decision & Authority Log"])
+with live:
+    live_control_room(config)
+with sandbox:
+    backtest_sandbox(config)
+with log:
+    decision_log()

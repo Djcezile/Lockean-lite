@@ -184,3 +184,29 @@ def render_market_decision_report(
             "========================================",
         )
     )
+
+
+@dataclass(frozen=True)
+class BacktestDecisionReport:
+    """Decision at bar close and the outcome of any resulting simulated order."""
+
+    as_of: datetime
+    signal: str
+    status: str
+    reason: str
+    ai_recommendation_reached: bool = False
+    authority_reached: bool = False
+    receipt_issued: bool = False
+    broker_order_submitted: bool = False
+    ai_rationale: str | None = None
+
+
+@dataclass(frozen=True)
+class BetaCycleReport:
+    status: str
+    reason: str
+    message: str
+    paper_order_id: str | None = None
+    authority_status: str = "NOT_REACHED"
+    ai_decision: str | None = None
+    ai_rationale: str | None = None

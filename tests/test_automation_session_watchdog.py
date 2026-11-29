@@ -184,3 +184,27 @@ def test_alert_delivery_is_idempotent_and_failed_delivery_is_retried(tmp_path):
         sender=lambda event, _: retry_calls.append(event.code),
     )
     assert retry_calls == ["runner_nonzero"]
+
+def test_watchdog_audits_without_notification_transport(monkeypatch, tmp_path):
+    import sys
+    from importlib.util import module_from_spec, spec_from_file_location
+    from lockean_lite.automation import session_watchdog
+
+    monkeypatch.setitem(sys.modules, "lockean_lite.automation.notification", None)
+    monkeypatch.delenv("LOCKEAN_NOTIFICATION_WEBHOOK", raising=False)
+    spec = spec_from_file_location("isolated_watchdog", session_watchdog.__file__)
+    watchdog = module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, watchdog)
+    spec.loader.exec_module(watchdog)
+    now = datetime.now(EASTERN)
+    monkeypatch.setattr(watchdog, "retry_broker_market_session", lambda _: {
+        "status": "OPEN",
+        "market_open": (now - timedelta(hours=1)).isoformat(),
+        "market_close": (now + timedelta(hours=1)).isoformat(),
+    })
+    assert watchdog.main([
+        "--once", "--repo-root", str(tmp_path), "--automation-root", str(tmp_path)
+    ]) == 0
+    audit = next((tmp_path / "logs").glob("watchdog_*.log")).read_text()
+    assert "ALERT DETECTED: task_not_started" in audit
+    assert "ALERT DELIVERY FAILED" not in audit

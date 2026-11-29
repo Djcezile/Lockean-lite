@@ -15,3 +15,14 @@ logs/
 
 # Generated submission videos
 docs/demo_evidence/*.mp4
+
+# Local beta archives, databases, and verification output
+/_archive/
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+/lite-m*-pytest.txt
+/lite-m*-red.txt
+/lite-m*-sha256.txt

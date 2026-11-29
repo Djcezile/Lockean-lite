@@ -33,6 +33,8 @@ from lockean_lite.execution_gateway import (
 )
 
 class FakeExecutionClient:
+    _base_url = "https://paper-api.alpaca.markets"
+
     def __init__(self):
         self.contract_requests = []
         self.submitted_orders = []
@@ -377,3 +379,54 @@ def test_paper_execution_gateway_preserves_exact_rejection_reason(
     assert result.submitted is False
     assert result.reason == "receipt_expired"
     assert result.execution_proof is None
+def test_gateway_rechecks_endpoint_after_client_mutation():
+    proposal = _proposal(contracts=1)
+    client = FakeExecutionClient()
+    gateway = PaperExecutionGateway(
+        client=client, signing_key=TEST_SIGNING_KEY, now_provider=lambda: NOW,
+    )
+    client._base_url = "https://api.alpaca.markets"
+    with pytest.raises(ValueError, match="https://paper-api.alpaca.markets"):
+        gateway.execute(proposal, _receipt_for(proposal))
+    assert client.contract_requests == []
+    assert client.submitted_orders == []
+
+
+def test_gateway_does_not_retry_an_unconfirmed_submission(monkeypatch):
+    from unittest.mock import Mock
+    from lockean_lite.execution_gateway import PaperSubmissionUnconfirmed
+
+    proposal = _proposal(contracts=1)
+    client = FakeExecutionClient()
+    submit = Mock(side_effect=TimeoutError("private upstream response"))
+    monkeypatch.setattr(client, "submit_order", submit)
+    gateway = PaperExecutionGateway(
+        client=client, signing_key=TEST_SIGNING_KEY, now_provider=lambda: NOW,
+    )
+    with pytest.raises(PaperSubmissionUnconfirmed, match="paper_submission_unconfirmed"):
+        gateway.execute(proposal, _receipt_for(proposal))
+    submit.assert_called_once()
+
+@pytest.mark.parametrize("blocked_by_gate", [True, False])
+def test_beta_gateway_checks_risk_and_receipt_again_before_submitting(blocked_by_gate):
+    from lockean_lite.portfolio_gate import PortfolioEntryDecision
+
+    proposal = _proposal(contracts=1)
+    client = FakeExecutionClient()
+    times = iter([NOW, NOW + timedelta(seconds=30)])
+    gateway = PaperExecutionGateway(
+        client=client, signing_key=TEST_SIGNING_KEY,
+        now_provider=lambda: next(times),
+        before_submit=lambda: PortfolioEntryDecision(
+            not blocked_by_gate, "daily_loss_limit_reached",
+        ),
+    )
+
+    result = gateway.execute(proposal, _receipt_for(proposal))
+    assert not result.submitted
+    if blocked_by_gate:
+        assert result.reason == "daily_loss_limit_reached"
+    else:
+        assert "expired" in result.reason
+    assert len(client.contract_requests) == 2
+    assert client.submitted_orders == []

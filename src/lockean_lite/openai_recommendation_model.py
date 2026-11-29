@@ -84,9 +84,13 @@ class OpenAIRecommendationModel:
         *,
         client,
         model: str = "gpt-5.6-terra",
+        schema_name: str = "spread_recommendation",
+        schema: dict = RECOMMENDATION_SCHEMA,
     ):
         self.client = client
         self.model = model
+        self.schema_name = schema_name
+        self.schema = schema
 
     def __call__(
         self,
@@ -100,12 +104,8 @@ class OpenAIRecommendationModel:
                     text={
                         "format": {
                             "type": "json_schema",
-                            "name": (
-                                "spread_recommendation"
-                            ),
-                            "schema": (
-                                RECOMMENDATION_SCHEMA
-                            ),
+                            "name": self.schema_name,
+                            "schema": self.schema,
                             "strict": True,
                         }
                     },
@@ -135,7 +135,14 @@ class OpenAIRecommendationModel:
         return output_text
 
 
-def create_openai_recommendation_model():
+def create_openai_recommendation_model(*, api_key=None):
+    if api_key is not None:
+        return OpenAIRecommendationModel(
+            client=OpenAI(
+                api_key=api_key, base_url="https://api.openai.com/v1",
+                timeout=15.0, max_retries=0,
+            ),
+        )
     return OpenAIRecommendationModel(
         client=OpenAI(),
     )

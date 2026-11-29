@@ -24,6 +24,7 @@ class AutonomousTradeCycleResult:
     execution_proof: ExecutionProof | None = None
     diagnostics: tuple[str, ...] = ()
     ai_inference_requests: int = 0
+    authority_status: str = "NOT_REACHED"
 
 
 def _agent_diagnostics(
@@ -224,6 +225,7 @@ def run_autonomous_trade_cycle(
     return AutonomousTradeCycleResult(
         status=cycle_result.status,
         reason=cycle_result.reason,
+        authority_status=getattr(cycle_result, "authority_status", "NOT_REACHED"),
         execution_proof=(
             cycle_result.execution_proof
         ),

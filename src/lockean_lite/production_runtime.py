@@ -1,7 +1,8 @@
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from typing import Callable
 from uuid import uuid4
 
 from alpaca.data.historical import (
@@ -50,10 +51,12 @@ from lockean_lite.lockean_authority import (
 from lockean_lite.openai_recommendation_model import (
     create_openai_recommendation_model,
 )
+from lockean_lite.paper_account_snapshot import create_paper_account_snapshot
 from lockean_lite.paper_portfolio_snapshot import (
     read_live_paper_portfolio_snapshot,
 )
 from lockean_lite.portfolio_gate import (
+    PortfolioEntryDecision,
     evaluate_session_stop_loss_capacity,
 )
 from lockean_lite.profit_first_entry_policy import (
@@ -84,6 +87,15 @@ DEFAULT_VIX_CACHE_MAX_AGE_SECONDS = 900
 
 _DEFAULT_VIX_SOURCE = None
 _DEFAULT_VIX_FETCHER_ID = None
+
+
+@dataclass(frozen=True, repr=False)
+class SessionCycleClients:
+    trading: object
+    stock_data: object
+    option_data: object
+    model: Callable[[str], str]
+    check_entry: Callable[[], PortfolioEntryDecision]
 
 
 def _get_default_vix_source():
@@ -118,20 +130,18 @@ def run_live_production_autonomous_cycle(
     vix_history_source=None,
     loss_loop_state=None,
     loss_loop_state_provider=None,
+    session_clients: SessionCycleClients | None = None,
 ):
     if not authorization_signing_key:
         raise ValueError(
             "authorization_signing_key_required"
         )
 
-    credentials = (
-        load_alpaca_credentials_from_environment()
-    )
-
-    stock_client = StockHistoricalDataClient(
-        credentials.api_key,
-        credentials.secret_key,
-    )
+    if session_clients is None:
+        credentials = load_alpaca_credentials_from_environment()
+        stock_client = StockHistoricalDataClient(credentials.api_key, credentials.secret_key)
+    else:
+        stock_client = session_clients.stock_data
 
     source = (
         vix_history_source
@@ -202,6 +212,7 @@ def run_live_production_autonomous_cycle(
         ),
         loss_loop_state=loss_loop_state,
         loss_loop_state_provider=loss_loop_state_provider,
+        **({"session_clients": session_clients} if session_clients is not None else {}),
     )
 
     if isinstance(result, AutonomousTradeCycleResult):
@@ -237,6 +248,7 @@ def run_production_autonomous_cycle(
     intraday_context: dict[str, str] | None = None,
     loss_loop_state=None,
     loss_loop_state_provider=None,
+    session_clients: SessionCycleClients | None = None,
 ):
     if not authorization_signing_key:
         raise ValueError(
@@ -253,20 +265,20 @@ def run_production_autonomous_cycle(
             lambda: str(uuid4())
         )
 
-    trading_client = (
-        create_paper_trading_client_from_environment()
-    )
-
-    option_data_client = (
-        OptionHistoricalDataClient(
-            os.environ["ALPACA_API_KEY"],
-            os.environ["ALPACA_SECRET_KEY"],
+    if session_clients is None:
+        trading_client = create_paper_trading_client_from_environment()
+        option_data_client = OptionHistoricalDataClient(
+            os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"],
         )
-    )
+        model = create_openai_recommendation_model()
+        account_snapshot_provider = read_paper_account_snapshot_from_environment
+    else:
+        trading_client = session_clients.trading
+        option_data_client = session_clients.option_data
+        model = session_clients.model
 
-    model = (
-        create_openai_recommendation_model()
-    )
+        def account_snapshot_provider():
+            return create_paper_account_snapshot(trading_client.get_account())
 
     provider_kwargs = {
         "proposal_id_provider": (
@@ -387,6 +399,7 @@ def run_production_autonomous_cycle(
             signing_key=(
                 authorization_signing_key
             ),
+            **({"before_submit": session_clients.check_entry} if session_clients is not None else {}),
         )
     )
 
@@ -400,9 +413,7 @@ def run_production_autonomous_cycle(
         recommendation_provider=(
             recommendation_provider
         ),
-        account_snapshot_provider=(
-            read_paper_account_snapshot_from_environment
-        ),
+        account_snapshot_provider=account_snapshot_provider,
         authority=authority,
         execution_gateway=(
             execution_gateway

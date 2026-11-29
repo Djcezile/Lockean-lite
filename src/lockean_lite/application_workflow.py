@@ -17,6 +17,7 @@ class TradeDecisionCycleResult:
     status: str
     reason: str
     execution_proof: ExecutionProof | None = None
+    authority_status: str = "NOT_REACHED"
 
 
 def run_trade_decision_cycle(
@@ -53,6 +54,7 @@ def run_trade_decision_cycle(
         return TradeDecisionCycleResult(
             status="REJECTED",
             reason=authority_decision.reason,
+            authority_status=authority_decision.status,
         )
 
     receipt = (
@@ -63,6 +65,7 @@ def run_trade_decision_cycle(
         return TradeDecisionCycleResult(
             status="REJECTED",
             reason="authorization_receipt_required",
+            authority_status=authority_decision.status,
         )
 
     execution_result = execution_gateway.execute(
@@ -80,22 +83,26 @@ def run_trade_decision_cycle(
             return TradeDecisionCycleResult(
                 status="REJECTED",
                 reason=execution_result,
+                authority_status=authority_decision.status,
             )
 
         return TradeDecisionCycleResult(
             status="SUBMITTED",
             reason="paper_order_submitted",
+            authority_status=authority_decision.status,
         )
 
     if not execution_result.submitted:
         return TradeDecisionCycleResult(
             status="REJECTED",
             reason=execution_result.reason,
+            authority_status=authority_decision.status,
         )
 
     return TradeDecisionCycleResult(
         status="SUBMITTED",
         reason=execution_result.reason,
+        authority_status=authority_decision.status,
         execution_proof=(
             execution_result.execution_proof
         ),

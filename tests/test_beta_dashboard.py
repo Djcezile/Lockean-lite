@@ -1,0 +1,103 @@
+import os
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from streamlit.testing.v1 import AppTest
+
+from lockean_lite.decision_report import BetaCycleReport
+
+
+APP = Path(__file__).resolve().parents[1] / "dashboard" / "app.py"
+
+
+def control(elements, label):
+    return next(element for element in elements if element.label == label)
+
+
+def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatch):
+    factory = Mock(side_effect=AssertionError("Demo must never use a shared account"))
+    monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
+    monkeypatch.setenv("ALPACA_API_KEY", "shared-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "shared-secret")
+
+    app = AppTest.from_file(str(APP)).run()
+    assert not app.exception
+    assert [tab.label for tab in app.tabs] == [
+        "Live Control Room", "Strategy Backtest Sandbox", "Decision & Authority Log",
+    ]
+    assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+
+    control(app.button, "Run Historical Backtest").click().run()
+    assert not app.exception
+    assert {metric.label for metric in app.metric} == {"Total Return", "Max Drawdown", "Win Rate"}
+    assert app.session_state["backtest_result"][2].trade_log
+    factory.assert_not_called()
+
+
+def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypatch):
+    client = Mock()
+    client.get_account.return_value = SimpleNamespace(
+        id="paper-account", status="ACTIVE", equity="100200", last_equity="100000",
+        cash="100200", buying_power="100200", options_buying_power="100200",
+    )
+    now = datetime(2024, 1, 3, 16, tzinfo=timezone.utc)
+    client.get_clock.return_value = SimpleNamespace(
+        is_open=True, next_close=now + timedelta(hours=3),
+    )
+    client.get_all_positions.return_value = []
+    client.get_orders.return_value = []
+    factory = Mock(return_value=client)
+    cycle = Mock(return_value=BetaCycleReport(
+        "HOLD", "max_loss_exceeds_limit", "The proposal exceeded its loss limit.",
+        authority_status="REJECTED", ai_decision="TRADE", ai_rationale="Momentum improved.",
+    ))
+    monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    monkeypatch.setenv("ALPACA_API_KEY", "shared-key")
+
+    app = AppTest.from_file(str(APP)).run()
+    app.text_input(key="paper_key").set_value("tester-key")
+    app.text_input(key="paper_secret").set_value("tester-secret")
+    app.text_input(key="ai_key").set_value("tester-openai")
+    control(app.slider, "Position Cap").set_value(2)
+    control(app.slider, "Per-Proposal Max Loss").set_value(85)
+    control(app.slider, "Daily Loss Halt").set_value(350)
+    app.run()
+    control(app.button, "Test Paper Connection").click().run()
+    assert not app.exception
+    assert app.success[0].value == "Paper connection verified"
+    assert factory.call_args.args == ("tester-key", "tester-secret")
+
+    control(app.button, "Run 1 Decision Cycle (SPY)").click().run()
+    assert not app.exception
+    cycle.assert_called_once()
+    config, = cycle.call_args.args
+    assert (config.alpaca_key, config.alpaca_secret, config.openai_key) == (
+        "tester-key", "tester-secret", "tester-openai",
+    )
+    assert config.max_position_cap == 2
+    assert config.maximum_allowed_loss == Decimal("85")
+    assert config.daily_loss_halt == Decimal("350")
+    assert os.environ["ALPACA_API_KEY"] == "shared-key"
+    assert app.session_state["live_decisions"][-1][1].authority_status == "REJECTED"
+
+    cycle.return_value = BetaCycleReport(
+        "SUBMISSION_UNCONFIRMED", "paper_submission_unconfirmed",
+        "Check paper orders before retrying.",
+    )
+    control(app.button, "Run 1 Decision Cycle (SPY)").click().run()
+    assert not app.exception
+    assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+    assert any("SUBMISSION_UNCONFIRMED" in warning.value for warning in app.warning)
+
+    other_session = AppTest.from_file(str(APP)).run()
+    assert other_session.text_input(key="paper_key").value == ""
+    assert control(other_session.button, "Run 1 Decision Cycle (SPY)").disabled
+
+    app.text_input(key="paper_key").set_value("new-account").run()
+    assert not app.exception
+    assert control(app.button, "Run 1 Decision Cycle (SPY)").disabled
+    assert "live_decisions" not in app.session_state

@@ -52,6 +52,28 @@ class LockeanAuthority:
            authorization_signing_key
        )
 
+   def _loss_exceeds_limit(self, maximum_loss: Decimal) -> bool:
+       return (
+           self.maximum_allowed_loss is not None
+           and maximum_loss > self.maximum_allowed_loss
+       )
+
+   def evaluate_simulated_stock_entry(
+       self, *, proposal_id: str, maximum_loss: Decimal, available_cash: Decimal,
+   ) -> AuthorityDecision:
+       """Check a fully paid simulated stock entry without issuing a receipt."""
+       if not maximum_loss.is_finite() or maximum_loss <= 0:
+           reason = "invalid_maximum_loss"
+       elif self.maximum_allowed_loss is None:
+           reason = "authorization_requirements_incomplete"
+       elif self._loss_exceeds_limit(maximum_loss):
+           reason = "max_loss_exceeds_limit"
+       elif not available_cash.is_finite() or maximum_loss > available_cash:
+           reason = "insufficient_buying_power"
+       else:
+           return AuthorityDecision("AUTHORIZED", "simulated_entry_allowed", proposal_id)
+       return AuthorityDecision("REJECTED", reason, proposal_id)
+
    def evaluate(
         self,
         proposal: TradeProposal,
@@ -165,10 +187,7 @@ class LockeanAuthority:
             contracts=proposal.contracts,
         )
 
-        if (
-            self.maximum_allowed_loss is not None
-            and maximum_loss > self.maximum_allowed_loss
-        ):
+        if self._loss_exceeds_limit(maximum_loss):
             return AuthorityDecision(
                 status="REJECTED",
                 reason="max_loss_exceeds_limit",

@@ -1,10 +1,12 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from lockean_lite.alpaca_credentials import validate_paper_endpoint
 from lockean_lite.authorization_receipt import (
     AuthorizationReceipt,
     verify_authorization_receipt,
 )
+from lockean_lite.portfolio_gate import PortfolioEntryDecision
 from lockean_lite.proposal_fingerprint import (
     fingerprint_trade_proposal,
 )
@@ -80,6 +82,10 @@ def validate_execution_authority(
     )
 
 
+class PaperSubmissionUnconfirmed(RuntimeError):
+    """Alpaca did not return a confirmed result for a submission attempt."""
+
+
 def execute_authorized_paper_order(
     *,
     client,
@@ -87,7 +93,12 @@ def execute_authorized_paper_order(
     receipt: AuthorizationReceipt | None,
     signing_key: bytes,
     now: datetime,
+    before_submit: Callable[[], PortfolioEntryDecision] | None = None,
+    submission_clock: Callable[[], datetime] | None = None,
 ) -> ExecutionSubmissionResult:
+    base_url = getattr(client, "_base_url", None)
+    if base_url is not None:
+        validate_paper_endpoint(base_url)
     authority_decision = validate_execution_authority(
         proposal=proposal,
         receipt=receipt,
@@ -101,6 +112,7 @@ def execute_authorized_paper_order(
             reason=authority_decision.reason,
         )
 
+    validate_paper_endpoint(base_url)
     contract_symbols = resolve_option_contract_symbols(
         client=client,
         proposal=proposal,
@@ -111,9 +123,22 @@ def execute_authorized_paper_order(
         contract_symbols=contract_symbols,
     )
 
-    broker_order = client.submit_order(
-        order_data=order_request,
-    )
+    if before_submit is not None:
+        entry_decision = before_submit()
+        if not entry_decision.allowed:
+            return ExecutionSubmissionResult(False, entry_decision.reason)
+    if submission_clock is not None:
+        authority_decision = validate_execution_authority(
+            proposal=proposal, receipt=receipt, signing_key=signing_key,
+            now=submission_clock(),
+        )
+        if not authority_decision.allowed:
+            return ExecutionSubmissionResult(False, authority_decision.reason)
+    validate_paper_endpoint(getattr(client, "_base_url", None))
+    try:
+        broker_order = client.submit_order(order_data=order_request)
+    except Exception as error:
+        raise PaperSubmissionUnconfirmed("paper_submission_unconfirmed") from error
 
     return ExecutionSubmissionResult(
         submitted=True,
@@ -128,8 +153,13 @@ class PaperExecutionGateway:
         client,
         signing_key: bytes,
         now_provider: Callable[[], datetime] | None = None,
+        before_submit: Callable[[], PortfolioEntryDecision] | None = None,
     ):
+        base_url = getattr(client, "_base_url", None)
+        if base_url is not None:
+            validate_paper_endpoint(base_url)
         self.client = client
+        self.before_submit = before_submit
         self.signing_key = signing_key
         self.now_provider = (
             now_provider
@@ -142,12 +172,18 @@ class PaperExecutionGateway:
         proposal: TradeProposal,
         receipt: AuthorizationReceipt,
     ) -> PaperExecutionGatewayResult:
+        submission_checks = {}
+        if self.before_submit is not None:
+            submission_checks = {
+                "before_submit": self.before_submit, "submission_clock": self.now_provider,
+            }
         result = execute_authorized_paper_order(
             client=self.client,
             proposal=proposal,
             receipt=receipt,
             signing_key=self.signing_key,
             now=self.now_provider(),
+            **submission_checks,
         )
 
         if not result.submitted:

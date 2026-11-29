@@ -467,3 +467,42 @@ class StructuredAIRecommendationProvider:
             contracts=contracts,
             option_type=option_type,
         )
+
+STOCK_EXPOSURE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "exposure": {"type": "string", "enum": ["LONG", "FLAT"]},
+        "rationale": {"type": "string"},
+    },
+    "required": ["exposure", "rationale"],
+    "additionalProperties": False,
+}
+
+
+class HistoricalStockRecommendationProvider:
+    """Recommend exposure from relative closes without symbol or date context."""
+
+    def __init__(self, model_callable):
+        self.model_callable = model_callable
+        self.last_rationale: str | None = None
+
+    def __call__(self, closes: tuple[Decimal, ...]) -> str:
+        relative_closes = [str(round(close / closes[0], 6)) for close in closes]
+        response = self.model_callable(
+            "Choose LONG or FLAT for a simulated long-only stock strategy. "
+            "Use only the following closes, divided by the first close and "
+            "ordered oldest to newest. Return JSON with exposure and a brief rationale. "
+            + json.dumps(relative_closes)
+        )
+        try:
+            payload = json.loads(response)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise ValueError("ai_stock_recommendation_invalid") from error
+        if (
+            not isinstance(payload, dict)
+            or payload.keys() not in ({"exposure"}, {"exposure", "rationale"})
+            or payload["exposure"] not in ("LONG", "FLAT")
+        ):
+            raise ValueError("ai_stock_recommendation_invalid")
+        self.last_rationale = _normalize_rationale(payload.get("rationale"))
+        return payload["exposure"]

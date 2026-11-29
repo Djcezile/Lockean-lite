@@ -13,11 +13,7 @@ import time
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from lockean_lite.automation.notification import (
-    AlertEvent,
-    build_notification_payload,
-    deliver_notification,
-)
+from lockean_lite.automation.alert_event import AlertEvent
 from lockean_lite.automation.session_plan import retry_broker_market_session
 
 
@@ -268,6 +264,8 @@ def _append_audit(path: Path, message: str, now: datetime) -> None:
 
 
 def _simulation(event_code: str) -> int:
+    from lockean_lite.automation.notification import build_notification_payload
+
     event = AlertEvent(event_code, "Simulated watchdog notification.")
     payload = build_notification_payload(
         event,
@@ -302,25 +300,34 @@ def main(argv=None) -> int:
         / f"watchdog_{market_date.strftime('%Y%m%d')}.log"
     )
 
+    webhook_url = os.environ.get("LOCKEAN_NOTIFICATION_WEBHOOK", "").strip()
+
+    def sender(event: AlertEvent, event_date: date) -> None:
+        from lockean_lite.automation.notification import (
+            build_notification_payload,
+            deliver_notification,
+        )
+
+        deliver_notification(
+            webhook_url,
+            build_notification_payload(
+                event,
+                market_date=event_date.isoformat(),
+            ),
+        )
+
     try:
         market_session = retry_broker_market_session(market_date)
     except Exception:
         _append_audit(audit_path, "WATCHDOG BLOCKED: calendar_unavailable", now)
-        webhook_url = os.environ.get(
-            "LOCKEAN_NOTIFICATION_WEBHOOK",
-            "",
-        ).strip()
         if webhook_url:
             try:
-                deliver_notification(
-                    webhook_url,
-                    build_notification_payload(
-                        AlertEvent(
-                            "watchdog_calendar_unavailable",
-                            "Independent market-calendar check failed.",
-                        ),
-                        market_date=market_date.isoformat(),
+                sender(
+                    AlertEvent(
+                        "watchdog_calendar_unavailable",
+                        "Independent market-calendar check failed.",
                     ),
+                    market_date,
                 )
             except Exception:
                 _append_audit(
@@ -339,19 +346,6 @@ def main(argv=None) -> int:
     market_close = datetime.fromisoformat(market_session["market_close"])
     completion_grace = timedelta(minutes=args.completion_grace_minutes)
     ledger = AlertLedger(args.automation_root / "state" / "alert-ledger.json")
-    webhook_url = os.environ.get("LOCKEAN_NOTIFICATION_WEBHOOK", "").strip()
-
-    def sender(event: AlertEvent, event_date: date) -> None:
-        if not webhook_url:
-            raise RuntimeError("notification_destination_unavailable")
-        deliver_notification(
-            webhook_url,
-            build_notification_payload(
-                event,
-                market_date=event_date.isoformat(),
-            ),
-        )
-
     while True:
         now = datetime.now(NEW_YORK)
         evidence = discover_session_evidence(
@@ -372,18 +366,19 @@ def main(argv=None) -> int:
         )
         for event in events:
             _append_audit(audit_path, f"ALERT DETECTED: {event.code}", now)
-        try:
-            delivered = dispatch_new_alerts(
-                events,
-                market_date=market_date,
-                ledger=ledger,
-                sender=sender,
-            )
-        except Exception:
-            _append_audit(audit_path, "ALERT DELIVERY FAILED", now)
-        else:
-            for code in delivered:
-                _append_audit(audit_path, f"ALERT DELIVERED: {code}", now)
+        if webhook_url:
+            try:
+                delivered = dispatch_new_alerts(
+                    events,
+                    market_date=market_date,
+                    ledger=ledger,
+                    sender=sender,
+                )
+            except Exception:
+                _append_audit(audit_path, "ALERT DELIVERY FAILED", now)
+            else:
+                for code in delivered:
+                    _append_audit(audit_path, f"ALERT DELIVERED: {code}", now)
 
         if args.once or now >= market_close + completion_grace:
             return 0

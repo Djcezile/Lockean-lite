@@ -107,9 +107,9 @@ def test_notification_posts_plain_text_to_private_ntfy_topic():
 @pytest.mark.parametrize(
     "destination",
     [
-        "https://ntfy.sh/guessable",
-        "https://ntfy.sh/lockean-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?token=leak",
-        "https://ntfy.sh/lockean-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/extra",
+        "https://ntfy.sh/short",
+        "https://ntfy.sh/" + ("a" * 32) + "?token=unexpected",
+        "https://ntfy.sh/" + ("a" * 32) + "/extra",
         "https://ntfy.sh/" + ("a" * 65),
     ],
 )

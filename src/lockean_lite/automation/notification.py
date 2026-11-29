@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 from datetime import date
 import json
 import os
@@ -12,29 +11,14 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
-_EVENT_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+from lockean_lite.automation.alert_event import AlertEvent
+
+
 _NTFY_TOPIC_PATH = re.compile(r"^/[A-Za-z0-9_-]{32,64}$")
 
 
 class NotificationError(Exception):
     """Sanitized notification configuration or transport failure."""
-
-
-@dataclass(frozen=True)
-class AlertEvent:
-    code: str
-    message: str
-
-    def __post_init__(self):
-        if _EVENT_CODE.fullmatch(self.code) is None:
-            raise ValueError("alert_code_invalid")
-        if (
-            not self.message
-            or len(self.message) > 240
-            or "\n" in self.message
-            or "\r" in self.message
-        ):
-            raise ValueError("alert_message_invalid")
 
 
 def build_notification_payload(
