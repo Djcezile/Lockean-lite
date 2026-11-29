@@ -1,10 +1,12 @@
 """Run one paper entry cycle with credentials owned by the calling web session."""
 
+import json
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
+from itertools import combinations
 from threading import Lock
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -16,14 +18,22 @@ from requests.exceptions import Timeout
 
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
 from lockean_lite.alpaca_credentials import PAPER_ALPACA_URL, PaperEndpointError
+from lockean_lite.alpaca_option_quote_adapter import read_spy_directional_candidate_quotes
 from lockean_lite.automation.session_plan import following_friday
 from lockean_lite.autonomous_session import DEFAULT_EOD_ENTRY_CUTOFF_MINUTES
 from lockean_lite.decision_report import BetaCycleReport
+from lockean_lite.evidence_ingestion import read_spy_daily_evidence
 from lockean_lite.execution_gateway import PaperSubmissionUnconfirmed
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 from lockean_lite.portfolio_gate import PortfolioEntryDecision, evaluate_portfolio_entry
-from lockean_lite.production_runtime import SessionCycleClients, run_live_production_autonomous_cycle
+from lockean_lite.production_runtime import (
+    DEFAULT_HISTORY_START,
+    DEFAULT_STRIKE_WINDOW,
+    SessionCycleClients,
+    run_live_production_autonomous_cycle,
+)
+from lockean_lite.risk_calculation import calculate_bull_call_spread_maximum_loss
 from lockean_lite.session_loss_loop_policy import read_session_loss_loop_state
 from lockean_lite.vix_history_source import ResilientVixHistorySource, fetch_official_vix_history
 
@@ -55,6 +65,7 @@ class BetaSessionConfig:
     daily_loss_halt: Decimal = Decimal("750")
     alpaca_base_url: str = field(default=PAPER_ALPACA_URL, repr=False)
     maximum_allowed_loss: Decimal = Decimal("150")
+    signal_mode: str = "ai_provider"
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -118,6 +129,58 @@ def _error_report(error: Exception) -> BetaCycleReport:
     return _hold("cycle_unavailable", "The paper cycle could not complete. Check the provider connection and session configuration.")
 
 
+def _baseline_recommendation(
+    *, trading, stock, options, completed_through: date, expiration: date,
+    maximum_allowed_loss: Decimal,
+) -> str:
+    """Emit a local recommendation through the existing structured-provider contract."""
+    evidence = read_spy_daily_evidence(
+        client=stock, completed_through=completed_through, start=DEFAULT_HISTORY_START,
+    )
+    closes = [bar.close for bar in evidence.bars[-20:]]
+    response = dict.fromkeys((
+        "symbol", "expiration", "buy_strike", "sell_strike", "contracts", "option_type",
+    ))
+    response["decision"] = "NO_TRADE"
+    if sum(closes[-5:]) * 4 <= sum(closes):
+        response["rationale"] = "The 5-session SMA is at or below the 20-session SMA."
+        return json.dumps(response)
+
+    spot = closes[-1]
+    candidates = read_spy_directional_candidate_quotes(
+        trading_client=trading, option_data_client=options, expiration=expiration,
+        minimum_strike=(spot - DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
+        maximum_strike=(spot + DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
+    )
+    calls = sorted(
+        (q for q in candidates if q.option_type == "call"
+         and q.underlying_symbol == "SPY" and q.expiration == expiration),
+        key=lambda quote: quote.strike,
+    )
+    best = None
+    for buy, sell in combinations(calls, 2):
+        width = sell.strike - buy.strike
+        debit = buy.ask_price - sell.bid_price
+        if not 0 < debit < width:
+            continue
+        if calculate_bull_call_spread_maximum_loss(debit, 1) > maximum_allowed_loss:
+            continue
+        rank = (debit / width, abs(buy.strike - spot), buy.strike, sell.strike)
+        if best is None or rank < best:
+            best = rank
+    if best is None:
+        response["rationale"] = "The 5-session SMA is above the 20-session SMA, but no call spread fit the loss cap."
+        return json.dumps(response)
+
+    _, _, buy_strike, sell_strike = best
+    return json.dumps({
+        "decision": "TRADE", "symbol": "SPY", "expiration": expiration.isoformat(),
+        "buy_strike": str(buy_strike), "sell_strike": str(sell_strike),
+        "contracts": 1, "option_type": "call",
+        "rationale": "The 5-session SMA is above the 20-session SMA. A call spread is eligible for evaluation.",
+    })
+
+
 def run_single_beta_cycle(
     config: BetaSessionConfig, *, completed_through: date | None = None,
     expiration: date | None = None,
@@ -127,7 +190,10 @@ def run_single_beta_cycle(
         config.alpaca_key, config.alpaca_secret,
     )):
         return _hold("missing_alpaca_credentials", "Enter the Alpaca paper API key and secret for this session.")
-    if not isinstance(config.openai_key, str) or not config.openai_key.strip():
+    if config.signal_mode not in ("baseline_rule", "ai_provider"):
+        return _hold("unsupported_signal_mode", "Select Baseline Rule or AI Provider.")
+    baseline = config.signal_mode == "baseline_rule"
+    if not baseline and (not isinstance(config.openai_key, str) or not config.openai_key.strip()):
         return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
     if not isinstance(config.symbol, str) or config.symbol.strip().upper() != "SPY":
         return _hold("unsupported_symbol", "The paper strategy currently supports SPY only.")
@@ -215,8 +281,17 @@ def run_single_beta_cycle(
             options = OptionHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
             resources.callback(_close_client, options._session.close)
             configure_beta_alpaca_timeouts(options)
-            model = create_openai_recommendation_model(api_key=config.openai_key)
-            resources.callback(_close_client, model.client.close)
+            if baseline:
+                # The production cycle still verifies its own quotes and every entry gate.
+                def model(_prompt):
+                    return _baseline_recommendation(
+                        trading=trading, stock=stock, options=options,
+                        completed_through=completed_through, expiration=expiration,
+                        maximum_allowed_loss=proposal_limit,
+                    )
+            else:
+                model = create_openai_recommendation_model(api_key=config.openai_key)
+                resources.callback(_close_client, model.client.close)
             result = run_live_production_autonomous_cycle(
                 completed_through=completed_through,
                 expiration=expiration,
@@ -231,6 +306,8 @@ def run_single_beta_cycle(
                 report = BetaCycleReport(
                     "SUBMITTED", result.reason, "Alpaca accepted a paper order.", order_id,
                 )
+            elif baseline and result.reason == "agent_declined_trade":
+                report = _hold("baseline_no_trade", "The SMA baseline found no eligible paper trade.")
             else:
                 report = _hold(result.reason)
             diagnostics = dict(

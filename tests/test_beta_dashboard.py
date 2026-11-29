@@ -64,7 +64,6 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     app = AppTest.from_file(str(APP)).run()
     app.text_input(key="paper_key").set_value("tester-key")
     app.text_input(key="paper_secret").set_value("tester-secret")
-    app.text_input(key="ai_key").set_value("tester-openai")
     control(app.slider, "Position Cap").set_value(2)
     control(app.slider, "Per-Proposal Max Loss").set_value(85)
     control(app.slider, "Daily Loss Halt").set_value(350)
@@ -79,13 +78,17 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     cycle.assert_called_once()
     config, = cycle.call_args.args
     assert (config.alpaca_key, config.alpaca_secret, config.openai_key) == (
-        "tester-key", "tester-secret", "tester-openai",
+        "tester-key", "tester-secret", "",
     )
+    assert config.signal_mode == "baseline_rule"
     assert config.max_position_cap == 2
     assert config.maximum_allowed_loss == Decimal("85")
     assert config.daily_loss_halt == Decimal("350")
     assert os.environ["ALPACA_API_KEY"] == "shared-key"
     assert app.session_state["live_decisions"][-1][1].authority_status == "REJECTED"
+    control(app.button, "View Decision & Authority Log").click().run()
+    assert not app.exception
+    assert app.session_state["dashboard_tab"] == "Decision & Authority Log"
 
     cycle.return_value = BetaCycleReport(
         "SUBMISSION_UNCONFIRMED", "paper_submission_unconfirmed",
@@ -129,3 +132,33 @@ def test_dashboard_import_prefers_checkout_to_an_older_install(tmp_path):
     )
 
     assert process.returncode == 0, process.stderr
+
+def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monkeypatch):
+    from lockean_lite.paper_portfolio_snapshot import create_paper_portfolio_snapshot
+
+    now = datetime.now(timezone.utc)
+    clock = SimpleNamespace(is_open=False, next_open=now + timedelta(days=1))
+    snapshot = create_paper_portfolio_snapshot(account=SimpleNamespace(status="ACTIVE"), positions=())
+    client = Mock()
+    client.get_clock.return_value = clock
+    cycle = Mock()
+    monkeypatch.setattr(
+        "lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock(return_value=client)
+    )
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    app = AppTest.from_file(str(APP)).run()
+    app.session_state["paper_connection"] = "verified"
+    app.session_state["paper_telemetry"] = (snapshot, clock, [], now)
+    app.run()
+    assert any("Market is currently closed" in item.value for item in app.info)
+    cycle.assert_not_called()
+
+    control(app.button, "Queue 1 Paper Cycle for Next Open").click().run()
+    assert not app.exception
+    assert app.session_state["queued_paper_cycle"] == clock.next_open
+    cycle.assert_not_called()
+
+    control(app.button, "Cancel Queued Cycle").click().run()
+    assert not app.exception
+    assert "queued_paper_cycle" not in app.session_state
+    cycle.assert_not_called()

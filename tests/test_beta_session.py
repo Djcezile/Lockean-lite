@@ -230,3 +230,58 @@ def test_session_stop_loss_halt_flag_blocks_beta(beta, monkeypatch):
     ))
     assert run(config()).reason == "session_stop_loss_limit_reached"
     cycle.assert_not_called()
+
+@pytest.mark.parametrize("rising", [True, False])
+def test_baseline_paper_cycle_runs_without_openai(beta, monkeypatch, rising):
+    import json
+    from lockean_lite.ai_recommendation_provider import StructuredAIRecommendationProvider
+
+    module, _, cycle, _ = beta
+    closes = [Decimal("470")] * 15 + [Decimal("475" if rising else "465")] * 5
+    daily = Mock(return_value=SimpleNamespace(
+        bars=tuple(SimpleNamespace(close=close) for close in closes),
+    ))
+    quotes = Mock(return_value=[
+        SimpleNamespace(underlying_symbol="SPY", option_type="call", strike=Decimal("475"),
+                        ask_price=Decimal("2"), bid_price=Decimal("1.9"), expiration=date(2024, 1, 5)),
+        SimpleNamespace(underlying_symbol="SPY", option_type="call", strike=Decimal("480"),
+                        ask_price=Decimal("1.1"), bid_price=Decimal("1"), expiration=date(2024, 1, 5)),
+    ])
+    monkeypatch.setattr(module, "read_spy_daily_evidence", daily)
+    monkeypatch.setattr(module, "read_spy_directional_candidate_quotes", quotes)
+
+    def production(*, session_clients, agent_activity_mode, **kwargs):
+        assert agent_activity_mode == "profit_first"
+        response = json.loads(session_clients.model("ignored prompt"))
+        provider = StructuredAIRecommendationProvider(
+            proposal_id_provider=lambda: "baseline-test", model_callable=lambda _: json.dumps(response),
+        )
+        recommendation = provider(())
+        if rising:
+            assert recommendation.contracts == 1
+            assert (recommendation.buy_strike, recommendation.sell_strike) == (
+                Decimal("475"), Decimal("480"),
+            )
+            return SimpleNamespace(status="REJECTED", reason="max_loss_exceeds_limit")
+        assert recommendation is None
+        return SimpleNamespace(status="NO_TRADE", reason="agent_declined_trade")
+
+    cycle.side_effect = production
+    report = run(BetaSessionConfig(alpaca_key="paper", alpaca_secret="secret", signal_mode="baseline_rule"))
+
+    assert report.status == "HOLD"
+    assert report.reason == ("max_loss_exceeds_limit" if rising else "baseline_no_trade")
+    module.create_openai_recommendation_model.assert_not_called()
+    daily.assert_called_once()
+    assert quotes.call_count == int(rising)
+
+
+def test_baseline_mode_preserves_stop_loss_halt(beta):
+    module, _, cycle, client = beta
+    client.get_orders.return_value = [SimpleNamespace(
+        id="stop", client_order_id="lockean-sl-call-confirmed", filled_qty="1", filled_at=NOW,
+    )]
+    report = run(BetaSessionConfig(alpaca_key="paper", alpaca_secret="secret", signal_mode="baseline_rule"))
+    assert (report.status, report.reason) == ("HOLD", "session_stop_loss_limit_reached")
+    cycle.assert_not_called()
+    module.create_openai_recommendation_model.assert_not_called()

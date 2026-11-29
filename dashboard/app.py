@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -45,6 +45,8 @@ SAMPLE_START = date(2024, 1, 2)
 SAMPLE_END = date(2024, 6, 28)
 PROTECTED_START = date(2026, 10, 20)
 PROTECTED_END = date(2026, 12, 31)
+DECISION_LOG_TAB = "Decision & Authority Log"
+LIVE_SIGNAL_LABELS = {"baseline_rule": "Baseline Rule · SMA (Free)", "ai_provider": "AI Provider · OpenAI"}
 
 
 st.set_page_config(
@@ -70,7 +72,7 @@ st.markdown(
     f"""
     <style>
       .stApp {{ background: {BG}; color: {INK}; }}
-      .block-container {{ max-width: 1280px; padding-top: 1.6rem; padding-bottom: 3rem; }}
+      .block-container {{ max-width: 1280px; padding-top: 2.5rem; padding-bottom: 3rem; }}
       #MainMenu, footer {{ visibility: hidden; }}
       .hero {{
         border: 1px solid {LINE}; border-radius: 16px; padding: 22px 24px;
@@ -203,7 +205,12 @@ def live_control_room(config: BetaSessionConfig) -> None:
         unsafe_allow_html=True,
     )
 
-    render_cycle_action(config)
+    if clock and not clock.is_open:
+        st.info(
+            "Market is currently closed—you can still run historical backtests anytime, "
+            "or queue a paper decision cycle for next market open."
+        )
+    render_cycle_action(config, clock)
 
     cols = st.columns(4)
     cards = [
@@ -373,7 +380,12 @@ def demo_snapshot():
     return create_paper_portfolio_snapshot(account=account, positions=())
 
 
+def cancel_queued_cycle() -> None:
+    st.session_state.pop("queued_paper_cycle", None)
+
+
 def clear_paper_session() -> None:
+    cancel_queued_cycle()
     for name in ("paper_connection", "paper_telemetry", "live_decisions", "backtest_result"):
         st.session_state.pop(name, None)
 
@@ -407,11 +419,11 @@ def sidebar_controls() -> BetaSessionConfig:
             "Alpaca Paper Secret Key", type="password", key="paper_secret",
             on_change=clear_paper_session,
         )
-        openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key")
+        openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key", on_change=cancel_queued_cycle)
         st.subheader("Risk Limits")
-        position_cap = st.slider("Position Cap", 1, 5, 5)
-        proposal_loss = st.slider("Per-Proposal Max Loss", 25, 150, 150, step=5, format="$%d")
-        daily_loss = st.slider("Daily Loss Halt", 50, 750, 750, step=25, format="$%d")
+        position_cap = st.slider("Position Cap", 1, 5, 5, on_change=cancel_queued_cycle)
+        proposal_loss = st.slider("Per-Proposal Max Loss", 25, 150, 150, step=5, format="$%d", on_change=cancel_queued_cycle)
+        daily_loss = st.slider("Daily Loss Halt", 50, 750, 750, step=25, format="$%d", on_change=cancel_queued_cycle)
         config = BetaSessionConfig(
             alpaca_key=key.strip(),
             alpaca_secret=secret.strip(),
@@ -439,7 +451,10 @@ def sidebar_controls() -> BetaSessionConfig:
 
 
 def welcome() -> None:
-    with st.expander("Welcome & 2-Minute Setup Guide", expanded=True):
+    with st.expander(
+        "Welcome & 2-Minute Setup Guide",
+        expanded=st.session_state.get("paper_connection") != "verified",
+    ):
         demo, paper = st.columns(2)
         with demo:
             st.markdown("**Option A · Instant Test Drive**")
@@ -449,63 +464,123 @@ def welcome() -> None:
             st.markdown(
                 "1. [Create a free Alpaca account](https://app.alpaca.markets/signup) "
                 "and switch to **Paper Trading**. Your paper account uses free virtual money.\n"
-                "2. Open **API Keys**, choose **Generate New Key**, and copy the Key ID and Secret.\n"
+                "2. Open **API Keys**, choose **Generate New Key**, and copy the Key ID and Secret. "
+                "(Note: Alpaca only shows your Secret Key once at creation—click Regenerate "
+                "if you only see a Key ID).\n"
                 "3. Paste both into the sidebar and select **Test Paper Connection**. "
                 "[Add an OpenAI key](https://platform.openai.com/api-keys) for AI backtests "
-                "or to enable paper decision cycles. OpenAI usage may incur charges."
+                "or AI paper decisions. The SMA paper mode works with Alpaca keys alone. "
+                "OpenAI usage may incur charges."
             )
     st.link_button("Give Beta Feedback", "https://lockean-design-003-feedback.pages.dev/", type="primary")
 
 
-def render_cycle_action(config: BetaSessionConfig) -> None:
+def run_and_record_paper_cycle(config: BetaSessionConfig) -> None:
+    cancel_queued_cycle()
+    with st.spinner("Evaluating one SPY paper cycle…"):
+        try:
+            report = run_single_beta_cycle(config)
+        except Exception:
+            report = BetaCycleReport(
+                "SUBMISSION_UNCONFIRMED", "cycle_interrupted",
+                "The cycle was interrupted. Check Alpaca paper orders before retrying.",
+            )
+    records = st.session_state.get("live_decisions", ())
+    st.session_state.live_decisions = (*records[-19:], (datetime.now(NEW_YORK), report))
+    if report.status == "SUBMISSION_UNCONFIRMED":
+        st.session_state.paper_reconciliation_required = True
+    if report.status == "SUBMITTED":
+        refresh_paper_connection(config)
+    st.rerun()
+
+
+@st.fragment(run_every=30)
+def monitor_queued_paper_cycle(config: BetaSessionConfig) -> None:
+    opening = st.session_state.get("queued_paper_cycle")
+    if opening is None:
+        return
+    if (
+        st.session_state.get("paper_connection") != "verified"
+        or st.session_state.get("paper_reconciliation_required")
+    ):
+        cancel_queued_cycle()
+        st.rerun()
+
+    now = datetime.now(NEW_YORK)
+    if now >= opening + timedelta(minutes=15):
+        cancel_queued_cycle()
+        st.session_state.paper_queue_expired = True
+        st.rerun()
+    if now >= opening:
+        run_and_record_paper_cycle(config)
+
+
+def open_decision_log() -> None:
+    st.session_state.dashboard_tab = DECISION_LOG_TAB
+
+
+def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     connected = st.session_state.get("paper_connection") == "verified"
+    mode = st.selectbox(
+        "Decision Signal Mode", tuple(LIVE_SIGNAL_LABELS),
+        format_func=LIVE_SIGNAL_LABELS.__getitem__, on_change=cancel_queued_cycle,
+    )
+    config = replace(config, signal_mode=mode)
     if st.session_state.get("paper_reconciliation_required"):
         st.warning("The previous order outcome is unconfirmed. Check your Alpaca paper orders before continuing.")
         if st.button("I checked my paper orders"):
             st.session_state.paper_reconciliation_required = False
             st.rerun()
 
-    clicked = st.button(
-        "Run 1 Decision Cycle (SPY)",
-        type="primary",
-        disabled=(
-            not connected or not config.openai_key
-            or st.session_state.get("paper_reconciliation_required", False)
-        ),
-    )
-    if connected and not config.openai_key:
-        st.caption("Add an OpenAI API key to enable a paper decision cycle.")
-    if clicked:
-        with st.spinner("Evaluating one SPY paper cycle…"):
-            try:
-                report = run_single_beta_cycle(config)
-            except Exception:
-                report = BetaCycleReport(
-                    "SUBMISSION_UNCONFIRMED", "cycle_interrupted",
-                    "The cycle was interrupted. Check Alpaca paper orders before retrying.",
-                )
-        records = st.session_state.get("live_decisions", ())
-        st.session_state.live_decisions = (*records[-19:], (datetime.now(NEW_YORK), report))
-        if report.status == "SUBMISSION_UNCONFIRMED":
-            st.session_state.paper_reconciliation_required = True
-        if report.status == "SUBMITTED":
-            refresh_paper_connection(config)
-        st.rerun()
+    needs_openai = mode == "ai_provider" and not config.openai_key
+    blocked = not connected or needs_openai or st.session_state.get("paper_reconciliation_required", False)
+    if st.button("Run 1 Decision Cycle (SPY)", type="primary", disabled=blocked):
+        run_and_record_paper_cycle(config)
 
     if st.session_state.get("live_decisions"):
         _, last = st.session_state.live_decisions[-1]
+        text = f"{last.message} ({last.reason})"
         if last.status == "SUBMITTED":
-            st.success(f"EXECUTED · {last.message} Fill status is in Recent Broker Orders.")
+            st.success(f"EXECUTED · {text} Fill status is in Recent Broker Orders.")
         elif last.status == "SUBMISSION_UNCONFIRMED":
-            st.warning(f"SUBMISSION_UNCONFIRMED · {last.message}")
+            st.warning(f"SUBMISSION_UNCONFIRMED · {text}")
         else:
-            st.info(f"HOLD · {last.message}")
+            st.info(f"HOLD · {text}")
+        st.button("View Decision & Authority Log", on_click=open_decision_log)
+    if connected and needs_openai:
+        st.caption("Add an OpenAI API key or select Baseline Rule to run a paper cycle.")
+
+    opening = st.session_state.get("queued_paper_cycle")
+    if opening is not None:
+        st.info(f"One paper cycle queued for {opening:%a %b %d at %H:%M %Z}. Keep this session open.")
+        if st.button("Cancel Queued Cycle"):
+            cancel_queued_cycle()
+            st.rerun()
+        monitor_queued_paper_cycle(config)
+    elif connected and clock and not clock.is_open:
+        if st.button("Queue 1 Paper Cycle for Next Open", disabled=blocked):
+            with st.spinner("Checking the next market open…"):
+                try:
+                    with paper_client(config) as client:
+                        latest_clock = client.get_clock()
+                    next_open = latest_clock.next_open
+                    if latest_clock.is_open or next_open <= datetime.now(NEW_YORK):
+                        st.info("The market clock changed. Refresh paper telemetry before queuing.")
+                    else:
+                        st.session_state.queued_paper_cycle = next_open.astimezone(NEW_YORK)
+                        st.rerun()
+                except Exception:
+                    st.error("Could not verify the next market open. Try refreshing paper telemetry.")
+        st.caption("The queue runs once while this browser session stays connected, or expires 15 minutes after the open.")
+    if st.session_state.pop("paper_queue_expired", False):
+        st.warning("The queued cycle expired. Run a new cycle manually.")
     if connected and st.button("Refresh Paper Telemetry"):
         refresh_paper_connection(config)
         st.rerun()
 
 
 def backtest_sandbox(config: BetaSessionConfig) -> None:
+    st.caption("Simulated historical replay only — does not modify your live Alpaca Paper account balance.")
     connected = st.session_state.get("paper_connection") == "verified"
     source_options = ["Built-in SPY sample"]
     if connected:
@@ -630,7 +705,10 @@ def decision_log() -> None:
 
 config = sidebar_controls()
 welcome()
-live, sandbox, log = st.tabs(["Live Control Room", "Strategy Backtest Sandbox", "Decision & Authority Log"])
+live, sandbox, log = st.tabs(
+    ["Live Control Room", "Strategy Backtest Sandbox", DECISION_LOG_TAB],
+    key="dashboard_tab", on_change="rerun",
+)
 with live:
     live_control_room(config)
 with sandbox:
