@@ -548,15 +548,69 @@ def monitor_queued_paper_cycle(config: BetaSessionConfig) -> None:
         run_and_record_paper_cycle(config)
 
 
+STRATEGY_PLAYBOOK = {
+    "baseline_rule": (
+        "Follows steady trends by buying when the short-term average price rises above the longer-term average.",
+        "Steady upward or downward trending days. The long-only rule can sit out downtrends.",
+        "Choppy, sideways markets where price bounces back and forth (whipsaws).",
+    ),
+    "rsi_mean_reversion": (
+        "Looks for rubber-band stretches: buys when a stock drops too fast and looks oversold, then sells in replay when it bounces back.",
+        "Sideways, range-bound, or choppy markets.",
+        "Strong market crashes where 'oversold' keeps dropping.",
+    ),
+    "momentum_breakout": (
+        "Jumps on strong surges when price breaks above its recent high.",
+        "High-energy news days or strong morning breakouts. This rule evaluates completed bars.",
+        "False breakouts that quickly reverse back into the range.",
+    ),
+    "ai_provider": (
+        "Uses AI to weigh recent price action and any custom thesis you provide before proposing a trade.",
+        "Mixed conditions where context matters.",
+        "Uses OpenAI API credits whenever it requests a recommendation. A backtest can make multiple requests.",
+    ),
+}
+
+
+def render_strategy_guide(config: BetaSessionConfig) -> None:
+    strategy = getattr(config, "strategy", None)
+    mode = strategy.base_rule_type if strategy else getattr(config, "signal_mode", "baseline_rule")
+    summary, market, caution = STRATEGY_PLAYBOOK[mode]
+    with st.container(border=True):
+        st.markdown(f"**What This Strategy Does · {STRATEGY_LABELS[mode]}**")
+        st.markdown(f"{summary}\n\n**Best Market:** {market}  \n**Watch Out For:** {caution}")
+        if strategy:
+            st.text(f"Custom strategy: {strategy.strategy_name}")
+            if mode == "baseline_rule":
+                st.caption(f"Fast SMA: {strategy.param_1} bars · Slow SMA: {strategy.param_2} bars")
+            elif mode == "rsi_mean_reversion":
+                st.caption(
+                    f"RSI period: {strategy.param_1} bars · Entry threshold: {strategy.param_2} "
+                    f"· Exit threshold: {strategy.exit_threshold}"
+                )
+            else:
+                st.caption(f"Breakout lookback: {strategy.param_1} bars")
+            if strategy.custom_ai_instructions.strip():
+                st.caption("Your AI thesis")
+                st.text(strategy.custom_ai_instructions)
+
+
 def select_strategy(config: BetaSessionConfig) -> BetaSessionConfig:
     saved = st.session_state.setdefault("saved_strategies", {})
     labels = {**STRATEGY_LABELS, **{key: f"Custom · {item.strategy_name}" for key, item in saved.items()}}
-    mode = st.selectbox(
+    selector, builder = st.columns([3, 2])
+    mode = selector.selectbox(
         "Strategy Selector", tuple(labels), format_func=labels.__getitem__,
         on_change=reset_cycle_scheduling,
         help="This selection applies to the live paper cycle and the historical sandbox.",
     )
-    with st.expander("Create Custom Strategy (Guided Builder)"):
+    with builder.expander("Create Custom Strategy (Guided Builder)"):
+        with st.expander("Beginner Cheat Sheet: Which Template Should I Pick?"):
+            st.markdown(
+                "- **SMA Trend Crossover:** Ride a steady trend, like staying on a moving walkway.\n"
+                "- **RSI Mean Reversion:** Look for a price that may snap back like a stretched rubber band.\n"
+                "- **Momentum Breakout:** Wait for price to break out of its recent range, then follow the move."
+            )
         st.write("Start with a built-in rule, adjust its parameters, then save it for this browser session.")
         name = st.text_input("Strategy name", max_chars=60)
         rule = st.selectbox("Base rule", tuple(STRATEGY_LABELS)[:-1], format_func=STRATEGY_LABELS.__getitem__)
@@ -565,15 +619,21 @@ def select_strategy(config: BetaSessionConfig) -> BetaSessionConfig:
         if rule == "baseline_rule":
             st.caption("A short average reacts faster. Enter when it is above the long average and exit when it falls back.")
             first = st.slider("Fast SMA bars", 1, 199, 5)
+            st.caption("Left reacts faster to recent moves. Right smooths more of the noise.")
             second = st.slider("Slow SMA bars", 2, 200, 20)
+            st.caption("Left makes the comparison follow price more closely. Right uses a longer, steadier trend.")
         elif rule == "rsi_mean_reversion":
             st.caption("RSI compares recent gains with losses on a 0–100 scale. A low reading can trigger entry and a higher reading can trigger exit.")
             first = st.slider("RSI period", 1, 200, 14)
+            st.caption("Left makes RSI react faster. Right averages more price moves and changes more slowly.")
             second = st.slider("Oversold entry threshold", 1, 99, 30)
+            st.caption("Left waits for a deeper drop. Right can signal entry sooner.")
             exit_rsi = st.slider("Exit threshold", 1, 99, 55)
+            st.caption("Left takes a smaller bounce as an exit signal. Right waits for a stronger bounce in replay.")
         else:
             st.caption("Enter above the highest price of the prior bars. The historical rule exits below their lowest price.")
             first = st.slider("Breakout lookback bars", 1, 200, 10)
+            st.caption("Left compares price with a shorter, easier-to-break range. Right requires a break beyond more history.")
         thesis = st.text_area(
             "Optional AI thesis", max_chars=600,
             help="With an OpenAI key, the AI reviews eligible entry signals using this thesis. Risk gates still apply. Keep credentials out of this field.",
@@ -677,7 +737,10 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
 def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
     with st.container(border=True):
         st.subheader("Continuous Auto-Session (Active Tab)")
-        st.caption("Keep this tab open to run continuously. Leaving the Live Control Room stops the session.")
+        st.caption(
+            "Keep this browser tab open and remain on Live Control Room—switching tabs stops the active loop."
+            " This means tabs within the dashboard. A connected browser tab can still run in the background."
+        )
         running = st.session_state.get("active_auto_session") is not None
         cadence = st.selectbox("Cadence", (1, 5, 15), format_func=lambda value: (
             "Every 1 min" if value == 1 else f"Every {value} mins"
@@ -912,8 +975,10 @@ live, sandbox, log = st.tabs(
 if st.session_state.get("dashboard_tab", LIVE_TAB) != LIVE_TAB:
     stop_auto_session("Stopped because the Live Control Room tab was left.")
 with live:
+    render_strategy_guide(config)
     live_control_room(config)
 with sandbox:
+    render_strategy_guide(config)
     backtest_sandbox(config)
 with log:
     decision_log()

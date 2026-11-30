@@ -275,3 +275,17 @@ def test_auto_session_stops_on_fresh_closed_clock_before_submission(monkeypatch)
     assert "market is closed" in app.session_state["auto_session_stop"]
     assert app.session_state["auto_session_progress"].cycles_completed == 0
     cycle.assert_not_called()
+
+@pytest.mark.parametrize(("mode", "title", "excerpt"), [
+    ("baseline_rule", "SMA Trend Crossover", "Follows steady trends"),
+    ("rsi_mean_reversion", "RSI Mean Reversion", "rubber-band stretches"),
+    ("momentum_breakout", "Momentum Breakout", "Jumps on strong surges"),
+    ("ai_provider", "AI Provider · OpenAI", "Uses AI to weigh recent price action"),
+])
+def test_strategy_guide_renders_in_live_and_sandbox(mode, title, excerpt):
+    app = AppTest.from_file(str(APP)).run()
+    control(app.selectbox, "Strategy Selector").select(mode).run()
+    assert not app.exception
+    assert sum(f"What This Strategy Does · {title}" in item.value for item in app.markdown) == 2
+    assert sum(excerpt in item.value and "Best Market" in item.value
+               and "Watch Out For" in item.value for item in app.markdown) == 2
