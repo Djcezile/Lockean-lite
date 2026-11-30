@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -27,7 +27,9 @@ from alpaca.trading.requests import GetOrdersRequest
 from requests.exceptions import Timeout
 
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
-from lockean_lite.backtest_runner import BacktestConfig, run_historical_backtest
+from lockean_lite.backtest_runner import (
+    STRATEGY_LABELS, BacktestConfig, StrategyConfig, run_historical_backtest,
+)
 from lockean_lite.beta_session import (
     BetaSessionConfig,
     configure_beta_alpaca_timeouts,
@@ -47,7 +49,7 @@ SAMPLE_END = date(2024, 6, 28)
 PROTECTED_START = date(2026, 10, 20)
 PROTECTED_END = date(2026, 12, 31)
 DECISION_LOG_TAB = "Decision & Authority Log"
-LIVE_SIGNAL_LABELS = {"baseline_rule": "Baseline Rule · SMA (Free)", "ai_provider": "AI Provider · OpenAI"}
+LIVE_TAB = "Live Control Room"
 
 
 st.set_page_config(
@@ -385,8 +387,18 @@ def cancel_queued_cycle() -> None:
     st.session_state.pop("queued_paper_cycle", None)
 
 
-def clear_paper_session() -> None:
+def stop_auto_session(reason: str = "Stopped because session settings changed.") -> None:
+    if st.session_state.pop("active_auto_session", None) is not None:
+        st.session_state.auto_session_stop = reason
+
+
+def reset_cycle_scheduling() -> None:
     cancel_queued_cycle()
+    stop_auto_session()
+
+
+def clear_paper_session() -> None:
+    reset_cycle_scheduling()
     for name in ("paper_connection", "paper_telemetry", "live_decisions", "backtest_result"):
         st.session_state.pop(name, None)
 
@@ -420,11 +432,11 @@ def sidebar_controls() -> BetaSessionConfig:
             "Alpaca Paper Secret Key", type="password", key="paper_secret",
             on_change=clear_paper_session,
         )
-        openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key", on_change=cancel_queued_cycle)
+        openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key", on_change=reset_cycle_scheduling)
         st.subheader("Risk Limits")
-        position_cap = st.slider("Position Cap", 1, 5, 5, on_change=cancel_queued_cycle)
-        proposal_loss = st.slider("Per-Proposal Max Loss", 25, 150, 150, step=5, format="$%d", on_change=cancel_queued_cycle)
-        daily_loss = st.slider("Daily Loss Halt", 50, 750, 750, step=25, format="$%d", on_change=cancel_queued_cycle)
+        position_cap = st.slider("Position Cap", 1, 5, 5, on_change=reset_cycle_scheduling)
+        proposal_loss = st.slider("Per-Proposal Max Loss", 25, 150, 150, step=5, format="$%d", on_change=reset_cycle_scheduling)
+        daily_loss = st.slider("Daily Loss Halt", 50, 750, 750, step=25, format="$%d", on_change=reset_cycle_scheduling)
         config = BetaSessionConfig(
             alpaca_key=key.strip(),
             alpaca_secret=secret.strip(),
@@ -489,7 +501,7 @@ def welcome() -> None:
     )
 
 
-def run_and_record_paper_cycle(config: BetaSessionConfig) -> None:
+def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True) -> BetaCycleReport:
     cancel_queued_cycle()
     with st.status("Executing automated SPY decision cycle...", expanded=True):
         st.caption("The cycle follows these stages in order and can stop early at a safety check.")
@@ -510,7 +522,9 @@ def run_and_record_paper_cycle(config: BetaSessionConfig) -> None:
         st.session_state.paper_reconciliation_required = True
     if report.status == "SUBMITTED":
         refresh_paper_connection(config)
-    st.rerun()
+    if rerun:
+        st.rerun()
+    return report
 
 
 @st.fragment(run_every=30)
@@ -534,30 +548,192 @@ def monitor_queued_paper_cycle(config: BetaSessionConfig) -> None:
         run_and_record_paper_cycle(config)
 
 
+def select_strategy(config: BetaSessionConfig) -> BetaSessionConfig:
+    saved = st.session_state.setdefault("saved_strategies", {})
+    labels = {**STRATEGY_LABELS, **{key: f"Custom · {item.strategy_name}" for key, item in saved.items()}}
+    mode = st.selectbox(
+        "Strategy Selector", tuple(labels), format_func=labels.__getitem__,
+        on_change=reset_cycle_scheduling,
+        help="This selection applies to the live paper cycle and the historical sandbox.",
+    )
+    with st.expander("Create Custom Strategy (Guided Builder)"):
+        st.write("Start with a built-in rule, adjust its parameters, then save it for this browser session.")
+        name = st.text_input("Strategy name", max_chars=60)
+        rule = st.selectbox("Base rule", tuple(STRATEGY_LABELS)[:-1], format_func=STRATEGY_LABELS.__getitem__)
+        second = None
+        exit_rsi = 55
+        if rule == "baseline_rule":
+            st.caption("A short average reacts faster. Enter when it is above the long average and exit when it falls back.")
+            first = st.slider("Fast SMA bars", 1, 199, 5)
+            second = st.slider("Slow SMA bars", 2, 200, 20)
+        elif rule == "rsi_mean_reversion":
+            st.caption("RSI compares recent gains with losses on a 0–100 scale. A low reading can trigger entry and a higher reading can trigger exit.")
+            first = st.slider("RSI period", 1, 200, 14)
+            second = st.slider("Oversold entry threshold", 1, 99, 30)
+            exit_rsi = st.slider("Exit threshold", 1, 99, 55)
+        else:
+            st.caption("Enter above the highest price of the prior bars. The historical rule exits below their lowest price.")
+            first = st.slider("Breakout lookback bars", 1, 200, 10)
+        thesis = st.text_area(
+            "Optional AI thesis", max_chars=600,
+            help="With an OpenAI key, the AI reviews eligible entry signals using this thesis. Risk gates still apply. Keep credentials out of this field.",
+        )
+        if st.button("Save Strategy to My Session"):
+            try:
+                strategy = StrategyConfig(name.strip(), rule, first, second, thesis, exit_rsi)
+                saved[f"custom:{name.strip().casefold()}"] = strategy
+                reset_cycle_scheduling()
+                st.rerun()
+            except ValueError as error:
+                st.error(str(error))
+    if not {"signal_mode", "strategy"}.issubset(item.name for item in fields(config) if item.init):
+        return config
+    selected = saved.get(mode)
+    return replace(config, signal_mode=selected.base_rule_type if selected else mode, strategy=selected)
+
+
+@dataclass(frozen=True)
+class AutoSession:
+    cadence_seconds: int
+    max_cycles: int
+    market_date: date
+    cycles_completed: int = 0
+    last_run: datetime | None = None
+
+
+def auto_session_breaker(
+    session: AutoSession, *, market_open: bool, report: BetaCycleReport | None = None,
+) -> str | None:
+    if report is not None:
+        if report.status == "SUBMISSION_UNCONFIRMED":
+            return "Submission unconfirmed. Review paper orders before continuing."
+        alerts = {
+            "session_stop_loss_limit_reached": "Session entry halted after confirmed stop-loss.",
+            "daily_loss_limit_reached": "Daily loss halt reached.",
+            "market_closed": "Alpaca reports the market is closed.",
+            "end_of_day_entry_cutoff": "The end-of-day entry cutoff was reached.",
+            "provider_timeout": "A provider timed out.",
+            "ai_request_failed": "OpenAI could not complete the request.",
+            "ai_invalid_response": "OpenAI returned an unusable response.",
+            "cycle_unavailable": "The paper cycle could not verify provider state.",
+        }
+        if report.reason in alerts:
+            return alerts[report.reason]
+    if not market_open:
+        return "Alpaca reports the market is closed."
+    if session.cycles_completed >= session.max_cycles:
+        return "Maximum cycles reached."
+    return None
+
+
+def read_auto_clock(config: BetaSessionConfig):
+    with paper_client(config) as client:
+        clock = client.get_clock()
+    if clock.timestamp.utcoffset() is None or clock.next_close.utcoffset() is None:
+        raise ValueError("Invalid Alpaca clock.")
+    return clock
+
+
+@st.fragment(run_every=10)
+def monitor_auto_session(config: BetaSessionConfig) -> None:
+    session = st.session_state.get("active_auto_session")
+    if session is None:
+        return
+    if (
+        st.session_state.get("dashboard_tab", LIVE_TAB) != LIVE_TAB
+        or st.session_state.get("paper_connection") != "verified"
+        or st.session_state.get("paper_reconciliation_required")
+    ):
+        stop_auto_session("The live tab or verified paper connection is no longer active.")
+        st.rerun()
+
+    try:
+        clock = read_auto_clock(config)
+        now = clock.timestamp.astimezone(NEW_YORK)
+    except Exception:
+        stop_auto_session("Could not verify the Alpaca market clock.")
+        st.rerun()
+
+    reason = auto_session_breaker(session, market_open=clock.is_open)
+    if reason or now.date() != session.market_date or now >= clock.next_close:
+        stop_auto_session(reason or "The current market session ended.")
+        st.rerun()
+
+    if session.last_run is None or now >= session.last_run + timedelta(seconds=session.cadence_seconds):
+        session = replace(session, cycles_completed=session.cycles_completed + 1, last_run=now)
+        st.session_state.active_auto_session = session
+        st.session_state.auto_session_progress = session
+        report = run_and_record_paper_cycle(config, rerun=False)
+        reason = auto_session_breaker(session, market_open=True, report=report)
+        if reason:
+            stop_auto_session(reason)
+        st.rerun()
+
+    st.success(f"RUNNING · Cycle {session.cycles_completed}/{session.max_cycles}")
+    if session.last_run:
+        st.caption(f"Last run {session.last_run:%b %d %H:%M:%S %Z}")
+
+
+def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
+    with st.container(border=True):
+        st.subheader("Continuous Auto-Session (Active Tab)")
+        st.caption("Keep this tab open to run continuously. Leaving the Live Control Room stops the session.")
+        running = st.session_state.get("active_auto_session") is not None
+        cadence = st.selectbox("Cadence", (1, 5, 15), format_func=lambda value: (
+            "Every 1 min" if value == 1 else f"Every {value} mins"
+        ), disabled=running)
+        cap = st.number_input("Max Cycles", min_value=1, max_value=100, value=25, disabled=running)
+        if running:
+            if st.button("Stop Auto-Session"):
+                stop_auto_session("Stopped by tester.")
+                st.rerun()
+            monitor_auto_session(config)
+        else:
+            can_start = not blocked and not st.session_state.get("queued_paper_cycle")
+            if st.button("Start Auto-Session", disabled=not can_start):
+                try:
+                    clock = read_auto_clock(config)
+                    if not clock.is_open or clock.timestamp >= clock.next_close:
+                        st.info("Alpaca reports the market is closed.")
+                    else:
+                        session = AutoSession(
+                            cadence * 60, cap, clock.timestamp.astimezone(NEW_YORK).date(),
+                        )
+                        st.session_state.active_auto_session = session
+                        st.session_state.auto_session_progress = session
+                        st.session_state.pop("auto_session_stop", None)
+                        st.rerun()
+                except Exception:
+                    st.error("Could not verify the Alpaca market clock.")
+            reason = st.session_state.get("auto_session_stop")
+            if reason:
+                session = st.session_state.auto_session_progress
+                st.info(f"STOPPED · Cycle {session.cycles_completed}/{session.max_cycles} · {reason}")
+                if session.last_run:
+                    st.caption(f"Last run {session.last_run:%b %d %H:%M:%S %Z}")
+
+
 def open_decision_log() -> None:
     st.session_state.dashboard_tab = DECISION_LOG_TAB
 
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not any(item.name == "signal_mode" and item.init for item in fields(config)):
-        cancel_queued_cycle()
+    if not {"signal_mode", "strategy"}.issubset(item.name for item in fields(config) if item.init):
+        reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
     connected = st.session_state.get("paper_connection") == "verified"
-    mode = st.selectbox(
-        "Decision Signal Mode", tuple(LIVE_SIGNAL_LABELS),
-        format_func=LIVE_SIGNAL_LABELS.__getitem__, on_change=cancel_queued_cycle,
-    )
-    config = replace(config, signal_mode=mode)
     if st.session_state.get("paper_reconciliation_required"):
         st.warning("The previous order outcome is unconfirmed. Check your Alpaca paper orders before continuing.")
         if st.button("I checked my paper orders"):
             st.session_state.paper_reconciliation_required = False
             st.rerun()
 
-    needs_openai = mode == "ai_provider" and not config.openai_key
+    needs_openai = config.signal_mode == "ai_provider" and not config.openai_key
     blocked = not connected or needs_openai or st.session_state.get("paper_reconciliation_required", False)
+    render_auto_session(config, blocked=blocked)
+    blocked = blocked or st.session_state.get("active_auto_session") is not None
     st.caption(
         "Runs one complete autonomous loop: Live SPY Market Data → Signal Proposal → "
         "Lockean Authority & Risk Check → Alpaca Paper Order Submission (if approved)."
@@ -576,7 +752,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
             st.info(f"HOLD · {text}")
         st.button("View Decision & Authority Log", on_click=open_decision_log)
     if connected and needs_openai:
-        st.caption("Add an OpenAI API key or select Baseline Rule to run a paper cycle.")
+        st.caption("Add an OpenAI API key or choose a deterministic strategy to run a paper cycle.")
 
     opening = st.session_state.get("queued_paper_cycle")
     if opening is not None:
@@ -631,12 +807,7 @@ def backtest_sandbox(config: BetaSessionConfig) -> None:
     initial = cash.number_input("Initial Cash ($)", min_value=100.0, value=10000.0, step=100.0)
     slip = slippage.number_input("Slippage (bps)", min_value=0.0, max_value=999.0, value=5.0)
     fee = fees.number_input("Fee per Order ($)", min_value=0.0, value=0.0, step=0.25)
-    mode = st.selectbox(
-        "Signal Mode", ("baseline_rule", "ai_provider"),
-        format_func=lambda value: (
-            "Baseline rule · SMA" if value == "baseline_rule" else "AI provider · OpenAI"
-        ),
-    )
+    mode = getattr(config, "signal_mode", "baseline_rule")
     if mode == "ai_provider" and not config.openai_key:
         st.caption("Add an OpenAI API key in the sidebar to run AI backtests.")
 
@@ -660,8 +831,9 @@ def backtest_sandbox(config: BetaSessionConfig) -> None:
             "start": datetime.combine(start, time.min, tzinfo=NEW_YORK),
             "end": datetime.combine(end, time.max, tzinfo=NEW_YORK),
             "signal_mode": mode,
+            "strategy": getattr(config, "strategy", None),
             "config": run_config,
-            "openai_api_key": config.openai_key if mode == "ai_provider" else None,
+            "openai_api_key": config.openai_key or None,
         }
         try:
             with st.spinner("Replaying completed bars…"):
@@ -689,8 +861,7 @@ def backtest_sandbox(config: BetaSessionConfig) -> None:
     backtest = st.session_state.get("backtest_result")
     if backtest:
         label, symbol, result = backtest
-        model = "SMA baseline" if result.signal_mode == "baseline_rule" else "OpenAI"
-        st.caption(f"{symbol} · {label} · {model}")
+        st.caption(f"{symbol} · {label} · {result.strategy_name}")
         metrics = st.columns(3)
         metrics[0].metric("Total Return", f"{result.total_return_pct:.2f}%")
         metrics[1].metric("Max Drawdown", f"{result.max_drawdown_pct:.2f}%")
@@ -719,7 +890,7 @@ def decision_log() -> None:
     backtest = st.session_state.get("backtest_result")
     if backtest:
         _, symbol, result = backtest
-        st.caption(f"{symbol} · {result.signal_mode}")
+        st.caption(f"{symbol} · {result.strategy_name}")
         rows = result.to_dict()["decisions"]
         for row in rows:
             row["authority"] = (
@@ -733,10 +904,13 @@ def decision_log() -> None:
 
 config = sidebar_controls()
 welcome()
+config = select_strategy(config)
 live, sandbox, log = st.tabs(
-    ["Live Control Room", "Strategy Backtest Sandbox", DECISION_LOG_TAB],
+    [LIVE_TAB, "Strategy Backtest Sandbox", DECISION_LOG_TAB],
     key="dashboard_tab", on_change="rerun",
 )
+if st.session_state.get("dashboard_tab", LIVE_TAB) != LIVE_TAB:
+    stop_auto_session("Stopped because the Live Control Room tab was left.")
 with live:
     live_control_room(config)
 with sandbox:

@@ -21,6 +21,9 @@ from lockean_lite.alpaca_credentials import PAPER_ALPACA_URL, PaperEndpointError
 from lockean_lite.alpaca_option_quote_adapter import read_spy_directional_candidate_quotes
 from lockean_lite.automation.session_plan import following_friday
 from lockean_lite.autonomous_session import DEFAULT_EOD_ENTRY_CUTOFF_MINUTES
+from lockean_lite.backtest_runner import (
+    StrategyConfig, resolve_strategy, strategy_context, strategy_signal,
+)
 from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.evidence_ingestion import read_spy_daily_evidence
 from lockean_lite.execution_gateway import PaperSubmissionUnconfirmed
@@ -66,6 +69,7 @@ class BetaSessionConfig:
     alpaca_base_url: str = field(default=PAPER_ALPACA_URL, repr=False)
     maximum_allowed_loss: Decimal = Decimal("150")
     signal_mode: str = "ai_provider"
+    strategy: StrategyConfig | None = None
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -131,22 +135,25 @@ def _error_report(error: Exception) -> BetaCycleReport:
 
 def _baseline_recommendation(
     *, trading, stock, options, completed_through: date, expiration: date,
-    maximum_allowed_loss: Decimal,
+    maximum_allowed_loss: Decimal, strategy: StrategyConfig,
+    ai_advisor=None,
 ) -> str:
     """Emit a local recommendation through the existing structured-provider contract."""
     evidence = read_spy_daily_evidence(
         client=stock, completed_through=completed_through, start=DEFAULT_HISTORY_START,
     )
-    closes = [bar.close for bar in evidence.bars[-20:]]
+    signal, rationale = strategy_signal(strategy, evidence.bars)
     response = dict.fromkeys((
         "symbol", "expiration", "buy_strike", "sell_strike", "contracts", "option_type",
     ))
     response["decision"] = "NO_TRADE"
-    if sum(closes[-5:]) * 4 <= sum(closes):
-        response["rationale"] = "The 5-session SMA is at or below the 20-session SMA."
+    if signal != "LONG":
+        response["rationale"] = rationale
         return json.dumps(response)
+    if ai_advisor is not None:
+        return ai_advisor(rationale)
 
-    spot = closes[-1]
+    spot = evidence.bars[-1].close
     candidates = read_spy_directional_candidate_quotes(
         trading_client=trading, option_data_client=options, expiration=expiration,
         minimum_strike=(spot - DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
@@ -169,7 +176,7 @@ def _baseline_recommendation(
         if best is None or rank < best:
             best = rank
     if best is None:
-        response["rationale"] = "The 5-session SMA is above the 20-session SMA, but no call spread fit the loss cap."
+        response["rationale"] = rationale + " No call spread fit the loss cap."
         return json.dumps(response)
 
     _, _, buy_strike, sell_strike = best
@@ -177,7 +184,7 @@ def _baseline_recommendation(
         "decision": "TRADE", "symbol": "SPY", "expiration": expiration.isoformat(),
         "buy_strike": str(buy_strike), "sell_strike": str(sell_strike),
         "contracts": 1, "option_type": "call",
-        "rationale": "The 5-session SMA is above the 20-session SMA. A call spread is eligible for evaluation.",
+        "rationale": rationale + " A call spread is available for evaluation.",
     })
 
 
@@ -190,10 +197,13 @@ def run_single_beta_cycle(
         config.alpaca_key, config.alpaca_secret,
     )):
         return _hold("missing_alpaca_credentials", "Enter the Alpaca paper API key and secret for this session.")
-    if config.signal_mode not in ("baseline_rule", "ai_provider"):
-        return _hold("unsupported_signal_mode", "Select Baseline Rule or AI Provider.")
-    baseline = config.signal_mode == "baseline_rule"
-    if not baseline and (not isinstance(config.openai_key, str) or not config.openai_key.strip()):
+    try:
+        strategy = config.strategy or resolve_strategy(config.signal_mode)
+    except ValueError:
+        return _hold("unsupported_signal_mode", "Select a supported strategy.")
+    thesis = strategy.custom_ai_instructions.strip() if strategy else ""
+    has_openai = isinstance(config.openai_key, str) and bool(config.openai_key.strip())
+    if strategy is None and not has_openai:
         return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
     if not isinstance(config.symbol, str) or config.symbol.strip().upper() != "SPY":
         return _hold("unsupported_symbol", "The paper strategy currently supports SPY only.")
@@ -281,17 +291,26 @@ def run_single_beta_cycle(
             options = OptionHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
             resources.callback(_close_client, options._session.close)
             configure_beta_alpaca_timeouts(options)
-            if baseline:
-                # The production cycle still verifies its own quotes and every entry gate.
-                def model(_prompt):
+            ai_model = None
+            if strategy is None or (thesis and has_openai):
+                ai_model = create_openai_recommendation_model(api_key=config.openai_key)
+                resources.callback(_close_client, ai_model.client.close)
+
+            model = ai_model
+            if strategy is not None:
+                def model(prompt):
+                    def advise(rationale):
+                        return ai_model(strategy_context(
+                            prompt + "\nThe deterministic entry condition passed. " + rationale,
+                            thesis,
+                        ))
+
                     return _baseline_recommendation(
                         trading=trading, stock=stock, options=options,
                         completed_through=completed_through, expiration=expiration,
-                        maximum_allowed_loss=proposal_limit,
+                        maximum_allowed_loss=proposal_limit, strategy=strategy,
+                        ai_advisor=advise if ai_model is not None else None,
                     )
-            else:
-                model = create_openai_recommendation_model(api_key=config.openai_key)
-                resources.callback(_close_client, model.client.close)
             result = run_live_production_autonomous_cycle(
                 completed_through=completed_through,
                 expiration=expiration,
@@ -306,8 +325,8 @@ def run_single_beta_cycle(
                 report = BetaCycleReport(
                     "SUBMITTED", result.reason, "Alpaca accepted a paper order.", order_id,
                 )
-            elif baseline and result.reason == "agent_declined_trade":
-                report = _hold("baseline_no_trade", "The SMA baseline found no eligible paper trade.")
+            elif strategy is not None and result.reason == "agent_declined_trade":
+                report = _hold("baseline_no_trade", f"{strategy.strategy_name} found no eligible paper trade.")
             else:
                 report = _hold(result.reason)
             diagnostics = dict(

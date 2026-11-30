@@ -285,3 +285,30 @@ def test_baseline_mode_preserves_stop_loss_halt(beta):
     assert (report.status, report.reason) == ("HOLD", "session_stop_loss_limit_reached")
     cycle.assert_not_called()
     module.create_openai_recommendation_model.assert_not_called()
+
+def test_live_custom_strategy_supplies_thesis_only_after_eligible_signal(beta, monkeypatch):
+    from lockean_lite.backtest_runner import StrategyConfig
+
+    module, _, cycle, _ = beta
+    evidence = SimpleNamespace(bars=tuple(
+        SimpleNamespace(close=Decimal(close)) for close in [10, 11, 13]
+    ))
+    monkeypatch.setattr(module, "read_spy_daily_evidence", Mock(return_value=evidence))
+    advice = module.create_openai_recommendation_model.return_value
+    advice.return_value = "test-model-response"
+
+    def test_cycle(*, session_clients, **kwargs):
+        assert session_clients.model("Structured prompt") == "test-model-response"
+        return SimpleNamespace(status="NO_TRADE", reason="agent_declined_trade")
+
+    cycle.side_effect = test_cycle
+    strategy = StrategyConfig("Fast trend", "baseline_rule", 1, 3, "Consider momentum.")
+    result = run(config(signal_mode="baseline_rule", strategy=strategy))
+    assert result.status == "HOLD"
+    assert '"Consider momentum."' in advice.call_args.args[0]
+    evidence.bars = tuple(SimpleNamespace(close=Decimal(close)) for close in [13, 11, 10])
+    cycle.side_effect = lambda *, session_clients, **kwargs: SimpleNamespace(
+        status="NO_TRADE", reason="agent_declined_trade"
+    ) if '"NO_TRADE"' in session_clients.model("Structured prompt") else None
+    assert run(config(signal_mode="baseline_rule", strategy=strategy)).status == "HOLD"
+    advice.assert_called_once()

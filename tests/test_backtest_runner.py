@@ -128,3 +128,55 @@ def test_historical_runner_loads_local_csv(tmp_path):
     assert result == run_backtest(
         series, config=BacktestConfig(fast_window=1, slow_window=2),
     )
+
+def strategy_bars(closes):
+    return tuple(bars(*((close, close) for close in closes)))
+
+
+def test_default_sma_strategy():
+    from lockean_lite.backtest_runner import resolve_strategy, strategy_signal
+
+    strategy = resolve_strategy("baseline_rule")
+    assert (strategy.param_1, strategy.param_2) == (5, 20)
+    assert strategy_signal(strategy, strategy_bars([10] * 15 + [12] * 5))[0] == "LONG"
+    assert strategy_signal(strategy, strategy_bars([12] * 15 + [10] * 5))[0] == "FLAT"
+
+
+def test_default_rsi_strategy_enters_and_exits():
+    from lockean_lite.backtest_runner import resolve_strategy, strategy_signal
+
+    strategy = resolve_strategy("rsi_mean_reversion")
+    assert (strategy.param_1, strategy.param_2, strategy.exit_threshold) == (14, 30, 55)
+    assert strategy_signal(strategy, strategy_bars(range(25, 10, -1)))[0] == "LONG"
+    assert strategy_signal(strategy, strategy_bars(range(10, 25)))[0] == "FLAT"
+    assert strategy_signal(strategy, strategy_bars([10] * 15))[0] == "HOLD"
+
+
+def test_default_momentum_strategy_uses_prior_bars():
+    from lockean_lite.backtest_runner import resolve_strategy, strategy_signal
+
+    strategy = resolve_strategy("momentum_breakout")
+    assert strategy.param_1 == 10
+    assert strategy_signal(strategy, strategy_bars([10] * 10 + [12]))[0] == "LONG"
+    assert strategy_signal(strategy, strategy_bars([10] * 10 + [8]))[0] == "FLAT"
+
+
+def test_custom_breakout_parameters_and_optional_ai_veto_in_replay():
+    from lockean_lite.backtest_runner import StrategyConfig
+
+    series = strategy_bars([10, 10, 12, 9, 9])
+    strategy = StrategyConfig("Short range", "momentum_breakout", 2, custom_ai_instructions="Check follow-through.")
+    result = run_backtest(series, strategy=strategy)
+    assert (result.trade_log[0].signal_at, result.trade_log[0].bar_timestamp) == (
+        series[2].timestamp, series[3].timestamp,
+    )
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        return '{"exposure":"FLAT"}'
+
+    result = run_backtest(series, strategy=strategy, model_callable=model)
+    assert len(prompts) == 1
+    assert '"Check follow-through."' in prompts[0]
+    assert result.trade_log == ()

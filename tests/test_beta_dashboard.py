@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
@@ -112,7 +113,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert not app.exception
     assert app.session_state["dashboard_tab"] == "Decision & Authority Log"
 
-    control(app.selectbox, "Decision Signal Mode").select("ai_provider").run()
+    control(app.selectbox, "Strategy Selector").select("ai_provider").run()
     assert not app.exception
     assert control(app.button, "Execute 1 Automated SPY Cycle (Paper)").disabled
     app.text_input(key="ai_key").set_value("tester-openai").run()
@@ -211,4 +212,66 @@ def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
     assert not app.exception
     assert any("backend is updating" in notice.value for notice in app.warning)
     assert not any(button.label == "Execute 1 Automated SPY Cycle (Paper)" for button in app.button)
+    cycle.assert_not_called()
+
+@pytest.mark.parametrize(("reason", "status", "message", "count"), [
+    ("market_closed", "HOLD", "market is closed", 1),
+    ("daily_loss_limit_reached", "HOLD", "Daily loss halt", 1),
+    ("session_stop_loss_limit_reached", "HOLD", "confirmed stop-loss", 1),
+    ("paper_submission_unconfirmed", "SUBMISSION_UNCONFIRMED", "Submission unconfirmed", 1),
+    ("agent_declined_trade", "HOLD", "Maximum cycles reached", 1),
+])
+def test_auto_session_stops_on_circuit_breaker(monkeypatch, reason, status, message, count):
+    clock = SimpleNamespace(
+        is_open=True, timestamp=datetime(2024, 1, 3, 15, tzinfo=timezone.utc),
+        next_close=datetime(2024, 1, 3, 21, tzinfo=timezone.utc),
+    )
+    client = Mock()
+    client.get_clock.return_value = clock
+    monkeypatch.setattr(
+        "lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock(return_value=client),
+    )
+    cycle = Mock(return_value=BetaCycleReport(status, reason, "Test report"))
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    app = AppTest.from_file(str(APP)).run()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.number_input, "Max Cycles").set_value(1 if reason == "agent_declined_trade" else 25).run()
+    control(app.button, "Start Auto-Session").click().run()
+    assert not app.exception
+    assert "active_auto_session" not in app.session_state
+    assert message in app.session_state["auto_session_stop"]
+    app.run()
+    assert cycle.call_count == count
+
+
+def test_guided_builder_saves_strategy_for_shared_selector():
+    app = AppTest.from_file(str(APP)).run()
+    control(app.text_input, "Strategy name").set_value("My momentum")
+    control(app.selectbox, "Base rule").select("momentum_breakout").run()
+    control(app.slider, "Breakout lookback bars").set_value(7)
+    control(app.button, "Save Strategy to My Session").click().run()
+    assert not app.exception
+    assert app.session_state["saved_strategies"]["custom:my momentum"].param_1 == 7
+    assert "Custom · My momentum" in control(app.selectbox, "Strategy Selector").options
+
+def test_auto_session_stops_on_fresh_closed_clock_before_submission(monkeypatch):
+    now = datetime(2024, 1, 3, 15, tzinfo=timezone.utc)
+    client = Mock()
+    client.get_clock.side_effect = [
+        SimpleNamespace(is_open=True, timestamp=now, next_close=now + timedelta(hours=5)),
+        SimpleNamespace(is_open=False, timestamp=now, next_close=now + timedelta(hours=5)),
+    ]
+    monkeypatch.setattr(
+        "lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock(return_value=client),
+    )
+    cycle = Mock()
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    app = AppTest.from_file(str(APP)).run()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.button, "Start Auto-Session").click().run()
+    assert not app.exception
+    assert "market is closed" in app.session_state["auto_session_stop"]
+    assert app.session_state["auto_session_progress"].cycles_completed == 0
     cycle.assert_not_called()
