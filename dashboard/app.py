@@ -452,6 +452,12 @@ def sidebar_controls() -> BetaSessionConfig:
         position_cap = st.slider("Position Cap", 1, 5, 5, on_change=reset_cycle_scheduling)
         proposal_loss = st.slider("Per-Proposal Max Loss", 25, 150, 150, step=5, format="$%d", on_change=reset_cycle_scheduling)
         daily_loss = st.slider("Daily Loss Halt", 50, 750, 750, step=25, format="$%d", on_change=reset_cycle_scheduling)
+        require_trend = st.toggle(
+            "Require Profit-First Trend Pre-Filter",
+            value=False,
+            help="Restrict paper entries to confirmed trend regimes using the full Profit-First market check.",
+            on_change=reset_cycle_scheduling,
+        )
         config = BetaSessionConfig(
             alpaca_key=key.strip(),
             alpaca_secret=secret.strip(),
@@ -460,6 +466,8 @@ def sidebar_controls() -> BetaSessionConfig:
             maximum_allowed_loss=Decimal(proposal_loss),
             daily_loss_halt=Decimal(daily_loss),
         )
+        if hasattr(config, "require_profit_first_trend"):
+            config = replace(config, require_profit_first_trend=require_trend)
         if st.button("Test Paper Connection", disabled=not (key.strip() and secret.strip())):
             with st.spinner("Checking Alpaca Paper…"):
                 refresh_paper_connection(config)
@@ -760,7 +768,7 @@ def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
         cadence = st.selectbox("Cadence", (1, 5, 15), format_func=lambda value: (
             "Every 1 min" if value == 1 else f"Every {value} mins"
         ), disabled=running)
-        cap = st.number_input("Max Cycles", min_value=1, max_value=100, value=25, disabled=running)
+        cap = st.number_input("Max Cycles", min_value=1, max_value=500, value=390, disabled=running)
         if running:
             if st.button("Stop Auto-Session"):
                 stop_auto_session("Stopped by tester.")
@@ -797,7 +805,7 @@ def open_decision_log() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"signal_mode", "strategy"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"signal_mode", "strategy", "require_profit_first_trend"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return

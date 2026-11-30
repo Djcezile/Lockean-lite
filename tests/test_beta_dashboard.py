@@ -89,6 +89,9 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     control(app.slider, "Position Cap").set_value(2)
     control(app.slider, "Per-Proposal Max Loss").set_value(85)
     control(app.slider, "Daily Loss Halt").set_value(350)
+    trend_toggle = control(app.toggle, "Require Profit-First Trend Pre-Filter")
+    assert trend_toggle.value is False
+    trend_toggle.set_value(True)
     app.run()
     control(app.button, "Test Paper Connection").click().run()
     assert not app.exception
@@ -107,6 +110,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert config.max_position_cap == 2
     assert config.maximum_allowed_loss == Decimal("85")
     assert config.daily_loss_halt == Decimal("350")
+    assert config.require_profit_first_trend is True
     assert os.environ["ALPACA_API_KEY"] == "shared-key"
     assert app.session_state["live_decisions"][-1][1].authority_status == "REJECTED"
     control(app.button, "View Decision & Authority Log").click().run()
@@ -298,3 +302,12 @@ def test_strategy_guide_renders_in_live_and_sandbox(mode, title, excerpt):
     assert sum(f"What This Strategy Does · {title}" in item.value for item in app.markdown) == 2
     assert sum(excerpt in item.value and "Best Market" in item.value
                and "Watch Out For" in item.value for item in app.markdown) == 2
+
+def test_auto_session_max_cycles_accepts_500_and_defaults_to_390():
+    app = AppTest.from_file(str(APP)).run()
+    cap = control(app.number_input, "Max Cycles")
+    assert cap.value == 390
+    assert cap.max == 500
+    cap.set_value(500).run()
+    assert not app.exception
+    assert control(app.number_input, "Max Cycles").value == 500

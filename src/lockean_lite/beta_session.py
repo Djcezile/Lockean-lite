@@ -70,6 +70,7 @@ class BetaSessionConfig:
     maximum_allowed_loss: Decimal = Decimal("150")
     signal_mode: str = "ai_provider"
     strategy: StrategyConfig | None = None
+    require_profit_first_trend: bool = False
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -317,6 +318,7 @@ def run_single_beta_cycle(
                 maximum_allowed_loss=proposal_limit,
                 authorization_signing_key=uuid4().bytes,
                 agent_activity_mode="profit_first",
+                require_profit_first_trend=config.require_profit_first_trend,
                 session_clients=SessionCycleClients(trading, stock, options, model, recheck_entry),
                 vix_history_source=ResilientVixHistorySource(fetcher=fetch_official_vix_history),
             )

@@ -137,6 +137,7 @@ def evaluate_profit_first_entry(
     *,
     proposal: TradeProposal,
     market_context: dict[str, str],
+    require_market_context: bool = True,
     minimum_reward_to_risk: Decimal = MINIMUM_REWARD_TO_RISK,
     estimated_round_trip_cost_per_contract: Decimal = (
         ESTIMATED_ROUND_TRIP_COST_PER_CONTRACT
@@ -149,6 +150,9 @@ def evaluate_profit_first_entry(
     breakout, and volatility filters agree; session, 15-minute, and 30-minute
     directions are all up; and trusted quote economics retain at least the
     configured reward-to-risk ratio after estimated round-trip costs.
+
+    With require_market_context disabled, the quote-economics and bull-call
+    spread checks still apply.
 
     This gate does not assert profitability and cannot authorize execution. A
     passing proposal must still clear portfolio policy, Lockean Authority, and
@@ -201,15 +205,16 @@ def evaluate_profit_first_entry(
             reward_to_risk=reward_to_risk,
         )
 
-    market_decision = evaluate_profit_first_market_context(
-        market_context=market_context,
-    )
-    if not market_decision.allowed:
-        return _decision(
-            allowed=False,
-            reason=market_decision.reason,
-            reward_to_risk=reward_to_risk,
+    if require_market_context:
+        market_decision = evaluate_profit_first_market_context(
+            market_context=market_context,
         )
+        if not market_decision.allowed:
+            return _decision(
+                allowed=False,
+                reason=market_decision.reason,
+                reward_to_risk=reward_to_risk,
+            )
 
     return _decision(
         allowed=True,

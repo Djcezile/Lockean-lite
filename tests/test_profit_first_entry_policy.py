@@ -191,3 +191,17 @@ def test_profit_first_policy_fails_closed_without_trusted_pricing():
 
     assert result.allowed is False
     assert result.reason == "profit_first_pricing_missing"
+
+def test_disabling_profit_first_market_check_preserves_spread_economics():
+    context = _context(trend="FAIL")
+    assert evaluate_profit_first_entry(
+        proposal=_proposal(), market_context=context, require_market_context=False,
+    ).allowed
+    assert evaluate_profit_first_entry(
+        proposal=_proposal(net_debit="1.50"),
+        market_context=context, require_market_context=False,
+    ).reason == "profit_first_reward_to_risk_below_minimum"
+    assert evaluate_profit_first_entry(
+        proposal=_proposal(option_type="put", buy_strike="672", sell_strike="670"),
+        market_context=context, require_market_context=False,
+    ).reason == "profit_first_strategy_not_validated"

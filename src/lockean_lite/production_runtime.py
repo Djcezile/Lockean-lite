@@ -131,11 +131,14 @@ def run_live_production_autonomous_cycle(
     loss_loop_state=None,
     loss_loop_state_provider=None,
     session_clients: SessionCycleClients | None = None,
+    require_profit_first_trend: bool = True,
 ):
     if not authorization_signing_key:
         raise ValueError(
             "authorization_signing_key_required"
         )
+    if not require_profit_first_trend and session_clients is None:
+        raise ValueError("optional_profit_first_prefilter_requires_beta_session")
 
     if session_clients is None:
         credentials = load_alpaca_credentials_from_environment()
@@ -213,6 +216,7 @@ def run_live_production_autonomous_cycle(
         loss_loop_state=loss_loop_state,
         loss_loop_state_provider=loss_loop_state_provider,
         **({"session_clients": session_clients} if session_clients is not None else {}),
+        **({"require_profit_first_trend": False} if not require_profit_first_trend else {}),
     )
 
     if isinstance(result, AutonomousTradeCycleResult):
@@ -249,11 +253,14 @@ def run_production_autonomous_cycle(
     loss_loop_state=None,
     loss_loop_state_provider=None,
     session_clients: SessionCycleClients | None = None,
+    require_profit_first_trend: bool = True,
 ):
     if not authorization_signing_key:
         raise ValueError(
             "authorization_signing_key_required"
         )
+    if not require_profit_first_trend and session_clients is None:
+        raise ValueError("optional_profit_first_prefilter_requires_beta_session")
 
     if maximum_same_structure_units <= 0:
         raise ValueError(
@@ -290,10 +297,11 @@ def run_production_autonomous_cycle(
         ),
     }
 
-    if agent_activity_mode != "balanced":
-        provider_kwargs["activity_mode"] = (
-            agent_activity_mode
-        )
+    recommendation_mode = agent_activity_mode
+    if agent_activity_mode == "profit_first" and not require_profit_first_trend:
+        recommendation_mode = "balanced"
+    if recommendation_mode != "balanced":
+        provider_kwargs["activity_mode"] = recommendation_mode
 
     recommendation_provider = (
         StructuredAIRecommendationProvider(
@@ -320,7 +328,7 @@ def run_production_autonomous_cycle(
     )
 
     profit_first_market_context = None
-    if agent_activity_mode == "profit_first":
+    if agent_activity_mode == "profit_first" and require_profit_first_trend:
         profit_first_market_context = build_agent_market_context(
             spy_evidence=spy_evidence,
             vix_evidence=vix_evidence,
@@ -343,10 +351,11 @@ def run_production_autonomous_cycle(
         )
 
     def proposal_policy_checker(proposal, candidate_quotes):
-        if profit_first_market_context is not None:
+        if agent_activity_mode == "profit_first":
             profit_decision = evaluate_profit_first_entry(
                 proposal=proposal,
-                market_context=profit_first_market_context,
+                market_context=profit_first_market_context or {},
+                **({"require_market_context": False} if not require_profit_first_trend else {}),
             )
             if not profit_decision.allowed:
                 return profit_decision
@@ -423,7 +432,7 @@ def run_production_autonomous_cycle(
         ),
         market_context_policy_checker=(
             evaluate_profit_first_market_context
-            if agent_activity_mode == "profit_first"
+            if agent_activity_mode == "profit_first" and require_profit_first_trend
             else None
         ),
     )

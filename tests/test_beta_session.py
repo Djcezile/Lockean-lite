@@ -312,3 +312,59 @@ def test_live_custom_strategy_supplies_thesis_only_after_eligible_signal(beta, m
     ) if '"NO_TRADE"' in session_clients.model("Structured prompt") else None
     assert run(config(signal_mode="baseline_rule", strategy=strategy)).status == "HOLD"
     advice.assert_called_once()
+
+@pytest.mark.parametrize("require_trend", [False, True])
+def test_beta_sma_reaches_authority_without_profit_first_market_prefilter(beta, monkeypatch, require_trend):
+    from lockean_lite import autonomous_cycle, production_runtime
+    from lockean_lite.market_evidence import MarketBar, MarketEvidence
+    from lockean_lite.option_quote_snapshot import OptionQuoteSnapshot
+
+    module, _, _, client = beta
+    client._base_url = "https://paper-api.alpaca.markets"
+    expiration = date(2024, 1, 5)
+    bars = tuple(
+        MarketBar(NOW - timedelta(days=19 - i), price, price, price, price, 1000)
+        for i, price in enumerate(Decimal(460 + index) for index in range(20))
+    )
+    spy = MarketEvidence("spy", "SPY", NOW, "alpaca", bars)
+    vix = MarketEvidence("vix", "VIX", NOW, "cboe", bars)
+    quotes = (
+        OptionQuoteSnapshot("buy", "SPY", "call", Decimal("480"), expiration,
+                            Decimal("1.59"), Decimal("1.60"), NOW, "alpaca"),
+        OptionQuoteSnapshot("sell", "SPY", "call", Decimal("482"), expiration,
+                            Decimal("1"), Decimal("1.01"), NOW, "alpaca"),
+    )
+    context = Mock(return_value={"trend": "FAIL"})
+    for target in (production_runtime, autonomous_cycle):
+        monkeypatch.setattr(target, "build_agent_market_context", context)
+    for target in (production_runtime, module):
+        monkeypatch.setattr(target, "read_spy_daily_evidence", Mock(return_value=spy))
+        monkeypatch.setattr(target, "read_spy_directional_candidate_quotes", Mock(return_value=quotes))
+    monkeypatch.setattr(production_runtime, "read_spy_intraday_context", Mock(return_value={}))
+    monkeypatch.setattr(production_runtime, "read_cboe_vix_daily_evidence", Mock(return_value=vix))
+    source = Mock()
+    source.read.return_value = SimpleNamespace(csv_text="", mode="TEST", cache_age_seconds=0)
+    monkeypatch.setattr(module, "ResilientVixHistorySource", Mock(return_value=source))
+    monkeypatch.setattr(production_runtime, "read_live_paper_portfolio_snapshot", Mock())
+    monkeypatch.setattr(production_runtime, "evaluate_entry_proposal_policy",
+                        Mock(return_value=SimpleNamespace(allowed=True)))
+    monkeypatch.setattr(production_runtime, "create_paper_account_snapshot",
+                        Mock(return_value=SimpleNamespace(status="INACTIVE")))
+    monkeypatch.setattr(module, "run_live_production_autonomous_cycle",
+                        production_runtime.run_live_production_autonomous_cycle)
+
+    result = run(BetaSessionConfig(
+        alpaca_key="paper", alpaca_secret="secret", signal_mode="baseline_rule",
+        require_profit_first_trend=require_trend,
+    ))
+
+    assert result.status == "HOLD"
+    if require_trend:
+        assert result.reason == "profit_first_trend_not_confirmed"
+        assert result.authority_status == "NOT_REACHED"
+        production_runtime.read_spy_directional_candidate_quotes.assert_not_called()
+    else:
+        assert result.reason == "account_not_active"
+        assert result.authority_status == "REJECTED"
+        module.read_spy_directional_candidate_quotes.assert_called_once()
+    client.submit_order.assert_not_called()
