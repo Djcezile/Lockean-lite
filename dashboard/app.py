@@ -1,25 +1,40 @@
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SRC_DIR = ROOT_DIR / "src"
+src_path = str(SRC_DIR)
+if src_path in sys.path:
+    sys.path.remove(src_path)
+sys.path.insert(0, src_path)
+
+# A Streamlit rerun can reuse modules from an older installed wheel.
+# Preserve checkout modules so their classes and process-wide locks stay shared.
+for module_name, module in tuple(sys.modules.copy().items()):
+    if module_name != "lockean_lite" and not module_name.startswith("lockean_lite."):
+        continue
+    module_file = getattr(module, "__file__", None)
+    if module_file and Path(module_file).resolve().is_relative_to(SRC_DIR):
+        continue
+    if module_name in sys.modules and sys.modules[module_name] is module:
+        del sys.modules[module_name]
+        parent_name, _, child_name = module_name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None and vars(parent).get(child_name) is module:
+            delattr(parent, child_name)
+
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
-import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from html import escape
-from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import streamlit as st
-
-ROOT = Path(__file__).resolve().parent.parent
-SRC = str(ROOT / "src")
-# Keep backend imports on the checked-out release even if PYTHONPATH already
-# lists src after an older installed copy of Lockean Lite.
-if SRC in sys.path:
-    sys.path.remove(SRC)
-sys.path.insert(0, SRC)
 
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.trading.enums import QueryOrderStatus

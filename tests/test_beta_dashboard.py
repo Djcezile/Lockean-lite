@@ -140,7 +140,8 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert "live_decisions" not in app.session_state
 
 
-def test_dashboard_import_prefers_checkout_to_an_older_install(tmp_path):
+@pytest.mark.parametrize("preload", [False, True])
+def test_dashboard_import_prefers_checkout_to_an_older_install(tmp_path, preload):
     import_root = APP.parents[1] / "src"
     legacy = tmp_path / "lockean_lite"
     shutil.copytree(import_root / "lockean_lite", legacy, ignore=shutil.ignore_patterns("__pycache__"))
@@ -149,12 +150,20 @@ def test_dashboard_import_prefers_checkout_to_an_older_install(tmp_path):
         "def load_alpaca_credentials_from_environment(): pass\n",
         encoding="utf-8",
     )
+    (legacy / "backtest_runner.py").write_text("class BacktestConfig: pass\n", encoding="utf-8")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tmp_path), str(import_root)))}
+    preload_legacy = (
+        "from lockean_lite import alpaca_credentials, backtest_runner; "
+        "assert not hasattr(backtest_runner, 'STRATEGY_LABELS'); "
+    ) if preload else ""
 
     process = subprocess.run(
         [
             sys.executable, "-c",
-            "import dashboard.app; "
+            preload_legacy + "import dashboard.app; "
+            "from lockean_lite.backtest_runner import STRATEGY_LABELS, BacktestConfig, "
+            "StrategyConfig, run_historical_backtest; "
+            "assert 'baseline_rule' in STRATEGY_LABELS; "
             "from lockean_lite.alpaca_credentials import PAPER_ALPACA_URL, PaperEndpointError; "
             "assert PAPER_ALPACA_URL == 'https://paper-api.alpaca.markets'; "
             "assert issubclass(PaperEndpointError, ValueError)",
