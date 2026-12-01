@@ -458,6 +458,11 @@ def sidebar_controls() -> BetaSessionConfig:
             help="Restrict paper entries to confirmed trend regimes using the full Profit-First market check.",
             on_change=reset_cycle_scheduling,
         )
+        allow_short = st.toggle(
+            "Allow Short Selling (Long + Short)",
+            value=True, on_change=reset_cycle_scheduling,
+            help="Enable short positions in historical replay. Live bearish signals are logged as held.",
+        )
         config = BetaSessionConfig(
             alpaca_key=key.strip(),
             alpaca_secret=secret.strip(),
@@ -466,6 +471,8 @@ def sidebar_controls() -> BetaSessionConfig:
             maximum_allowed_loss=Decimal(proposal_loss),
             daily_loss_halt=Decimal(daily_loss),
         )
+        if hasattr(config, "allow_short"):
+            config = replace(config, allow_short=allow_short)
         if hasattr(config, "require_profit_first_trend"):
             config = replace(config, require_profit_first_trend=require_trend)
         if st.button("Test Paper Connection", disabled=not (key.strip() and secret.strip())):
@@ -574,7 +581,7 @@ def monitor_queued_paper_cycle(config: BetaSessionConfig) -> None:
 STRATEGY_PLAYBOOK = {
     "baseline_rule": (
         "Follows steady trends by buying when the short-term average price rises above the longer-term average.",
-        "Steady upward or downward trending days. The long-only rule can sit out downtrends.",
+        "Steady upward or downward trending days.",
         "Choppy, sideways markets where price bounces back and forth (whipsaws).",
     ),
     "rsi_mean_reversion": (
@@ -602,6 +609,12 @@ def render_strategy_guide(config: BetaSessionConfig) -> None:
     with st.container(border=True):
         st.markdown(f"**What This Strategy Does · {STRATEGY_LABELS[mode]}**")
         st.markdown(f"{summary}\n\n**Best Market:** {market}  \n**Watch Out For:** {caution}")
+        short_enabled = getattr(config, "allow_short", False) and (strategy is None or strategy.allow_short)
+        if short_enabled:
+            st.caption("Historical replay can go long on upward signals and short on downward signals. "
+                       "Live bearish signals return HOLD under the paper gateway’s current authority.")
+        else:
+            st.caption("Long-only mode. The strategy can enter longs or stay flat.")
         if strategy:
             st.text(f"Custom strategy: {strategy.strategy_name}")
             if mode == "baseline_rule":
@@ -649,9 +662,9 @@ def select_strategy(config: BetaSessionConfig) -> BetaSessionConfig:
             st.caption("RSI compares recent gains with losses on a 0–100 scale. A low reading can trigger entry and a higher reading can trigger exit.")
             first = st.slider("RSI period", 1, 200, 14)
             st.caption("Left makes RSI react faster. Right averages more price moves and changes more slowly.")
-            second = st.slider("Oversold entry threshold", 1, 99, 30)
+            second = st.slider("Oversold entry threshold", 1, 49, 30)
             st.caption("Left waits for a deeper drop. Right can signal entry sooner.")
-            exit_rsi = st.slider("Exit threshold", 1, 99, 55)
+            exit_rsi = st.slider("Exit threshold", 51, 99, 55)
             st.caption("Left takes a smaller bounce as an exit signal. Right waits for a stronger bounce in replay.")
         else:
             st.caption("Enter above the highest price of the prior bars. The historical rule exits below their lowest price.")
@@ -805,7 +818,7 @@ def open_decision_log() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"signal_mode", "strategy", "require_profit_first_trend"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -912,6 +925,7 @@ def backtest_sandbox(config: BetaSessionConfig) -> None:
             initial_cash=Decimal(str(initial)),
             slippage_bps=Decimal(str(slip)),
             fee_per_order=Decimal(str(fee)),
+            allow_short=getattr(config, "allow_short", False),
         )
         args = {
             "start": datetime.combine(start, time.min, tzinfo=NEW_YORK),

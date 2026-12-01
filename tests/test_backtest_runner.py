@@ -139,7 +139,7 @@ def test_default_sma_strategy():
     strategy = resolve_strategy("baseline_rule")
     assert (strategy.param_1, strategy.param_2) == (5, 20)
     assert strategy_signal(strategy, strategy_bars([10] * 15 + [12] * 5))[0] == "LONG"
-    assert strategy_signal(strategy, strategy_bars([12] * 15 + [10] * 5))[0] == "FLAT"
+    assert strategy_signal(strategy, strategy_bars([12] * 15 + [10] * 5))[0] == "SHORT"
 
 
 def test_default_rsi_strategy_enters_and_exits():
@@ -148,7 +148,7 @@ def test_default_rsi_strategy_enters_and_exits():
     strategy = resolve_strategy("rsi_mean_reversion")
     assert (strategy.param_1, strategy.param_2, strategy.exit_threshold) == (14, 30, 55)
     assert strategy_signal(strategy, strategy_bars(range(25, 10, -1)))[0] == "LONG"
-    assert strategy_signal(strategy, strategy_bars(range(10, 25)))[0] == "FLAT"
+    assert strategy_signal(strategy, strategy_bars(range(10, 25)))[0] == "SHORT"
     assert strategy_signal(strategy, strategy_bars([10] * 15))[0] == "HOLD"
 
 
@@ -158,7 +158,7 @@ def test_default_momentum_strategy_uses_prior_bars():
     strategy = resolve_strategy("momentum_breakout")
     assert strategy.param_1 == 10
     assert strategy_signal(strategy, strategy_bars([10] * 10 + [12]))[0] == "LONG"
-    assert strategy_signal(strategy, strategy_bars([10] * 10 + [8]))[0] == "FLAT"
+    assert strategy_signal(strategy, strategy_bars([10] * 10 + [8]))[0] == "SHORT"
 
 
 def test_custom_breakout_parameters_and_optional_ai_veto_in_replay():
@@ -177,6 +177,69 @@ def test_custom_breakout_parameters_and_optional_ai_veto_in_replay():
         return '{"exposure":"FLAT"}'
 
     result = run_backtest(series, strategy=strategy, model_callable=model)
-    assert len(prompts) == 1
+    assert len(prompts) == 2
     assert '"Check follow-through."' in prompts[0]
     assert result.trade_log == ()
+
+def test_short_replay_marks_liability_and_covers_at_next_open():
+    series = bars((20, 20), (19, 19), (18, 23), (12, 12))
+    result = run_backtest(series, config=BacktestConfig(
+        initial_cash=D("100"), fast_window=1, slow_window=2,
+        slippage_bps=D("100"), fee_per_order=D("1"),
+    ))
+    short, cover = result.trade_log
+    assert (short.side, short.signal_at, short.bar_timestamp, short.price) == (
+        "SHORT", series[1].timestamp, series[2].timestamp, D("17.82"),
+    )
+    assert (cover.side, cover.signal_at, cover.bar_timestamp, cover.price) == (
+        "COVER", series[2].timestamp, series[3].timestamp, D("12.12"),
+    )
+    assert cover.realized_pnl == D("3.70")
+    assert result.equity_curve[2].shares == -1
+    assert result.equity_curve[2].equity == D("93.82")
+    assert result.max_drawdown_pct == D("6.18")
+    assert result.total_return_pct == D("3.70")
+    assert result.win_rate_pct == D("100")
+
+
+def test_final_close_covers_open_short_and_long_only_stays_flat():
+    series = bars((20, 20), (19, 19), (18, 16), (12, 12))
+    settings = dict(initial_cash=D("100"), fast_window=1, slow_window=2)
+    result = run_backtest(series, config=BacktestConfig(**settings))
+    assert result.trade_log[-1].forced_exit
+    assert result.trade_log[-1].side == "COVER"
+    assert result.trade_log[-1].bar_timestamp == series[-1].timestamp
+    assert result.trade_log[-1].realized_pnl == D("6")
+    assert result.equity_curve[-1].shares == 0
+    assert not run_backtest(series, config=BacktestConfig(**settings, allow_short=False)).trade_log
+
+
+def test_ai_short_proposal_respects_long_only_setting():
+    series = bars((20, 20), (19, 19), (18, 16), (12, 12))
+    for enabled in (True, False):
+        result = run_backtest(
+            series, signal_mode="ai_provider",
+            config=BacktestConfig(fast_window=1, slow_window=2, allow_short=enabled),
+            model_callable=lambda _: '{"exposure":"SHORT"}',
+        )
+        if enabled:
+            assert result.trade_log[0].side == "SHORT"
+        else:
+            assert not result.trade_log
+            assert result.decisions[1].reason == "short_selling_disabled"
+
+def test_short_cannot_open_and_cover_at_same_final_close():
+    result = run_backtest(
+        bars((20, 20), (19, 19), (18, 18)),
+        config=BacktestConfig(fast_window=1, slow_window=2, fill_at="close"),
+    )
+    assert not result.trade_log
+    assert result.decisions[1].reason == "no_short_holding_period"
+
+def test_symmetric_rsi_rejects_overlapping_thresholds():
+    import pytest
+    from lockean_lite.backtest_runner import StrategyConfig
+
+    for entry, exit_ in [(60, 80), (30, 40)]:
+        with pytest.raises(ValueError, match="entry below 50 and exit above 50"):
+            StrategyConfig("RSI", "rsi_mean_reversion", 14, entry, exit_threshold=exit_)

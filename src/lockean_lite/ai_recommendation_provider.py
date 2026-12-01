@@ -482,14 +482,15 @@ STOCK_EXPOSURE_SCHEMA = {
 class HistoricalStockRecommendationProvider:
     """Recommend exposure from relative closes without symbol or date context."""
 
-    def __init__(self, model_callable):
+    def __init__(self, model_callable, *, allow_short: bool = False):
         self.model_callable = model_callable
+        self.exposures = ("LONG", "FLAT", "SHORT") if allow_short else ("LONG", "FLAT")
         self.last_rationale: str | None = None
 
     def __call__(self, closes: tuple[Decimal, ...]) -> str:
         relative_closes = [str(round(close / closes[0], 6)) for close in closes]
         response = self.model_callable(
-            "Choose LONG or FLAT for a simulated long-only stock strategy. "
+            f"Choose an exposure for the simulation: {', '.join(self.exposures)}. "
             "Use only the following closes, divided by the first close and "
             "ordered oldest to newest. Return JSON with exposure and a brief rationale. "
             + json.dumps(relative_closes)
@@ -501,8 +502,10 @@ class HistoricalStockRecommendationProvider:
         if (
             not isinstance(payload, dict)
             or payload.keys() not in ({"exposure"}, {"exposure", "rationale"})
-            or payload["exposure"] not in ("LONG", "FLAT")
+            or payload["exposure"] not in ("LONG", "FLAT", "SHORT")
         ):
             raise ValueError("ai_stock_recommendation_invalid")
         self.last_rationale = _normalize_rationale(payload.get("rationale"))
+        if payload["exposure"] not in self.exposures:
+            raise ValueError("short_selling_disabled")
         return payload["exposure"]

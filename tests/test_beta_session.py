@@ -270,7 +270,7 @@ def test_baseline_paper_cycle_runs_without_openai(beta, monkeypatch, rising):
     report = run(BetaSessionConfig(alpaca_key="paper", alpaca_secret="secret", signal_mode="baseline_rule"))
 
     assert report.status == "HOLD"
-    assert report.reason == ("max_loss_exceeds_limit" if rising else "baseline_no_trade")
+    assert report.reason == ("max_loss_exceeds_limit" if rising else "paper_equity_short_unsupported")
     module.create_openai_recommendation_model.assert_not_called()
     daily.assert_called_once()
     assert quotes.call_count == int(rising)
@@ -368,3 +368,28 @@ def test_beta_sma_reaches_authority_without_profit_first_market_prefilter(beta, 
         assert result.authority_status == "REJECTED"
         module.read_spy_directional_candidate_quotes.assert_called_once()
     client.submit_order.assert_not_called()
+
+@pytest.mark.parametrize(("allow_short", "reason"), [
+    (True, "paper_equity_short_unsupported"),
+    (False, "short_selling_disabled"),
+])
+def test_live_ai_bearish_output_fails_closed_before_order(beta, allow_short, reason):
+    module, _, cycle, client = beta
+    module.create_openai_recommendation_model.return_value.return_value = '{"option_type":"put"}'
+    cycle.side_effect = lambda *, session_clients, **kwargs: session_clients.model("test")
+
+    result = run(config(allow_short=allow_short))
+
+    assert (result.status, result.reason) == ("HOLD", reason)
+    assert result.authority_status == "NOT_REACHED"
+    client.submit_order.assert_not_called()
+
+
+def test_independent_authority_rejects_naked_equity_short():
+    from lockean_lite.lockean_authority import LockeanAuthority
+    from lockean_lite.trade_proposal import TradeProposal
+
+    authority = LockeanAuthority(maximum_allowed_loss=Decimal("150"))
+    decision = authority.evaluate(TradeProposal("short", "SPY", "equity_short", 1))
+    assert (decision.status, decision.reason) == ("REJECTED", "unsupported_strategy")
+    assert decision.authorization_receipt is None

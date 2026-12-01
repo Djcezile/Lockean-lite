@@ -1,6 +1,7 @@
 """Replay completed stock bars with next-bar fills and a cash-only ledger."""
 
 from collections import deque
+from copy import deepcopy
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -38,6 +39,7 @@ class StrategyConfig:
     param_2: int | None = None
     custom_ai_instructions: str = ""
     exit_threshold: int = 55
+    allow_short: bool = True
 
     def __post_init__(self):
         if not self.strategy_name.strip() or len(self.strategy_name) > 60:
@@ -55,6 +57,10 @@ class StrategyConfig:
             or not 0 < self.param_2 < self.exit_threshold < 100
         ):
             raise ValueError("Use RSI thresholds above 0 and below 100, with entry below exit.")
+        if self.base_rule_type == "rsi_mean_reversion" and self.allow_short and not (
+            self.param_2 < 50 < self.exit_threshold
+        ):
+            raise ValueError("For long and short RSI, set entry below 50 and exit above 50.")
         if not isinstance(self.custom_ai_instructions, str) or len(self.custom_ai_instructions) > 600:
             raise ValueError("Keep the optional AI thesis to 600 characters.")
 
@@ -84,23 +90,27 @@ def strategy_signal(strategy: StrategyConfig, bars: tuple[MarketBar, ...]) -> tu
         fast = sum(bar.close for bar in recent[-window:]) / window
         slow = sum(bar.close for bar in recent) / len(recent)
         relation = "above" if fast > slow else "at or below"
-        return ("LONG" if fast > slow else "FLAT",
+        return ("LONG" if fast > slow else "SHORT" if fast < slow and strategy.allow_short else "FLAT",
                 f"The {window}-bar SMA is {relation} the {strategy.param_2}-bar SMA.")
     if rule == "rsi_mean_reversion":
         changes = [b.close - a.close for a, b in zip(recent, recent[1:])]
         gains = sum(max(change, ZERO) for change in changes)
         losses = sum(max(-change, ZERO) for change in changes)
         strength = HUNDRED * gains / (gains + losses) if gains + losses else Decimal("50")
-        if strength <= strategy.param_2:
-            return "LONG", f"{window}-bar RSI {strength:.1f} is at or below the entry threshold."
+        if strength < strategy.param_2:
+            return "LONG", f"{window}-bar RSI {strength:.1f} is below the entry threshold."
+        if strategy.allow_short and strength > 100 - strategy.param_2:
+            return "SHORT", f"{window}-bar RSI {strength:.1f} is above the overbought threshold."
         if strength >= strategy.exit_threshold:
-            return "FLAT", f"{window}-bar RSI {strength:.1f} is at or above the exit threshold."
+            return "EXIT_LONG", f"{window}-bar RSI {strength:.1f} reached the long exit threshold."
+        if strategy.allow_short and strength <= 100 - strategy.exit_threshold:
+            return "COVER", f"{window}-bar RSI {strength:.1f} reached the short exit threshold."
         return "HOLD", f"{window}-bar RSI {strength:.1f} is between thresholds."
     previous = recent[:-1]
     if close > max(bar.high for bar in previous):
         return "LONG", f"The close exceeded the high of the preceding {window} bars."
     if close < min(bar.low for bar in previous):
-        return "FLAT", f"The close fell below the low of the preceding {window} bars."
+        return ("SHORT" if strategy.allow_short else "FLAT"), f"The close fell below the low of the preceding {window} bars."
     return "HOLD", f"The close stayed within the range of the preceding {window} bars."
 
 
@@ -122,6 +132,7 @@ class BacktestConfig:
     fill_at: Literal["open", "close"] = "open"
     slippage_bps: Decimal = ZERO
     fee_per_order: Decimal = ZERO
+    allow_short: bool = True
 
     def __post_init__(self) -> None:
         for name in ("initial_cash", "maximum_allowed_loss", "slippage_bps", "fee_per_order"):
@@ -149,6 +160,7 @@ class SimulatedFill:
     price: Decimal
     fee: Decimal
     realized_pnl: Decimal | None = None
+    forced_exit: bool = False
 
 
 @dataclass(frozen=True)
@@ -213,7 +225,9 @@ def run_backtest(
     """Replay one symbol. Use completed bars with their source timestamp labels.
 
     Open fills use only the later bar's open. Close fills use that bar's close.
-    Positions left open at the end are marked to the final close. Win rate counts
+    Open longs are marked to the final close. Open shorts are covered there.
+    Short entry notional is capped by cash and the configured allocation limit.
+    Modeled short losses can exceed that allocation and equity can go negative. Win rate counts
     completed round trips after fees. Slippage applies adversely on each side.
     """
     series = tuple(bars)
@@ -221,6 +235,9 @@ def run_backtest(
 
     if strategy is None:
         strategy = resolve_strategy(signal_mode, fast=config.fast_window, slow=config.slow_window)
+    allow_short = config.allow_short and (strategy is None or strategy.allow_short)
+    if strategy is not None:
+        strategy = replace(strategy, allow_short=allow_short)
     thesis = strategy.custom_ai_instructions.strip() if strategy else ""
     provider = None
     if strategy is None or (thesis and (openai_api_key or model_callable)):
@@ -235,18 +252,21 @@ def run_backtest(
             from openai import OpenAI
             from lockean_lite.openai_recommendation_model import OpenAIRecommendationModel
 
+            schema = deepcopy(STOCK_EXPOSURE_SCHEMA)
+            if allow_short:
+                schema["properties"]["exposure"]["enum"].append("SHORT")
             model_callable = OpenAIRecommendationModel(
                 client=OpenAI(
                     api_key=openai_api_key, base_url="https://api.openai.com/v1",
                     timeout=15.0, max_retries=0,
                 ),
                 schema_name="historical_stock_exposure",
-                schema=STOCK_EXPOSURE_SCHEMA,
+                schema=schema,
             )
         if thesis:
             use_model = model_callable
             model_callable = lambda prompt: use_model(strategy_context(prompt, thesis))
-        provider = HistoricalStockRecommendationProvider(model_callable)
+        provider = HistoricalStockRecommendationProvider(model_callable, allow_short=allow_short)
 
     authority = LockeanAuthority(maximum_allowed_loss=config.maximum_allowed_loss)
     cash = peak = config.initial_cash
@@ -260,14 +280,19 @@ def run_backtest(
     decisions = []
 
     for index, bar in enumerate(series):
+        if (
+            index == len(series) - 1 and config.fill_at == "close" and decisions
+            and decisions[-1].status == "PENDING" and decisions[-1].signal == "SHORT"
+        ):
+            decisions[-1] = replace(decisions[-1], status="NO_ORDER", reason="no_short_holding_period")
         if decisions and decisions[-1].status == "PENDING":
             decision = decisions[-1]
-            buying = decision.signal == "BUY"
+            buying = decision.signal in ("BUY", "COVER")
             price = getattr(bar, config.fill_at) * (1 + slip if buying else 1 - slip)
-            quantity = config.shares if buying else shares
+            quantity = config.shares if decision.signal in ("BUY", "SHORT") else abs(shares)
             fee = config.fee_per_order
             pnl = None
-            if buying:
+            if decision.signal == "BUY":
                 entry_cost = quantity * price + fee
                 authorization = authority.evaluate_simulated_stock_entry(
                     proposal_id=decision.as_of.isoformat(),
@@ -279,9 +304,22 @@ def run_backtest(
                     cash -= entry_cost
                     shares = quantity
                 else:
+                    decisions[-1] = replace(decision, status="REJECTED", reason=authorization.reason)
+            elif decision.signal == "SHORT":
+                collateral = quantity * price + fee
+                if collateral <= min(cash, config.maximum_allowed_loss):
+                    entry_cost = quantity * price - fee
+                    cash += entry_cost
+                    shares = -quantity
+                else:
                     decisions[-1] = replace(
-                        decision, status="REJECTED", reason=authorization.reason
+                        decision, status="REJECTED", reason="short_collateral_exceeds_limit",
                     )
+            elif decision.signal == "COVER":
+                cost = quantity * price + fee
+                cash -= cost
+                shares = 0
+                pnl = entry_cost - cost
             else:
                 proceeds = quantity * price - fee
                 if cash + proceeds >= ZERO:
@@ -300,6 +338,16 @@ def run_backtest(
                 ))
                 decisions[-1] = replace(decision, status="FILLED", reason="simulated_fill")
 
+        if shares < 0 and index == len(series) - 1:
+            quantity = -shares
+            price = bar.close * (1 + slip)
+            fee = config.fee_per_order
+            cost = quantity * price + fee
+            cash -= cost
+            trades.append(SimulatedFill(bar.timestamp, bar.timestamp, "close", "COVER", quantity,
+                                        price, fee, entry_cost - cost, forced_exit=True))
+            shares = 0
+
         equity = cash + shares * bar.close
         peak = max(peak, equity)
         curve.append(EquityPoint(
@@ -315,21 +363,34 @@ def run_backtest(
 
         # A final-bar recommendation cannot fill, so avoid spending an API call.
         signal, rationale = strategy_signal(strategy, tuple(history)) if strategy else ("LONG", None)
-        consult_ai = provider is not None and signal == "LONG" and (strategy is None or not shares)
+        consult_ai = provider is not None and signal in ("LONG", "SHORT") and (strategy is None or not shares)
         if consult_ai and index == len(series) - 1:
             decisions.append(BacktestDecisionReport(
                 bar.timestamp, "HOLD", "NO_ORDER", "no_next_bar"
             ))
             continue
         if consult_ai:
-            advice = provider(tuple(item.close for item in history))
-            signal = "HOLD" if strategy and advice == "FLAT" else advice
+            try:
+                advice = provider(tuple(item.close for item in history))
+            except ValueError as error:
+                if str(error) != "short_selling_disabled":
+                    raise
+                decisions.append(BacktestDecisionReport(
+                    bar.timestamp, "SHORT", "REJECTED", "short_selling_disabled",
+                    ai_recommendation_reached=True, ai_rationale=provider.last_rationale,
+                ))
+                continue
+            signal = ("HOLD" if advice != signal else signal) if strategy else advice
             rationale = provider.last_rationale
         side = "HOLD"
         if signal == "LONG" and not shares:
             side = "BUY"
-        elif signal == "FLAT" and shares:
+        elif signal == "SHORT" and not shares:
+            side = "SHORT"
+        elif shares > 0 and signal in ("FLAT", "SHORT", "EXIT_LONG"):
             side = "SELL"
+        elif shares < 0 and signal in ("FLAT", "LONG", "COVER"):
+            side = "COVER"
         decisions.append(BacktestDecisionReport(
             bar.timestamp, side, "NO_ORDER" if side == "HOLD" else "PENDING",
             "exposure_unchanged" if side == "HOLD" else "awaiting_next_bar",

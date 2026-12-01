@@ -50,6 +50,8 @@ _HOLD_MESSAGES = {
     "portfolio_spread_limit_reached": "The account has reached its open or pending position cap.",
     STOP_LOSS_HALT_REASON: "Session entry halted after confirmed stop-loss",
     "daily_loss_limit_reached": "The account has reached its daily loss halt.",
+    "short_selling_disabled": "Short selling is disabled for the selected strategy.",
+    "paper_equity_short_unsupported": "Bearish signal held. Beta paper entries are currently limited to validated SPY bull-call spreads.",
     "market_closed": "Alpaca reports that the market is closed.",
     "end_of_day_entry_cutoff": "The market is too close to its scheduled close for a new entry.",
     "completed_session_mismatch": "Select the latest completed market session.",
@@ -71,6 +73,7 @@ class BetaSessionConfig:
     signal_mode: str = "ai_provider"
     strategy: StrategyConfig | None = None
     require_profit_first_trend: bool = False
+    allow_short: bool = True
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -112,6 +115,10 @@ def _hold(reason: str, message: str | None = None) -> BetaCycleReport:
 
 
 def _error_report(error: Exception) -> BetaCycleReport:
+    if isinstance(error, ValueError) and str(error) in {
+        "short_selling_disabled", "paper_equity_short_unsupported",
+    }:
+        return _hold(str(error))
     if isinstance(error, PaperEndpointError):
         return _hold("paper_endpoint_required", f"Alpaca trading requires {PAPER_ALPACA_URL}.")
     if isinstance(error, PaperSubmissionUnconfirmed):
@@ -134,16 +141,36 @@ def _error_report(error: Exception) -> BetaCycleReport:
     return _hold("cycle_unavailable", "The paper cycle could not complete. Check the provider connection and session configuration.")
 
 
+def _reject_paper_short(*, allow_short: bool) -> None:
+    raise ValueError("paper_equity_short_unsupported" if allow_short else "short_selling_disabled")
+
+
+def _check_paper_recommendation(raw: str, *, allow_short: bool) -> str:
+    try:
+        recommendation = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return raw
+    if isinstance(recommendation, dict) and (
+        recommendation.get("option_type") == "put"
+        or recommendation.get("exposure") == "SHORT"
+        or str(recommendation.get("side", "")).lower() in ("sell", "short")
+    ):
+        _reject_paper_short(allow_short=allow_short)
+    return raw
+
+
 def _baseline_recommendation(
     *, trading, stock, options, completed_through: date, expiration: date,
     maximum_allowed_loss: Decimal, strategy: StrategyConfig,
-    ai_advisor=None,
+    ai_advisor=None, allow_short: bool = True,
 ) -> str:
     """Emit a local recommendation through the existing structured-provider contract."""
     evidence = read_spy_daily_evidence(
         client=stock, completed_through=completed_through, start=DEFAULT_HISTORY_START,
     )
     signal, rationale = strategy_signal(strategy, evidence.bars)
+    if signal == "SHORT":
+        _reject_paper_short(allow_short=allow_short)
     response = dict.fromkeys((
         "symbol", "expiration", "buy_strike", "sell_strike", "contracts", "option_type",
     ))
@@ -202,6 +229,7 @@ def run_single_beta_cycle(
         strategy = config.strategy or resolve_strategy(config.signal_mode)
     except ValueError:
         return _hold("unsupported_signal_mode", "Select a supported strategy.")
+    allow_short = config.allow_short and (strategy is None or strategy.allow_short)
     thesis = strategy.custom_ai_instructions.strip() if strategy else ""
     has_openai = isinstance(config.openai_key, str) and bool(config.openai_key.strip())
     if strategy is None and not has_openai:
@@ -297,11 +325,14 @@ def run_single_beta_cycle(
                 ai_model = create_openai_recommendation_model(api_key=config.openai_key)
                 resources.callback(_close_client, ai_model.client.close)
 
-            model = ai_model
+            def checked_ai(prompt):
+                return _check_paper_recommendation(ai_model(prompt), allow_short=allow_short)
+
+            model = checked_ai
             if strategy is not None:
                 def model(prompt):
                     def advise(rationale):
-                        return ai_model(strategy_context(
+                        return checked_ai(strategy_context(
                             prompt + "\nThe deterministic entry condition passed. " + rationale,
                             thesis,
                         ))
@@ -311,6 +342,7 @@ def run_single_beta_cycle(
                         completed_through=completed_through, expiration=expiration,
                         maximum_allowed_loss=proposal_limit, strategy=strategy,
                         ai_advisor=advise if ai_model is not None else None,
+                        allow_short=allow_short,
                     )
             result = run_live_production_autonomous_cycle(
                 completed_through=completed_through,
