@@ -29,6 +29,8 @@ def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatc
     monkeypatch.setenv("ALPACA_API_KEY", "shared-key")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "shared-secret")
 
+    chart = Mock(wraps=st.altair_chart)
+    monkeypatch.setattr(st, "altair_chart", chart)
     feedback = Mock(wraps=st.link_button)
     monkeypatch.setattr(st, "link_button", feedback)
     app = AppTest.from_file(str(APP)).run()
@@ -57,6 +59,14 @@ def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatc
     assert not app.exception
     assert {metric.label for metric in app.metric} == {"Total Return", "Max Drawdown", "Win Rate"}
     assert app.session_state["backtest_result"][2].trade_log
+    chart.assert_called_once()
+    assert chart.call_args.kwargs["width"] == "stretch"
+    equity, reference = chart.call_args.args[0].to_dict()["layer"]
+    assert equity["encoding"]["y"]["scale"]["zero"] is False
+    assert equity["encoding"]["y"]["axis"]["format"] == "$,.2f"
+    assert equity["encoding"]["tooltip"][1]["format"] == "$,.2f"
+    assert reference["mark"]["strokeDash"] == [4, 4]
+    assert reference["data"]["values"] == [{"equity": 10000.0}]
     factory.assert_not_called()
 
 

@@ -34,6 +34,7 @@ from types import SimpleNamespace
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
+import altair as alt
 import streamlit as st
 
 from alpaca.data.historical import StockHistoricalDataClient
@@ -968,7 +969,23 @@ def backtest_sandbox(config: BetaSessionConfig) -> None:
         win_rate = "—" if result.win_rate_pct is None else f"{result.win_rate_pct:.2f}%"
         metrics[2].metric("Win Rate", win_rate)
         summary = result.to_dict()
-        st.line_chart(summary["equity_curve"], x="timestamp", y="equity", color=CYAN)
+        equity_line = alt.Chart(alt.Data(values=summary["equity_curve"])).mark_line(
+            color=CYAN,
+        ).encode(
+            x=alt.X("timestamp:T", title="Date"),
+            y=alt.Y("equity:Q", title="Portfolio Equity", scale=alt.Scale(zero=False),
+                    axis=alt.Axis(format="$,.2f")),
+            tooltip=[
+                alt.Tooltip("timestamp:T", title="Date", format="%b %d, %Y"),
+                alt.Tooltip("equity:Q", title="Equity", format="$,.2f"),
+            ],
+        )
+        initial_cash_line = alt.Chart(
+            alt.Data(values=[{"equity": summary["initial_cash"]}]),
+        ).mark_rule(color=MUTED, strokeDash=[4, 4], opacity=0.65).encode(
+            y=alt.Y("equity:Q", scale=alt.Scale(zero=False)),
+        )
+        st.altair_chart(equity_line + initial_cash_line, width="stretch")
         st.subheader("Simulated Trade Fills")
         if summary["trade_log"]:
             st.dataframe(summary["trade_log"], hide_index=True)
