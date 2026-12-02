@@ -267,10 +267,10 @@ def test_baseline_paper_cycle_runs_without_openai(beta, monkeypatch, rising):
         return SimpleNamespace(status="NO_TRADE", reason="agent_declined_trade")
 
     cycle.side_effect = production
-    report = run(BetaSessionConfig(alpaca_key="paper", alpaca_secret="secret", signal_mode="baseline_rule"))
+    report = run(BetaSessionConfig(alpaca_key="paper", alpaca_secret="secret", signal_mode="baseline_rule", allow_short=False))
 
     assert report.status == "HOLD"
-    assert report.reason == ("max_loss_exceeds_limit" if rising else "paper_equity_short_unsupported")
+    assert report.reason == ("max_loss_exceeds_limit" if rising else "short_selling_disabled")
     module.create_openai_recommendation_model.assert_not_called()
     daily.assert_called_once()
     assert quotes.call_count == int(rising)
@@ -369,22 +369,6 @@ def test_beta_sma_reaches_authority_without_profit_first_market_prefilter(beta, 
         module.read_spy_directional_candidate_quotes.assert_called_once()
     client.submit_order.assert_not_called()
 
-@pytest.mark.parametrize(("allow_short", "reason"), [
-    (True, "paper_equity_short_unsupported"),
-    (False, "short_selling_disabled"),
-])
-def test_live_ai_bearish_output_fails_closed_before_order(beta, allow_short, reason):
-    module, _, cycle, client = beta
-    module.create_openai_recommendation_model.return_value.return_value = '{"option_type":"put"}'
-    cycle.side_effect = lambda *, session_clients, **kwargs: session_clients.model("test")
-
-    result = run(config(allow_short=allow_short))
-
-    assert (result.status, result.reason) == ("HOLD", reason)
-    assert result.authority_status == "NOT_REACHED"
-    client.submit_order.assert_not_called()
-
-
 def test_independent_authority_rejects_naked_equity_short():
     from lockean_lite.lockean_authority import LockeanAuthority
     from lockean_lite.trade_proposal import TradeProposal
@@ -393,3 +377,141 @@ def test_independent_authority_rejects_naked_equity_short():
     decision = authority.evaluate(TradeProposal("short", "SPY", "equity_short", 1))
     assert (decision.status, decision.reason) == ("REJECTED", "unsupported_strategy")
     assert decision.authorization_receipt is None
+
+@pytest.mark.parametrize(("mode", "allow_short", "conflict", "expected"), [
+    ("baseline_rule", True, None, "paper_order_submitted"),
+    ("ai_provider", True, None, "paper_order_submitted"),
+    ("ai_provider", False, None, "short_selling_disabled"),
+    ("ai_invented", True, None, "recommended_option_quote_missing"),
+    ("ai_malformed", True, None, "ai_invalid_response"),
+    ("ai_custom", True, None, "profit_first_strategy_not_validated"),
+    ("baseline_rule", False, None, "short_selling_disabled"),
+    ("baseline_rule", True, "SPY", "inverse_etf_exposure_conflict"),
+    ("baseline_rule", True, "SH", "inverse_etf_exposure_conflict"),
+    ("baseline_rule", True, "late:SH", "inverse_etf_exposure_conflict"),
+    ("baseline_rule", True, "SPY240105C00470000", "inverse_etf_exposure_conflict"),
+])
+def test_bearish_beta_routes_one_cash_paid_sh_share(beta, monkeypatch, mode, allow_short, conflict, expected):
+    from lockean_lite.execution_gateway import OrderSide, TimeInForce
+    from lockean_lite.lockean_authority import LockeanAuthority
+    from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY
+
+    module, _, cycle, trading = beta
+    trading._base_url = "https://paper-api.alpaca.markets"
+    trading.get_account.return_value = SimpleNamespace(
+        id="paper-account", status="ACTIVE", currency="USD", cash="100", trading_blocked=False,
+    )
+    positions = [SimpleNamespace(symbol=conflict)] if conflict else []
+    trading.get_all_positions.return_value = positions
+    if conflict == "late:SH":
+        trading.get_all_positions.side_effect = [[], [SimpleNamespace(symbol="SH")]]
+    trading.submit_order.return_value = SimpleNamespace(id="paper-order-sh")
+    stock = module.StockHistoricalDataClient.return_value
+    stock.get_stock_latest_quote.return_value = {"SH": SimpleNamespace(
+        symbol="SH", ask_price=32.80, bid_price=32.78, timestamp=datetime.now(timezone.utc),
+    )}
+    module.create_openai_recommendation_model.return_value.return_value = (
+        '{"decision":"TRADE","symbol":"SPY","option_type":"put","contracts":1,'
+        '"expiration":"2024-01-05","buy_strike":"480","sell_strike":"475"}'
+    )
+    monkeypatch.setattr(module, "read_spy_daily_evidence", Mock(return_value=SimpleNamespace(
+        bars=tuple(SimpleNamespace(close=Decimal(490 - i)) for i in range(20)),
+    )))
+    cycle.side_effect = lambda *, session_clients, **kwargs: session_clients.model("prompt")
+    strategy = None
+    if mode == "ai_custom":
+        from lockean_lite.backtest_runner import StrategyConfig
+
+        strategy = StrategyConfig("Custom SMA", "baseline_rule", 5, 20, "Check momentum.")
+        module.read_spy_daily_evidence.return_value = SimpleNamespace(
+            bars=tuple(SimpleNamespace(close=Decimal(470 + i)) for i in range(20)),
+        )
+    if mode.startswith("ai_"):
+        from lockean_lite import autonomous_cycle, production_runtime
+        from lockean_lite.market_evidence import MarketEvidence
+        from lockean_lite.option_quote_snapshot import OptionQuoteSnapshot
+
+        recommendation = module.create_openai_recommendation_model.return_value
+        if mode == "ai_invented":
+            recommendation.return_value = recommendation.return_value.replace('"475"', '"470"')
+        if mode == "ai_malformed":
+            recommendation.return_value = recommendation.return_value[:-1] + ',"side":"sell"}'
+        mode = "ai_provider"
+        bars = (SimpleNamespace(close=Decimal("480"), timestamp=NOW),)
+        spy = MarketEvidence("spy", "SPY", NOW, "alpaca", bars)
+        vix = MarketEvidence("vix", "VIX", NOW, "cboe", bars)
+        expiration = date(2024, 1, 5)
+        candidates = (
+            OptionQuoteSnapshot("buy", "SPY", "put", Decimal("480"), expiration,
+                                Decimal("1.59"), Decimal("1.60"), NOW, "alpaca"),
+            OptionQuoteSnapshot("sell", "SPY", "put", Decimal("475"), expiration,
+                                Decimal("1"), Decimal("1.01"), NOW, "alpaca"),
+        )
+        for target in (production_runtime, autonomous_cycle):
+            monkeypatch.setattr(target, "build_agent_market_context", Mock(return_value={}))
+        monkeypatch.setattr(production_runtime, "read_spy_daily_evidence", Mock(return_value=spy))
+        monkeypatch.setattr(production_runtime, "read_cboe_vix_daily_evidence", Mock(return_value=vix))
+        monkeypatch.setattr(production_runtime, "read_spy_intraday_context", Mock(return_value={}))
+        monkeypatch.setattr(production_runtime, "read_spy_directional_candidate_quotes",
+                            Mock(return_value=candidates))
+        source = Mock()
+        source.read.return_value = SimpleNamespace(csv_text="", mode="TEST", cache_age_seconds=0)
+        monkeypatch.setattr(module, "ResilientVixHistorySource", Mock(return_value=source))
+        monkeypatch.setattr(module, "run_live_production_autonomous_cycle",
+                            production_runtime.run_live_production_autonomous_cycle)
+    approvals = []
+    original_evaluate = LockeanAuthority.evaluate
+
+    def capture(self, proposal, **kwargs):
+        outcome = original_evaluate(self, proposal, **kwargs)
+        approvals.append((proposal, outcome))
+        return outcome
+
+    monkeypatch.setattr(LockeanAuthority, "evaluate", capture)
+
+    report = run(config(signal_mode=mode, allow_short=allow_short, strategy=strategy))
+
+    assert report.reason == expected
+    if expected != "paper_order_submitted":
+        assert report.status == "HOLD"
+        if conflict == "late:SH":
+            assert report.authority_status == "AUTHORIZED"
+            assert approvals[0][1].authorization_receipt is not None
+        else:
+            assert approvals == []
+            stock.get_stock_latest_quote.assert_not_called()
+        trading.submit_order.assert_not_called()
+        return
+
+    proposal, approval = approvals[0]
+    assert (proposal.strategy, proposal.symbol, proposal.contracts, proposal.net_debit) == (
+        INVERSE_ETF_STRATEGY, "SH", 1, Decimal("32.80"),
+    )
+    assert approval.authorization_receipt is not None
+    order = trading.submit_order.call_args.kwargs["order_data"]
+    assert (order.symbol, order.side, order.qty, order.limit_price, order.time_in_force) == (
+        "SH", OrderSide.BUY, 1, 32.80, TimeInForce.DAY,
+    )
+    assert order.extended_hours is False
+    assert report.paper_order_id == "paper-order-sh"
+    assert report.authority_status == "AUTHORIZED"
+    assert trading.get_all_positions.call_count == 2
+
+
+def test_inverse_etf_authority_caps_cash_and_quote_age():
+    from lockean_lite.lockean_authority import InverseEtfQuote, LockeanAuthority, PaperCashAccount
+    from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY, TradeProposal
+
+    proposal = TradeProposal("test", "SH", INVERSE_ETF_STRATEGY, 1, net_debit=Decimal("30"))
+    cash = PaperCashAccount("ACTIVE", False, "USD", Decimal("100"))
+    quote = InverseEtfQuote("SH", Decimal("29.99"), Decimal("30"), datetime.now(timezone.utc))
+    default = LockeanAuthority(Decimal("150"), b"key")
+    assert default.evaluate(proposal, cash, inverse_etf_quote=quote).reason == "unsupported_strategy"
+
+    limit = LockeanAuthority(Decimal("25"), b"key", allow_beta_inverse_etf=True)
+    assert limit.evaluate(proposal, cash, inverse_etf_quote=quote).reason == "max_loss_exceeds_limit"
+    authority = LockeanAuthority(Decimal("150"), b"key", allow_beta_inverse_etf=True)
+    poor = PaperCashAccount("ACTIVE", False, "USD", Decimal("29"))
+    assert authority.evaluate(proposal, poor, inverse_etf_quote=quote).reason == "inverse_etf_insufficient_cash"
+    stale = InverseEtfQuote("SH", quote.bid, quote.ask, quote.timestamp - timedelta(minutes=2))
+    assert authority.evaluate(proposal, cash, inverse_etf_quote=stale).reason == "inverse_etf_quote_invalid"

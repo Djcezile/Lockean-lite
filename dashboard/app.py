@@ -462,7 +462,7 @@ def sidebar_controls() -> BetaSessionConfig:
         allow_short = st.toggle(
             "Allow Short Selling (Long + Short)",
             value=True, on_change=reset_cycle_scheduling,
-            help="Enable short positions in historical replay. Live bearish signals are logged as held.",
+            help="In live paper mode, bearish signals route to bounded-risk inverse ETF SH (ProShares Short S&P 500) to preserve capped-loss safety.",
         )
         config = BetaSessionConfig(
             alpaca_key=key.strip(),
@@ -613,7 +613,8 @@ def render_strategy_guide(config: BetaSessionConfig) -> None:
         short_enabled = getattr(config, "allow_short", False) and (strategy is None or strategy.allow_short)
         if short_enabled:
             st.caption("Historical replay can go long on upward signals and short on downward signals. "
-                       "Live bearish signals return HOLD under the paper gateway’s current authority.")
+                       "In live paper mode, bearish signals route to bounded-risk inverse ETF SH "
+                       "(ProShares Short S&P 500) to preserve capped-loss safety.")
         else:
             st.caption("Long-only mode. The strategy can enter longs or stay flat.")
         if strategy:

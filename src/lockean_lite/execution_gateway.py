@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import LimitOrderRequest
+
 from lockean_lite.alpaca_credentials import validate_paper_endpoint
 from lockean_lite.authorization_receipt import (
     AuthorizationReceipt,
@@ -10,7 +13,7 @@ from lockean_lite.portfolio_gate import PortfolioEntryDecision
 from lockean_lite.proposal_fingerprint import (
     fingerprint_trade_proposal,
 )
-from lockean_lite.trade_proposal import TradeProposal
+from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, TradeProposal
 
 from lockean_lite.alpaca_execution_adapter import (
     build_authorized_mleg_limit_order,
@@ -113,16 +116,24 @@ def execute_authorized_paper_order(
         )
 
     validate_paper_endpoint(base_url)
-    contract_symbols = resolve_option_contract_symbols(
-        client=client,
-        proposal=proposal,
-    )
-
-    order_request = build_authorized_mleg_limit_order(
-        proposal=proposal,
-        contract_symbols=contract_symbols,
-    )
-
+    if proposal.strategy == INVERSE_ETF_STRATEGY:
+        price = proposal.net_debit
+        if (
+            proposal.symbol != INVERSE_ETF_SYMBOL or type(proposal.contracts) is not int
+            or proposal.contracts != 1 or proposal.legs or price is None
+            or not price.is_finite() or price <= 0
+            or before_submit is None or submission_clock is None
+        ):
+            return ExecutionSubmissionResult(False, "invalid_inverse_etf_execution")
+        order_request = LimitOrderRequest(
+            symbol=INVERSE_ETF_SYMBOL, qty=1, side=OrderSide.BUY,
+            time_in_force=TimeInForce.DAY, limit_price=float(price), extended_hours=False,
+        )
+    else:
+        contract_symbols = resolve_option_contract_symbols(client=client, proposal=proposal)
+        order_request = build_authorized_mleg_limit_order(
+            proposal=proposal, contract_symbols=contract_symbols,
+        )
     if before_submit is not None:
         entry_decision = before_submit()
         if not entry_decision.allowed:

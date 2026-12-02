@@ -7,7 +7,7 @@ from lockean_lite.proposal_fingerprint import fingerprint_trade_proposal
 from lockean_lite.risk_calculation import (
     calculate_bull_call_spread_maximum_loss,
 )
-from lockean_lite.trade_proposal import TradeProposal
+from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, TradeProposal
 from lockean_lite.paper_account_snapshot import PaperAccountSnapshot
 
 from datetime import datetime, timedelta, timezone
@@ -41,13 +41,37 @@ class AuthorityDecision:
     authorization_receipt: AuthorizationReceipt | None = None
 
 
+@dataclass(frozen=True)
+class InverseEtfQuote:
+    symbol: str
+    bid: Decimal
+    ask: Decimal
+    timestamp: datetime
+
+    def fresh_at(self, now: datetime) -> bool:
+        return (
+            self.timestamp.utcoffset() is not None
+            and timedelta(0) <= now - self.timestamp <= timedelta(seconds=60)
+        )
+
+
+@dataclass(frozen=True)
+class PaperCashAccount:
+    status: str
+    trading_blocked: bool
+    currency: str
+    cash: Decimal
+
+
 class LockeanAuthority:
    def __init__(
        self,
        maximum_allowed_loss: Decimal | None = None,
        authorization_signing_key: bytes | None = None,
+       *, allow_beta_inverse_etf: bool = False,
    ):
        self.maximum_allowed_loss = maximum_allowed_loss
+       self.allow_beta_inverse_etf = allow_beta_inverse_etf
        self.authorization_signing_key = (
            authorization_signing_key
        )
@@ -77,9 +101,13 @@ class LockeanAuthority:
    def evaluate(
         self,
         proposal: TradeProposal,
-        account_snapshot: PaperAccountSnapshot | None = None,
+        account_snapshot: PaperAccountSnapshot | PaperCashAccount | None = None,
         validated_evidence: ValidatedMarketEvidence | None = None,
+        *,
+        inverse_etf_quote: InverseEtfQuote | None = None,
     ) -> AuthorityDecision:
+        if proposal.strategy == INVERSE_ETF_STRATEGY and self.allow_beta_inverse_etf:
+            return self._evaluate_inverse_etf(proposal, account_snapshot, inverse_etf_quote)
         if proposal.strategy not in SUPPORTED_STRATEGIES:
             return AuthorityDecision(
                 status="REJECTED",
@@ -268,6 +296,39 @@ class LockeanAuthority:
                 proposal_id=proposal.proposal_id,
             )
 
+        return self._authorize(proposal)
+
+   def _evaluate_inverse_etf(self, proposal, account, quote) -> AuthorityDecision:
+       price = proposal.net_debit
+       if (
+           proposal.symbol != INVERSE_ETF_SYMBOL or type(proposal.contracts) is not int
+           or proposal.contracts != 1 or proposal.legs or price is None
+           or not price.is_finite() or price <= 0
+       ):
+           reason = "invalid_inverse_etf_proposal"
+       elif self.maximum_allowed_loss is None or not self.authorization_signing_key:
+           reason = "authorization_requirements_incomplete"
+       elif not self.maximum_allowed_loss.is_finite() or self._loss_exceeds_limit(price):
+           reason = "max_loss_exceeds_limit"
+       elif (
+           quote is None or quote.symbol != INVERSE_ETF_SYMBOL
+           or not quote.fresh_at(datetime.now(timezone.utc))
+           or not quote.bid.is_finite() or not quote.ask.is_finite()
+           or not 0 < quote.bid <= price <= quote.ask
+           or price != price.quantize(Decimal("0.01"))
+       ):
+           reason = "inverse_etf_quote_invalid"
+       elif not isinstance(account, PaperCashAccount) or account.status != "ACTIVE":
+           reason = "account_not_active"
+       elif account.trading_blocked:
+           reason = "account_trading_blocked"
+       elif account.currency != "USD" or not account.cash.is_finite() or account.cash < price:
+           reason = "inverse_etf_insufficient_cash"
+       else:
+           return self._authorize(proposal)
+       return AuthorityDecision("REJECTED", reason, proposal.proposal_id)
+
+   def _authorize(self, proposal: TradeProposal) -> AuthorityDecision:
         proposal_fingerprint = fingerprint_trade_proposal(
             proposal
         )

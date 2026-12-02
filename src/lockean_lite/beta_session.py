@@ -3,8 +3,8 @@
 import json
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
-from decimal import Decimal
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_DOWN
 from functools import partial
 from itertools import combinations
 from threading import Lock
@@ -12,7 +12,10 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from alpaca.data.historical import OptionHistoricalDataClient, StockHistoricalDataClient
-from alpaca.trading.requests import GetCalendarRequest
+from alpaca.data.enums import DataFeed
+from alpaca.data.requests import StockLatestQuoteRequest
+from alpaca.trading.enums import QueryOrderStatus
+from alpaca.trading.requests import GetCalendarRequest, GetOrdersRequest
 from openai import APITimeoutError
 from requests.exceptions import Timeout
 
@@ -26,7 +29,8 @@ from lockean_lite.backtest_runner import (
 )
 from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.evidence_ingestion import read_spy_daily_evidence
-from lockean_lite.execution_gateway import PaperSubmissionUnconfirmed
+from lockean_lite.execution_gateway import PaperExecutionGateway, PaperSubmissionUnconfirmed
+from lockean_lite.lockean_authority import InverseEtfQuote, LockeanAuthority, PaperCashAccount
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 from lockean_lite.portfolio_gate import PortfolioEntryDecision, evaluate_portfolio_entry
@@ -38,6 +42,7 @@ from lockean_lite.production_runtime import (
 )
 from lockean_lite.risk_calculation import calculate_bull_call_spread_maximum_loss
 from lockean_lite.session_loss_loop_policy import read_session_loss_loop_state
+from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, TradeProposal
 from lockean_lite.vix_history_source import ResilientVixHistorySource, fetch_official_vix_history
 
 
@@ -51,7 +56,10 @@ _HOLD_MESSAGES = {
     STOP_LOSS_HALT_REASON: "Session entry halted after confirmed stop-loss",
     "daily_loss_limit_reached": "The account has reached its daily loss halt.",
     "short_selling_disabled": "Short selling is disabled for the selected strategy.",
-    "paper_equity_short_unsupported": "Bearish signal held. Beta paper entries are currently limited to validated SPY bull-call spreads.",
+    "inverse_etf_exposure_conflict": "An open SPY or SH position or order conflicts with the inverse ETF entry.",
+    "inverse_etf_pending_orders": "Resolve pending paper orders before opening an SH position.",
+    "inverse_etf_quote_invalid": "A fresh executable SH quote is unavailable.",
+    "inverse_etf_insufficient_cash": "The paper account lacks sufficient USD cash for one SH share.",
     "market_closed": "Alpaca reports that the market is closed.",
     "end_of_day_entry_cutoff": "The market is too close to its scheduled close for a new entry.",
     "completed_session_mismatch": "Select the latest completed market session.",
@@ -115,9 +123,7 @@ def _hold(reason: str, message: str | None = None) -> BetaCycleReport:
 
 
 def _error_report(error: Exception) -> BetaCycleReport:
-    if isinstance(error, ValueError) and str(error) in {
-        "short_selling_disabled", "paper_equity_short_unsupported",
-    }:
+    if isinstance(error, ValueError) and str(error) == "short_selling_disabled":
         return _hold(str(error))
     if isinstance(error, PaperEndpointError):
         return _hold("paper_endpoint_required", f"Alpaca trading requires {PAPER_ALPACA_URL}.")
@@ -141,22 +147,104 @@ def _error_report(error: Exception) -> BetaCycleReport:
     return _hold("cycle_unavailable", "The paper cycle could not complete. Check the provider connection and session configuration.")
 
 
-def _reject_paper_short(*, allow_short: bool) -> None:
-    raise ValueError("paper_equity_short_unsupported" if allow_short else "short_selling_disabled")
+class _BearishSignal(Exception):
+    pass
 
 
-def _check_paper_recommendation(raw: str, *, allow_short: bool) -> str:
-    try:
-        recommendation = json.loads(raw)
-    except (TypeError, json.JSONDecodeError):
-        return raw
-    if isinstance(recommendation, dict) and (
-        recommendation.get("option_type") == "put"
-        or recommendation.get("exposure") == "SHORT"
-        or str(recommendation.get("side", "")).lower() in ("sell", "short")
-    ):
-        _reject_paper_short(allow_short=allow_short)
-    return raw
+def _route_bearish_signal(rationale: str, *, allow_short: bool) -> None:
+    if not allow_short:
+        raise ValueError("short_selling_disabled")
+    raise _BearishSignal(rationale)
+
+
+def _has_symbol(instrument, symbol: str) -> bool:
+    value = str(getattr(instrument, "symbol", "") or "")
+    # Match equity and OCC option symbols while avoiding similarly named ETFs.
+    suffix = value.removeprefix(symbol)
+    return value == symbol or (
+        value.startswith(symbol) and len(suffix) == 15
+        and suffix[:6].isdigit() and suffix[6] in "CP" and suffix[7:].isdigit()
+    )
+
+
+def _check_inverse_exposure(trading, *, entering_sh: bool) -> PortfolioEntryDecision:
+    # Read orders first so a fill between calls is visible as an order or a position.
+    orders = trading.get_orders(filter=GetOrdersRequest(
+        status=QueryOrderStatus.OPEN, limit=500, nested=True,
+    ))
+    positions = trading.get_all_positions()
+    symbols = ("SPY", INVERSE_ETF_SYMBOL) if entering_sh else (INVERSE_ETF_SYMBOL,)
+    instruments = [*positions, *orders]
+    for order in orders:
+        instruments.extend(getattr(order, "legs", None) or ())
+    if any(_has_symbol(item, symbol) for item in instruments for symbol in symbols):
+        return PortfolioEntryDecision(False, "inverse_etf_exposure_conflict")
+    if len(orders) >= 500 or (entering_sh and orders):
+        return PortfolioEntryDecision(False, "inverse_etf_pending_orders")
+    if any(not getattr(order, "symbol", None) and not getattr(order, "legs", None)
+           for order in orders):
+        return PortfolioEntryDecision(False, "inverse_etf_pending_orders")
+    return PortfolioEntryDecision(True, "inverse_etf_exposure_clear")
+
+
+def _cash_snapshot(account) -> PaperCashAccount:
+    return PaperCashAccount(
+        getattr(account.status, "value", account.status), account.trading_blocked,
+        account.currency, Decimal(str(account.cash)),
+    )
+
+
+def _run_inverse_etf_entry(*, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str):
+    gate = _check_inverse_exposure(trading, entering_sh=True)
+    if not gate.allowed:
+        return _hold(gate.reason)
+
+    data = stock.get_stock_latest_quote(StockLatestQuoteRequest(
+        symbol_or_symbols=INVERSE_ETF_SYMBOL, feed=DataFeed.IEX,
+    ))
+    raw = data.get(INVERSE_ETF_SYMBOL)
+    if raw is None or raw.symbol != INVERSE_ETF_SYMBOL:
+        return _hold("inverse_etf_quote_invalid")
+    quote = InverseEtfQuote(
+        raw.symbol, Decimal(str(raw.bid_price)), Decimal(str(raw.ask_price)), raw.timestamp,
+    )
+    if not quote.ask.is_finite() or quote.ask <= 0:
+        return _hold("inverse_etf_quote_invalid")
+    price = quote.ask.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    proposal = TradeProposal(str(uuid4()), INVERSE_ETF_SYMBOL, INVERSE_ETF_STRATEGY, 1, net_debit=price)
+    signing_key = uuid4().bytes
+    authority = LockeanAuthority(risk_limit, signing_key, allow_beta_inverse_etf=True)
+    decision = authority.evaluate(
+        proposal, account_snapshot=_cash_snapshot(trading.get_account()), inverse_etf_quote=quote,
+    )
+    fields = dict(authority_status=decision.status, ai_decision="TRADE", ai_rationale=rationale)
+    if decision.authorization_receipt is None:
+        return replace(_hold(decision.reason), **fields)
+
+    def before_submit():
+        gate = _check_inverse_exposure(trading, entering_sh=True)
+        if not gate.allowed:
+            return gate
+        account = _cash_snapshot(trading.get_account())
+        if account.status != "ACTIVE" or account.trading_blocked:
+            return PortfolioEntryDecision(False, "account_trading_blocked")
+        if account.currency != "USD" or not account.cash.is_finite() or account.cash < price:
+            return PortfolioEntryDecision(False, "inverse_etf_insufficient_cash")
+        gate = recheck_entry()
+        if gate.allowed and not quote.fresh_at(datetime.now(timezone.utc)):
+            return PortfolioEntryDecision(False, "inverse_etf_quote_invalid")
+        return gate
+
+    result = PaperExecutionGateway(
+        client=trading, signing_key=signing_key, before_submit=before_submit,
+    ).execute(proposal, decision.authorization_receipt)
+    if not result.submitted:
+        return replace(_hold(result.reason), **fields)
+    order_id = result.execution_proof.broker_order_id if result.execution_proof else None
+    return BetaCycleReport(
+        "SUBMITTED", result.reason, "Alpaca accepted a paper limit order to buy one SH share.",
+        order_id, **fields,
+    )
 
 
 def _baseline_recommendation(
@@ -170,7 +258,7 @@ def _baseline_recommendation(
     )
     signal, rationale = strategy_signal(strategy, evidence.bars)
     if signal == "SHORT":
-        _reject_paper_short(allow_short=allow_short)
+        _route_bearish_signal(rationale, allow_short=allow_short)
     response = dict.fromkeys((
         "symbol", "expiration", "buy_strike", "sell_strike", "contracts", "option_type",
     ))
@@ -325,14 +413,14 @@ def run_single_beta_cycle(
                 ai_model = create_openai_recommendation_model(api_key=config.openai_key)
                 resources.callback(_close_client, ai_model.client.close)
 
-            def checked_ai(prompt):
-                return _check_paper_recommendation(ai_model(prompt), allow_short=allow_short)
+            def route_bearish():
+                _route_bearish_signal("The AI proposed a bearish SPY entry.", allow_short=allow_short)
 
-            model = checked_ai
+            model = ai_model
             if strategy is not None:
                 def model(prompt):
                     def advise(rationale):
-                        return checked_ai(strategy_context(
+                        return ai_model(strategy_context(
                             prompt + "\nThe deterministic entry condition passed. " + rationale,
                             thesis,
                         ))
@@ -344,16 +432,29 @@ def run_single_beta_cycle(
                         ai_advisor=advise if ai_model is not None else None,
                         allow_short=allow_short,
                     )
-            result = run_live_production_autonomous_cycle(
-                completed_through=completed_through,
-                expiration=expiration,
-                maximum_allowed_loss=proposal_limit,
-                authorization_signing_key=uuid4().bytes,
-                agent_activity_mode="profit_first",
-                require_profit_first_trend=config.require_profit_first_trend,
-                session_clients=SessionCycleClients(trading, stock, options, model, recheck_entry),
-                vix_history_source=ResilientVixHistorySource(fetcher=fetch_official_vix_history),
-            )
+            def recheck_spy_entry():
+                gate = recheck_entry()
+                return _check_inverse_exposure(trading, entering_sh=False) if gate.allowed else gate
+
+            try:
+                result = run_live_production_autonomous_cycle(
+                    completed_through=completed_through,
+                    expiration=expiration,
+                    maximum_allowed_loss=proposal_limit,
+                    authorization_signing_key=uuid4().bytes,
+                    agent_activity_mode="profit_first",
+                    require_profit_first_trend=config.require_profit_first_trend,
+                    session_clients=SessionCycleClients(
+                        trading, stock, options, model, recheck_spy_entry,
+                        route_bearish=route_bearish if strategy is None else None,
+                    ),
+                    vix_history_source=ResilientVixHistorySource(fetcher=fetch_official_vix_history),
+                )
+            except _BearishSignal as signal:
+                return _run_inverse_etf_entry(
+                    trading=trading, stock=stock, risk_limit=proposal_limit,
+                    recheck_entry=recheck_entry, rationale=str(signal),
+                )
             if result.status == "SUBMITTED":
                 order_id = result.execution_proof.broker_order_id if result.execution_proof else None
                 report = BetaCycleReport(

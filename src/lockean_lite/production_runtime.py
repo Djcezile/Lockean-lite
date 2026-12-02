@@ -39,6 +39,7 @@ from lockean_lite.evidence_ingestion import (
     read_cboe_vix_daily_evidence,
     read_spy_daily_evidence,
 )
+from lockean_lite.evidence_validation import validate_market_evidence_for_proposal
 from lockean_lite.execution_gateway import (
     PaperExecutionGateway,
 )
@@ -96,6 +97,7 @@ class SessionCycleClients:
     option_data: object
     model: Callable[[str], str]
     check_entry: Callable[[], PortfolioEntryDecision]
+    route_bearish: Callable[[], None] | None = None
 
 
 def _get_default_vix_source():
@@ -351,6 +353,16 @@ def run_production_autonomous_cycle(
         )
 
     def proposal_policy_checker(proposal, candidate_quotes):
+        if (
+            session_clients is not None and session_clients.route_bearish is not None
+            and len(proposal.legs) == 2 and all(leg.option_type == "put" for leg in proposal.legs)
+        ):
+            evidence = validate_market_evidence_for_proposal(
+                proposal=proposal, spy_evidence=spy_evidence, vix_evidence=vix_evidence,
+            )
+            if not evidence.accepted:
+                return PortfolioEntryDecision(False, evidence.reason)
+            session_clients.route_bearish()
         if agent_activity_mode == "profit_first":
             profit_decision = evaluate_profit_first_entry(
                 proposal=proposal,
