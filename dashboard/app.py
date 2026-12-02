@@ -46,6 +46,8 @@ from lockean_lite.alpaca_client_factory import create_paper_trading_client
 from lockean_lite.backtest_runner import (
     STRATEGY_LABELS, BacktestConfig, StrategyConfig, run_historical_backtest,
 )
+from lockean_lite import beta_session
+from lockean_lite.autonomous_session import DEFAULT_EOD_ENTRY_CUTOFF_MINUTES
 from lockean_lite.beta_session import (
     BetaSessionConfig,
     configure_beta_alpaca_timeouts,
@@ -464,6 +466,12 @@ def sidebar_controls() -> BetaSessionConfig:
             value=True, on_change=reset_cycle_scheduling,
             help="In live paper mode, bearish signals route to bounded-risk inverse ETF SH (ProShares Short S&P 500) to preserve capped-loss safety.",
         )
+        auto_flatten = st.toggle(
+            "Auto-Flatten Before Market Close (3:55 PM ET)",
+            value=True, on_change=reset_cycle_scheduling,
+            help="SH targets the inverse of one day’s market move. Its results can differ over multiple days. "
+                 "This requests an exit five minutes before the scheduled close when Auto-Session is active.",
+        )
         config = BetaSessionConfig(
             alpaca_key=key.strip(),
             alpaca_secret=secret.strip(),
@@ -472,6 +480,8 @@ def sidebar_controls() -> BetaSessionConfig:
             maximum_allowed_loss=Decimal(proposal_loss),
             daily_loss_halt=Decimal(daily_loss),
         )
+        if hasattr(config, "auto_flatten_eod"):
+            config = replace(config, auto_flatten_eod=auto_flatten)
         if hasattr(config, "allow_short"):
             config = replace(config, allow_short=allow_short)
         if hasattr(config, "require_profit_first_trend"):
@@ -532,7 +542,7 @@ def welcome() -> None:
     )
 
 
-def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True) -> BetaCycleReport:
+def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True, eod_only: bool = False) -> BetaCycleReport:
     cancel_queued_cycle()
     with st.status("Executing automated SPY decision cycle...", expanded=True):
         st.caption("The cycle follows these stages in order and can stop early at a safety check.")
@@ -541,21 +551,25 @@ def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True)
         st.text("3. Verifying Lockean Authority & risk caps")
         st.text("4. Routing to Alpaca Paper Execution Gateway")
         try:
-            report = run_single_beta_cycle(config)
+            report = run_single_beta_cycle(config, eod_only=True) if eod_only else run_single_beta_cycle(config)
         except Exception:
             report = BetaCycleReport(
                 "SUBMISSION_UNCONFIRMED", "cycle_interrupted",
                 "The cycle was interrupted. Check Alpaca paper orders before retrying.",
             )
+    record_paper_report(config, report)
+    if rerun:
+        st.rerun()
+    return report
+
+
+def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> None:
     records = st.session_state.get("live_decisions", ())
     st.session_state.live_decisions = (*records[-19:], (datetime.now(NEW_YORK), report))
     if report.status == "SUBMISSION_UNCONFIRMED":
         st.session_state.paper_reconciliation_required = True
-    if report.status == "SUBMITTED":
+    if report.status in ("SUBMITTED", "EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED"):
         refresh_paper_connection(config)
-    if rerun:
-        st.rerun()
-    return report
 
 
 @st.fragment(run_every=30)
@@ -757,14 +771,19 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
         stop_auto_session(reason or "The current market session ended.")
         st.rerun()
 
-    if session.last_run is None or now >= session.last_run + timedelta(seconds=session.cadence_seconds):
+    cutoff = clock.next_close - now <= timedelta(minutes=DEFAULT_EOD_ENTRY_CUTOFF_MINUTES)
+    if cutoff and not config.auto_flatten_eod:
+        stop_auto_session("The end-of-day entry cutoff was reached.")
+        st.rerun()
+
+    if cutoff or session.last_run is None or now >= session.last_run + timedelta(seconds=session.cadence_seconds):
         session = replace(session, cycles_completed=session.cycles_completed + 1, last_run=now)
         st.session_state.active_auto_session = session
         st.session_state.auto_session_progress = session
-        report = run_and_record_paper_cycle(config, rerun=False)
+        report = run_and_record_paper_cycle(config, rerun=False, eod_only=cutoff)
         reason = auto_session_breaker(session, market_open=True, report=report)
-        if reason:
-            stop_auto_session(reason)
+        if reason or cutoff:
+            stop_auto_session(reason or report.message)
         st.rerun()
 
     st.success(f"RUNNING · Cycle {session.cycles_completed}/{session.max_cycles}")
@@ -818,9 +837,25 @@ def open_decision_log() -> None:
     st.session_state.dashboard_tab = DECISION_LOG_TAB
 
 
+def position_lifecycle_guide() -> None:
+    with st.expander("How Positions Open, Flip & Close (Overnight Protection)"):
+        st.markdown(
+            "1. **Bullish signal → SPY upside exposure.** The beta uses a defined-risk SPY call spread "
+            "for eligible bullish signals.\n"
+            "2. **Bearish signal → Buy SH shares.** SH targets the inverse of the S&P 500’s daily move. "
+            "A cash-funded buy caps the investment loss at its purchase cost.\n"
+            "3. **Signal flip → Close the opposite shares first.** The app requests a close and waits "
+            "for the broker to clear the position and order before a later cycle can enter the other side.\n"
+            "4. **End-of-day or manual exit.** With Auto-Session active, the app checks for SPY and SH "
+            "shares five minutes before the scheduled close, usually 3:55 PM ET. You can also click "
+            "**Flatten Open Positions Now** during market hours. Conflicting pending orders can block "
+            "a close. Check Recent Broker Orders for fills before assuming you’re flat."
+        )
+
+
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -833,20 +868,35 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
 
     needs_openai = config.signal_mode == "ai_provider" and not config.openai_key
     blocked = not connected or needs_openai or st.session_state.get("paper_reconciliation_required", False)
-    render_auto_session(config, blocked=blocked)
-    blocked = blocked or st.session_state.get("active_auto_session") is not None
+    cycle_disabled = blocked or st.session_state.get("active_auto_session") is not None
     st.caption(
         "Runs one complete autonomous loop: Live SPY Market Data → Signal Proposal → "
         "Lockean Authority & Risk Check → Alpaca Paper Order Submission (if approved)."
     )
-    if st.button("Execute 1 Automated SPY Cycle (Paper)", type="primary", disabled=blocked):
+    execute, flatten = st.columns(2)
+    if execute.button("Execute 1 Automated SPY Cycle (Paper)", type="primary", disabled=cycle_disabled):
         run_and_record_paper_cycle(config)
+    if flatten.button(
+        "Flatten Open Positions Now",
+        disabled=not connected or st.session_state.get("paper_reconciliation_required", False),
+    ):
+        reset_cycle_scheduling()
+        with st.spinner("Requesting paper share closes…"):
+            report = beta_session.flatten_beta_positions(config)
+        record_paper_report(config, report)
+        st.rerun()
+
+    position_lifecycle_guide()
+    render_auto_session(config, blocked=blocked)
+    blocked = blocked or st.session_state.get("active_auto_session") is not None
 
     if st.session_state.get("live_decisions"):
         _, last = st.session_state.live_decisions[-1]
         text = f"{last.message} ({last.reason})"
         if last.status == "SUBMITTED":
             st.success(f"EXECUTED · {text} Fill status is in Recent Broker Orders.")
+        elif last.status in ("EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED"):
+            st.success(f"{last.status} · {text}")
         elif last.status == "SUBMISSION_UNCONFIRMED":
             st.warning(f"SUBMISSION_UNCONFIRMED · {text}")
         else:

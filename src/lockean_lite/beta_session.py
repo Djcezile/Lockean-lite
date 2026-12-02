@@ -30,7 +30,9 @@ from lockean_lite.backtest_runner import (
 from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.evidence_ingestion import read_spy_daily_evidence
 from lockean_lite.execution_gateway import PaperExecutionGateway, PaperSubmissionUnconfirmed
-from lockean_lite.lockean_authority import InverseEtfQuote, LockeanAuthority, PaperCashAccount
+from lockean_lite.lockean_authority import (
+    InverseEtfQuote, LockeanAuthority, PaperCashAccount, PaperShareHolding,
+)
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 from lockean_lite.portfolio_gate import PortfolioEntryDecision, evaluate_portfolio_entry
@@ -42,7 +44,9 @@ from lockean_lite.production_runtime import (
 )
 from lockean_lite.risk_calculation import calculate_bull_call_spread_maximum_loss
 from lockean_lite.session_loss_loop_policy import read_session_loss_loop_state
-from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, TradeProposal
+from lockean_lite.trade_proposal import (
+    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_SYMBOLS, TradeProposal,
+)
 from lockean_lite.vix_history_source import ResilientVixHistorySource, fetch_official_vix_history
 
 
@@ -60,6 +64,9 @@ _HOLD_MESSAGES = {
     "inverse_etf_pending_orders": "Resolve pending paper orders before opening an SH position.",
     "inverse_etf_quote_invalid": "A fresh executable SH quote is unavailable.",
     "inverse_etf_insufficient_cash": "The paper account lacks sufficient USD cash for one SH share.",
+    "share_close_pending_order": "An existing paper order conflicts with the share close.",
+    "share_close_inventory_unavailable": "Alpaca could not verify the full available long share quantity.",
+    "no_shares_to_flatten": "There are no open long SPY or SH share positions to close.",
     "market_closed": "Alpaca reports that the market is closed.",
     "end_of_day_entry_cutoff": "The market is too close to its scheduled close for a new entry.",
     "completed_session_mismatch": "Select the latest completed market session.",
@@ -82,6 +89,7 @@ class BetaSessionConfig:
     strategy: StrategyConfig | None = None
     require_profit_first_trend: bool = False
     allow_short: bool = True
+    auto_flatten_eod: bool = True
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -123,7 +131,9 @@ def _hold(reason: str, message: str | None = None) -> BetaCycleReport:
 
 
 def _error_report(error: Exception) -> BetaCycleReport:
-    if isinstance(error, ValueError) and str(error) == "short_selling_disabled":
+    if isinstance(error, ValueError) and str(error) in {
+        "short_selling_disabled", "cycle_busy", "account_identity_unavailable",
+    }:
         return _hold(str(error))
     if isinstance(error, PaperEndpointError):
         return _hold("paper_endpoint_required", f"Alpaca trading requires {PAPER_ALPACA_URL}.")
@@ -194,7 +204,157 @@ def _cash_snapshot(account) -> PaperCashAccount:
     )
 
 
+class _ShareExitReport(Exception):
+    def __init__(self, report: BetaCycleReport):
+        self.report = report
+
+
+def _open_locked_paper_client(config: BetaSessionConfig, resources: ExitStack):
+    trading = create_paper_trading_client(
+        config.alpaca_key, config.alpaca_secret, base_url=config.alpaca_base_url,
+    )
+    resources.callback(_close_client, trading._session.close)
+    configure_beta_alpaca_timeouts(trading)
+    account_id = trading.get_account().id
+    if not account_id:
+        raise ValueError("account_identity_unavailable")
+    lock = _ACCOUNT_LOCKS[hash(account_id) % len(_ACCOUNT_LOCKS)]
+    if not lock.acquire(blocking=False):
+        raise ValueError("cycle_busy")
+    resources.callback(lock.release)
+    return trading
+
+
+def _share_close_market(trading, *, eod_only: bool) -> PortfolioEntryDecision:
+    clock = trading.get_clock()
+    if not clock.is_open:
+        return PortfolioEntryDecision(False, "market_closed")
+    if clock.timestamp.utcoffset() is None or clock.next_close.utcoffset() is None:
+        return PortfolioEntryDecision(False, "market_clock_invalid")
+    remaining = clock.next_close - clock.timestamp
+    if remaining <= timedelta(0):
+        return PortfolioEntryDecision(False, "market_closed")
+    if eod_only and remaining > timedelta(minutes=DEFAULT_EOD_ENTRY_CUTOFF_MINUTES):
+        return PortfolioEntryDecision(False, "outside_eod_flatten_window")
+    return PortfolioEntryDecision(True, "share_close_market_open")
+
+
+def _read_share_holding(trading, symbol: str):
+    orders = trading.get_orders(filter=GetOrdersRequest(
+        status=QueryOrderStatus.OPEN, limit=500, nested=True,
+    ))
+    positions = [item for item in trading.get_all_positions() if item.symbol == symbol]
+    if not positions:
+        return None, "no_shares_to_flatten"
+    if len(orders) >= 500 or any(
+        _has_symbol(item, symbol)
+        for order in orders for item in (order, *(getattr(order, "legs", None) or ()))
+    ):
+        return None, "share_close_pending_order"
+    if any(not getattr(order, "symbol", None) and not getattr(order, "legs", None) for order in orders):
+        return None, "share_close_pending_order"
+    if len(positions) != 1:
+        return None, "share_close_inventory_unavailable"
+    position = positions[0]
+    side = getattr(position.side, "value", position.side)
+    quantity = Decimal(str(position.qty))
+    available = getattr(position, "qty_available", None)
+    if available is None:
+        return None, "share_close_inventory_unavailable"
+    available = Decimal(str(available))
+    if side != "long" or not quantity.is_finite() or quantity <= 0:
+        return None, "share_close_inventory_unavailable"
+    if not available.is_finite() or available < quantity:
+        return None, "share_close_pending_order"
+    return PaperShareHolding(symbol, quantity), "share_close_inventory_verified"
+
+
+def _submit_share_close(trading, holding: PaperShareHolding, *, eod_only: bool) -> BetaCycleReport:
+    signing_key = uuid4().bytes
+    proposal = TradeProposal(
+        str(uuid4()), holding.symbol, PAPER_SHARE_CLOSE, 0, close_quantity=holding.quantity,
+    )
+    authority = LockeanAuthority(authorization_signing_key=signing_key, allow_beta_share_close=True)
+    decision = authority.evaluate(
+        proposal, account_snapshot=_cash_snapshot(trading.get_account()), share_holding=holding,
+    )
+    if decision.authorization_receipt is None:
+        return replace(_hold(decision.reason), authority_status=decision.status)
+
+    def before_submit():
+        current, reason = _read_share_holding(trading, holding.symbol)
+        if current is None:
+            return PortfolioEntryDecision(False, reason)
+        if current.quantity != holding.quantity:
+            return PortfolioEntryDecision(False, "share_close_inventory_unavailable")
+        account = _cash_snapshot(trading.get_account())
+        if account.status != "ACTIVE" or account.trading_blocked:
+            return PortfolioEntryDecision(False, "account_trading_blocked")
+        return _share_close_market(trading, eod_only=eod_only)
+
+    result = PaperExecutionGateway(
+        client=trading, signing_key=signing_key, before_submit=before_submit,
+    ).execute(proposal, decision.authorization_receipt)
+    order_id = result.execution_proof.broker_order_id if result.execution_proof else None
+    return BetaCycleReport(
+        "SUBMITTED" if result.submitted else "HOLD",
+        result.reason,
+        "Paper close order accepted." if result.submitted else _hold(result.reason).message,
+        order_id,
+        authority_status=decision.status,
+    )
+
+
+def _flatten_shares(trading, *, symbols=PAPER_SHARE_SYMBOLS, action: str) -> BetaCycleReport:
+    eod_only = action == "EOD_FLATTENED"
+    market = _share_close_market(trading, eod_only=eod_only)
+    if not market.allowed:
+        return _hold(market.reason)
+    accepted = []
+    issues = []
+    for symbol in symbols:
+        try:
+            holding, reason = _read_share_holding(trading, symbol)
+            if holding is None and reason == "no_shares_to_flatten":
+                continue
+            report = _submit_share_close(trading, holding, eod_only=eod_only) if holding else _hold(reason)
+        except Exception as error:
+            report = _error_report(error)
+        if report.status == "SUBMITTED":
+            accepted.append((symbol, report.paper_order_id))
+        elif report.status == "SUBMISSION_UNCONFIRMED":
+            known = f" Previously accepted: {', '.join(ticker for ticker, _ in accepted)}." if accepted else ""
+            return replace(report, message=f"{symbol}: {report.message}{known}")
+        else:
+            issues.append((symbol, report))
+    if not accepted:
+        return issues[0][1] if issues else _hold("no_shares_to_flatten")
+    tickers = ", ".join(symbol for symbol, _ in accepted)
+    outstanding = " " + " ".join(f"{symbol}: {report.message}" for symbol, report in issues) if issues else ""
+    return BetaCycleReport(
+        action, "paper_share_close_submitted",
+        f"Alpaca accepted close orders for {tickers}. Check Recent Broker Orders to confirm fills.{outstanding}",
+        ", ".join(order_id for _, order_id in accepted if order_id) or None,
+        authority_status="AUTHORIZED",
+    )
+
+
+def flatten_beta_positions(config: BetaSessionConfig) -> BetaCycleReport:
+    """Manually request risk-reducing paper closes for owned SPY and SH shares."""
+    if not config.alpaca_key.strip() or not config.alpaca_secret.strip():
+        return _hold("missing_alpaca_credentials")
+    try:
+        with ExitStack() as resources:
+            trading = _open_locked_paper_client(config, resources)
+            return _flatten_shares(trading, action="MANUAL_FLATTENED")
+    except Exception as error:
+        return _error_report(error)
+
+
 def _run_inverse_etf_entry(*, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str):
+    exit_report = _flatten_shares(trading, symbols=("SPY",), action="SIGNAL_FLIP_EXIT")
+    if exit_report.reason != "no_shares_to_flatten":
+        return exit_report
     gate = _check_inverse_exposure(trading, entering_sh=True)
     if not gate.allowed:
         return _hold(gate.reason)
@@ -306,7 +466,7 @@ def _baseline_recommendation(
 
 def run_single_beta_cycle(
     config: BetaSessionConfig, *, completed_through: date | None = None,
-    expiration: date | None = None,
+    expiration: date | None = None, eod_only: bool = False,
 ) -> BetaCycleReport:
     """Evaluate one SPY paper entry using explicit credentials and no scheduler."""
     if not all(isinstance(value, str) and value.strip() for value in (
@@ -320,8 +480,6 @@ def run_single_beta_cycle(
     allow_short = config.allow_short and (strategy is None or strategy.allow_short)
     thesis = strategy.custom_ai_instructions.strip() if strategy else ""
     has_openai = isinstance(config.openai_key, str) and bool(config.openai_key.strip())
-    if strategy is None and not has_openai:
-        return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
     if not isinstance(config.symbol, str) or config.symbol.strip().upper() != "SPY":
         return _hold("unsupported_symbol", "The paper strategy currently supports SPY only.")
     try:
@@ -343,22 +501,17 @@ def run_single_beta_cycle(
 
     try:
         with ExitStack() as resources:
-            trading = create_paper_trading_client(
-                config.alpaca_key, config.alpaca_secret, base_url=config.alpaca_base_url,
-            )
-            resources.callback(_close_client, trading._session.close)
-            configure_beta_alpaca_timeouts(trading)
-            account_id = trading.get_account().id
-            if not account_id:
-                return _hold("account_identity_unavailable")
-            lock = _ACCOUNT_LOCKS[hash(account_id) % len(_ACCOUNT_LOCKS)]
-            if not lock.acquire(blocking=False):
-                return _hold("cycle_busy", "A paper cycle is already running. Try again after it completes.")
-            resources.callback(lock.release)
+            trading = _open_locked_paper_client(config, resources)
+            if eod_only:
+                if not config.auto_flatten_eod:
+                    return _hold("auto_flatten_disabled")
+                return _flatten_shares(trading, action="EOD_FLATTENED")
 
             market, clock_time = _market_entry_check(trading)
             if clock_time is None:
                 return _hold(market.reason)
+            if strategy is None and not has_openai:
+                return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
             if _session_stop_loss_halted(trading, clock_time):
                 return _hold(STOP_LOSS_HALT_REASON)
 
@@ -434,7 +587,14 @@ def run_single_beta_cycle(
                     )
             def recheck_spy_entry():
                 gate = recheck_entry()
-                return _check_inverse_exposure(trading, entering_sh=False) if gate.allowed else gate
+                if not gate.allowed:
+                    return gate
+                exposure = _check_inverse_exposure(trading, entering_sh=False)
+                if exposure.reason == "inverse_etf_exposure_conflict":
+                    report = _flatten_shares(trading, symbols=(INVERSE_ETF_SYMBOL,), action="SIGNAL_FLIP_EXIT")
+                    if report.reason != "no_shares_to_flatten":
+                        raise _ShareExitReport(report)
+                return exposure
 
             try:
                 result = run_live_production_autonomous_cycle(
@@ -450,6 +610,8 @@ def run_single_beta_cycle(
                     ),
                     vix_history_source=ResilientVixHistorySource(fetcher=fetch_official_vix_history),
                 )
+            except _ShareExitReport as exit_result:
+                return exit_result.report
             except _BearishSignal as signal:
                 return _run_inverse_etf_entry(
                     trading=trading, stock=stock, risk_limit=proposal_limit,

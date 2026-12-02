@@ -321,3 +321,48 @@ def test_auto_session_max_cycles_accepts_500_and_defaults_to_390():
     cap.set_value(500).run()
     assert not app.exception
     assert control(app.number_input, "Max Cycles").value == 500
+
+def test_manual_flatten_and_overnight_guide(monkeypatch):
+    flatten = Mock(return_value=BetaCycleReport(
+        "MANUAL_FLATTENED", "paper_share_close_submitted", "Alpaca accepted an SH close order.",
+    ))
+    monkeypatch.setattr("lockean_lite.beta_session.flatten_beta_positions", flatten)
+    monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock())
+    app = AppTest.from_file(str(APP)).run()
+    assert not app.exception
+    assert control(app.expander, "How Positions Open, Flip & Close (Overnight Protection)")
+    assert control(app.toggle, "Auto-Flatten Before Market Close (3:55 PM ET)").value is True
+    assert control(app.button, "Flatten Open Positions Now").disabled
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.button, "Flatten Open Positions Now").click().run()
+    assert not app.exception
+    flatten.assert_called_once()
+    assert app.session_state["live_decisions"][-1][1].status == "MANUAL_FLATTENED"
+
+def test_auto_session_runs_eod_close_before_next_scheduled_cycle(monkeypatch):
+    now = datetime(2024, 1, 3, 20, 54, tzinfo=timezone.utc)
+    clock = SimpleNamespace(is_open=True, timestamp=now, next_close=now + timedelta(minutes=6))
+    client = Mock()
+    client.get_clock.return_value = clock
+    cycle = Mock(side_effect=[
+        BetaCycleReport("HOLD", "baseline_no_trade", "No entry."),
+        BetaCycleReport("EOD_FLATTENED", "paper_share_close_submitted", "Close submitted."),
+    ])
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client",
+                        Mock(return_value=client))
+    app = AppTest.from_file(str(APP)).run()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.selectbox, "Cadence").select(15).run()
+    control(app.button, "Start Auto-Session").click().run()
+    assert not app.exception
+    assert cycle.call_count == 1
+    clock.timestamp += timedelta(minutes=1)
+    app.run()
+    assert not app.exception
+    assert cycle.call_count == 2
+    assert cycle.call_args.kwargs == {"eod_only": True}
+    assert "active_auto_session" not in app.session_state
+    assert app.session_state["live_decisions"][-1][1].status == "EOD_FLATTENED"

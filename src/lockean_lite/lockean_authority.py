@@ -7,7 +7,9 @@ from lockean_lite.proposal_fingerprint import fingerprint_trade_proposal
 from lockean_lite.risk_calculation import (
     calculate_bull_call_spread_maximum_loss,
 )
-from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, TradeProposal
+from lockean_lite.trade_proposal import (
+    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_SYMBOLS, TradeProposal,
+)
 from lockean_lite.paper_account_snapshot import PaperAccountSnapshot
 
 from datetime import datetime, timedelta, timezone
@@ -63,15 +65,22 @@ class PaperCashAccount:
     cash: Decimal
 
 
+@dataclass(frozen=True)
+class PaperShareHolding:
+    symbol: str
+    quantity: Decimal
+
+
 class LockeanAuthority:
    def __init__(
        self,
        maximum_allowed_loss: Decimal | None = None,
        authorization_signing_key: bytes | None = None,
-       *, allow_beta_inverse_etf: bool = False,
+       *, allow_beta_inverse_etf: bool = False, allow_beta_share_close: bool = False,
    ):
        self.maximum_allowed_loss = maximum_allowed_loss
        self.allow_beta_inverse_etf = allow_beta_inverse_etf
+       self.allow_beta_share_close = allow_beta_share_close
        self.authorization_signing_key = (
            authorization_signing_key
        )
@@ -105,7 +114,12 @@ class LockeanAuthority:
         validated_evidence: ValidatedMarketEvidence | None = None,
         *,
         inverse_etf_quote: InverseEtfQuote | None = None,
+        share_holding: PaperShareHolding | None = None,
     ) -> AuthorityDecision:
+        if proposal.strategy == PAPER_SHARE_CLOSE and self.allow_beta_share_close:
+            return self._evaluate_share_close(proposal, account_snapshot, share_holding)
+        if proposal.close_quantity is not None:
+            return AuthorityDecision("REJECTED", "unexpected_close_quantity", proposal.proposal_id)
         if proposal.strategy == INVERSE_ETF_STRATEGY and self.allow_beta_inverse_etf:
             return self._evaluate_inverse_etf(proposal, account_snapshot, inverse_etf_quote)
         if proposal.strategy not in SUPPORTED_STRATEGIES:
@@ -324,6 +338,29 @@ class LockeanAuthority:
            reason = "account_trading_blocked"
        elif account.currency != "USD" or not account.cash.is_finite() or account.cash < price:
            reason = "inverse_etf_insufficient_cash"
+       else:
+           return self._authorize(proposal)
+       return AuthorityDecision("REJECTED", reason, proposal.proposal_id)
+
+   def _evaluate_share_close(self, proposal, account, holding) -> AuthorityDecision:
+       quantity = proposal.close_quantity
+       if (
+           proposal.symbol not in PAPER_SHARE_SYMBOLS or proposal.contracts != 0
+           or proposal.legs or proposal.net_debit is not None
+           or not isinstance(quantity, Decimal) or not quantity.is_finite() or quantity <= 0
+       ):
+           reason = "invalid_share_close_proposal"
+       elif not self.authorization_signing_key:
+           reason = "authorization_requirements_incomplete"
+       elif not isinstance(account, PaperCashAccount) or account.status != "ACTIVE":
+           reason = "account_not_active"
+       elif account.trading_blocked:
+           reason = "account_trading_blocked"
+       elif (
+           holding is None or holding.symbol != proposal.symbol
+           or not holding.quantity.is_finite() or quantity > holding.quantity
+       ):
+           reason = "share_close_inventory_unavailable"
        else:
            return self._authorize(proposal)
        return AuthorityDecision("REJECTED", reason, proposal.proposal_id)

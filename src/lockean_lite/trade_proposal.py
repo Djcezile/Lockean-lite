@@ -6,6 +6,8 @@ from lockean_lite.option_leg import OptionLeg
 
 INVERSE_ETF_STRATEGY = "beta_inverse_etf_long"
 INVERSE_ETF_SYMBOL = "SH"
+PAPER_SHARE_CLOSE = "beta_share_close"
+PAPER_SHARE_SYMBOLS = ("SPY", INVERSE_ETF_SYMBOL)
 
 
 @dataclass(frozen=True)
@@ -16,3 +18,4 @@ class TradeProposal:
     contracts: int
     legs: tuple[OptionLeg, ...] = ()
     net_debit: Decimal | None = None
+    close_quantity: Decimal | None = None

@@ -386,7 +386,7 @@ def test_independent_authority_rejects_naked_equity_short():
     ("ai_malformed", True, None, "ai_invalid_response"),
     ("ai_custom", True, None, "profit_first_strategy_not_validated"),
     ("baseline_rule", False, None, "short_selling_disabled"),
-    ("baseline_rule", True, "SPY", "inverse_etf_exposure_conflict"),
+    ("baseline_rule", True, "SPY", "share_close_inventory_unavailable"),
     ("baseline_rule", True, "SH", "inverse_etf_exposure_conflict"),
     ("baseline_rule", True, "late:SH", "inverse_etf_exposure_conflict"),
     ("baseline_rule", True, "SPY240105C00470000", "inverse_etf_exposure_conflict"),
@@ -401,10 +401,10 @@ def test_bearish_beta_routes_one_cash_paid_sh_share(beta, monkeypatch, mode, all
     trading.get_account.return_value = SimpleNamespace(
         id="paper-account", status="ACTIVE", currency="USD", cash="100", trading_blocked=False,
     )
-    positions = [SimpleNamespace(symbol=conflict)] if conflict else []
+    positions = [SimpleNamespace(symbol=conflict, side="short", qty="-1")] if conflict else []
     trading.get_all_positions.return_value = positions
     if conflict == "late:SH":
-        trading.get_all_positions.side_effect = [[], [SimpleNamespace(symbol="SH")]]
+        trading.get_all_positions.side_effect = [[], [], [SimpleNamespace(symbol="SH")]]
     trading.submit_order.return_value = SimpleNamespace(id="paper-order-sh")
     stock = module.StockHistoricalDataClient.return_value
     stock.get_stock_latest_quote.return_value = {"SH": SimpleNamespace(
@@ -495,7 +495,7 @@ def test_bearish_beta_routes_one_cash_paid_sh_share(beta, monkeypatch, mode, all
     assert order.extended_hours is False
     assert report.paper_order_id == "paper-order-sh"
     assert report.authority_status == "AUTHORIZED"
-    assert trading.get_all_positions.call_count == 2
+    assert trading.get_all_positions.call_count == 3
 
 
 def test_inverse_etf_authority_caps_cash_and_quote_age():
@@ -515,3 +515,116 @@ def test_inverse_etf_authority_caps_cash_and_quote_age():
     assert authority.evaluate(proposal, poor, inverse_etf_quote=quote).reason == "inverse_etf_insufficient_cash"
     stale = InverseEtfQuote("SH", quote.bid, quote.ask, quote.timestamp - timedelta(minutes=2))
     assert authority.evaluate(proposal, cash, inverse_etf_quote=stale).reason == "inverse_etf_quote_invalid"
+
+def configure_mock_share_positions(beta, symbols):
+    _, _, _, trading = beta
+    trading._base_url = "https://paper-api.alpaca.markets"
+    trading.get_account.return_value = SimpleNamespace(
+        id="paper-account", status="ACTIVE", currency="USD", cash="100", trading_blocked=False,
+    )
+    trading.get_all_positions.return_value = [
+        SimpleNamespace(symbol=symbol, side="long", qty="1.125", qty_available="1.125")
+        for symbol in symbols
+    ]
+    trading.close_position.side_effect = lambda symbol, **_: SimpleNamespace(id=f"close-{symbol}")
+    return trading
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_eod_flattens_only_supported_long_shares(beta, enabled):
+    _, _, cycle, _ = beta
+    trading = configure_mock_share_positions(beta, ["SPY", "SH", "AAPL"])
+    trading.get_clock.return_value.next_close = NOW + timedelta(minutes=5)
+    report = run_single_beta_cycle(config(auto_flatten_eod=enabled), eod_only=True)
+    if enabled:
+        assert report.status == "EOD_FLATTENED"
+        assert report.paper_order_id == "close-SPY, close-SH"
+        assert [(call.args[0], call.kwargs["close_options"].qty)
+                for call in trading.close_position.call_args_list] == [("SPY", "1.125"), ("SH", "1.125")]
+    else:
+        assert (report.status, report.reason) == ("HOLD", "auto_flatten_disabled")
+        trading.close_position.assert_not_called()
+    cycle.assert_not_called()
+    trading.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("direction", ["bullish", "bearish"])
+def test_signal_flip_closes_opposite_shares_without_entering(beta, monkeypatch, direction):
+    module, _, cycle, _ = beta
+    opposite = "SH" if direction == "bullish" else "SPY"
+    trading = configure_mock_share_positions(beta, [opposite])
+    if direction == "bullish":
+        cycle.side_effect = lambda *, session_clients, **_: session_clients.check_entry()
+    else:
+        monkeypatch.setattr(module, "read_spy_daily_evidence", Mock(return_value=SimpleNamespace(
+            bars=tuple(SimpleNamespace(close=Decimal(490 - i)) for i in range(20)),
+        )))
+        cycle.side_effect = lambda *, session_clients, **_: session_clients.model("prompt")
+    report = run(config(signal_mode="baseline_rule"))
+    assert report.status == "SIGNAL_FLIP_EXIT"
+    assert report.paper_order_id == f"close-{opposite}"
+    assert trading.close_position.call_args.args == (opposite,)
+    trading.submit_order.assert_not_called()
+
+
+def test_manual_flatten_respects_pending_order_and_reduces_only_owned_shares(beta):
+    from lockean_lite.beta_session import flatten_beta_positions
+
+    trading = configure_mock_share_positions(beta, ["SPY", "SH"])
+    trading.get_orders.return_value = [SimpleNamespace(symbol="SPY", legs=None)]
+    report = flatten_beta_positions(BetaSessionConfig(alpaca_key="paper", alpaca_secret="secret"))
+    assert report.status == "MANUAL_FLATTENED"
+    assert "SPY" in report.message and "conflicts" in report.message
+    trading.close_position.assert_called_once()
+    assert trading.close_position.call_args.args == ("SH",)
+
+
+def test_manual_flatten_returns_unconfirmed_and_stops_on_timeout(beta):
+    from lockean_lite.beta_session import flatten_beta_positions
+
+    trading = configure_mock_share_positions(beta, ["SPY", "SH"])
+    trading.close_position.side_effect = TimeoutError("provider timeout")
+    report = flatten_beta_positions(BetaSessionConfig(alpaca_key="paper", alpaca_secret="secret"))
+    assert report.status == "SUBMISSION_UNCONFIRMED"
+    trading.close_position.assert_called_once()
+
+def test_share_close_authority_does_not_sign_unowned_quantity():
+    from lockean_lite.lockean_authority import LockeanAuthority, PaperCashAccount, PaperShareHolding
+    from lockean_lite.trade_proposal import PAPER_SHARE_CLOSE, TradeProposal
+
+    proposal = TradeProposal("close", "SH", PAPER_SHARE_CLOSE, 0, close_quantity=Decimal("2"))
+    account = PaperCashAccount("ACTIVE", False, "USD", Decimal("0"))
+    holding = PaperShareHolding("SH", Decimal("1"))
+    authority = LockeanAuthority(authorization_signing_key=b"test", allow_beta_share_close=True)
+    decision = authority.evaluate(proposal, account, share_holding=holding)
+    assert (decision.reason, decision.authorization_receipt) == ("share_close_inventory_unavailable", None)
+
+def test_eod_only_request_never_falls_through_to_entry_on_earlier_clock(beta):
+    _, _, cycle, _ = beta
+    trading = configure_mock_share_positions(beta, ["SH"])
+    report = run_single_beta_cycle(config(), eod_only=True)
+    assert (report.status, report.reason) == ("HOLD", "outside_eod_flatten_window")
+    cycle.assert_not_called()
+    trading.close_position.assert_not_called()
+    trading.submit_order.assert_not_called()
+
+
+def test_flatten_requires_broker_reported_available_quantity(beta):
+    from lockean_lite.beta_session import flatten_beta_positions
+
+    trading = configure_mock_share_positions(beta, ["SH"])
+    trading.get_all_positions.return_value[0].qty_available = None
+    result = flatten_beta_positions(config())
+    assert result.reason == "share_close_inventory_unavailable"
+    trading.close_position.assert_not_called()
+
+
+
+def test_manual_entry_click_does_not_trigger_automatic_eod_exit(beta):
+    _, _, cycle, _ = beta
+    trading = configure_mock_share_positions(beta, ["SH"])
+    trading.get_clock.return_value.next_close = NOW + timedelta(minutes=4)
+    report = run(config())
+    assert (report.status, report.reason) == ("HOLD", "end_of_day_entry_cutoff")
+    cycle.assert_not_called()
+    trading.close_position.assert_not_called()

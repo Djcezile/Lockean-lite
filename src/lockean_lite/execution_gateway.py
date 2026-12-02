@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from alpaca.trading.enums import OrderSide, TimeInForce
-from alpaca.trading.requests import LimitOrderRequest
+from alpaca.trading.requests import ClosePositionRequest, LimitOrderRequest
 
 from lockean_lite.alpaca_credentials import validate_paper_endpoint
 from lockean_lite.authorization_receipt import (
@@ -13,7 +13,9 @@ from lockean_lite.portfolio_gate import PortfolioEntryDecision
 from lockean_lite.proposal_fingerprint import (
     fingerprint_trade_proposal,
 )
-from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, TradeProposal
+from lockean_lite.trade_proposal import (
+    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_SYMBOLS, TradeProposal,
+)
 
 from lockean_lite.alpaca_execution_adapter import (
     build_authorized_mleg_limit_order,
@@ -116,7 +118,18 @@ def execute_authorized_paper_order(
         )
 
     validate_paper_endpoint(base_url)
-    if proposal.strategy == INVERSE_ETF_STRATEGY:
+    close_request = None
+    if proposal.strategy == PAPER_SHARE_CLOSE:
+        quantity = proposal.close_quantity
+        if (
+            proposal.symbol not in PAPER_SHARE_SYMBOLS or proposal.contracts != 0
+            or proposal.legs or proposal.net_debit is not None or quantity is None
+            or not quantity.is_finite() or quantity <= 0
+            or before_submit is None or submission_clock is None
+        ):
+            return ExecutionSubmissionResult(False, "invalid_share_close_execution")
+        close_request = ClosePositionRequest(qty=format(quantity, "f"))
+    elif proposal.strategy == INVERSE_ETF_STRATEGY:
         price = proposal.net_debit
         if (
             proposal.symbol != INVERSE_ETF_SYMBOL or type(proposal.contracts) is not int
@@ -147,7 +160,10 @@ def execute_authorized_paper_order(
             return ExecutionSubmissionResult(False, authority_decision.reason)
     validate_paper_endpoint(getattr(client, "_base_url", None))
     try:
-        broker_order = client.submit_order(order_data=order_request)
+        if close_request is None:
+            broker_order = client.submit_order(order_data=order_request)
+        else:
+            broker_order = client.close_position(proposal.symbol, close_options=close_request)
     except Exception as error:
         raise PaperSubmissionUnconfirmed("paper_submission_unconfirmed") from error
 

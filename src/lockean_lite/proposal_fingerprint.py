@@ -45,6 +45,9 @@ def fingerprint_trade_proposal(proposal: TradeProposal) -> str:
         "legs": canonical_legs,
     }
 
+    if proposal.close_quantity is not None:
+        payload["close_quantity"] = _canonical_decimal(proposal.close_quantity)
+
     canonical_json = json.dumps(
         payload,
         sort_keys=True,
