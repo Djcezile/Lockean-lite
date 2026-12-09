@@ -24,6 +24,13 @@ def control(elements, label):
     return next(element for element in elements if element.label == label)
 
 
+@pytest.fixture(autouse=True)
+def stub_live_news(monkeypatch):
+    from lockean_lite import beta_session
+
+    monkeypatch.setattr(beta_session, "fetch_spy_market_news", Mock(return_value=beta_session.MarketNews()))
+
+
 def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatch):
     factory = Mock(side_effect=AssertionError("Demo must never use a shared account"))
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
@@ -120,7 +127,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert (config.alpaca_key, config.alpaca_secret, config.openai_key) == (
         "tester-key", "tester-secret", "",
     )
-    assert config.signal_mode == "baseline_rule"
+    assert config.signal_mode == "auto_regime"
     assert config.max_position_cap == 2
     assert config.maximum_allowed_loss == Decimal("85")
     assert config.daily_loss_halt == Decimal("10000")
@@ -306,6 +313,7 @@ def test_auto_session_stops_on_fresh_closed_clock_before_submission(monkeypatch)
     cycle.assert_not_called()
 
 @pytest.mark.parametrize(("mode", "title", "excerpt"), [
+    ("auto_regime", "Auto-Regime · Adaptive", "Uses ADX to measure trend strength"),
     ("baseline_rule", "SMA Trend Crossover", "Follows steady trends"),
     ("rsi_mean_reversion", "RSI Mean Reversion", "rubber-band stretches"),
     ("momentum_breakout", "Momentum Breakout", "Jumps on strong surges"),

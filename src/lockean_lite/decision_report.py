@@ -199,6 +199,7 @@ class BacktestDecisionReport:
     receipt_issued: bool = False
     broker_order_submitted: bool = False
     ai_rationale: str | None = None
+    regime: str | None = None
 
 
 @dataclass(frozen=True)
@@ -216,3 +217,4 @@ class BetaCycleReport:
     stop_distance_per_share: str | None = None
     stop_price: str | None = None
     target_price: str | None = None
+    regime: str | None = None

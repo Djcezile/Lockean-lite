@@ -247,6 +247,31 @@ def live_control_room(config: BetaSessionConfig) -> None:
     )
 
 
+def render_market_news(config: BetaSessionConfig) -> None:
+    if st.session_state.get("paper_connection") != "verified":
+        return
+    fetch = getattr(beta_session, "fetch_spy_market_news", None)
+    if fetch is None:
+        return
+    now = datetime.now(NEW_YORK)
+    cached = st.session_state.get("paper_market_news")
+    if cached is None or now - cached[0] >= timedelta(minutes=1):
+        cached = (now, fetch(config))
+        st.session_state.paper_market_news = cached
+    news = cached[1]
+    with st.container(border=True):
+        st.subheader("Live Market News & Catalyst")
+        if not news.headlines:
+            st.caption("No recent SPY headlines available from Alpaca.")
+            return
+        if news.macro_catalyst:
+            st.warning("Potential high-impact macro catalyst detected in recent headlines.")
+        else:
+            st.caption("No macro catalyst keywords detected in recent headlines.")
+        for headline in news.headlines[:3]:
+            st.text(headline)
+
+
 def paper_market_badge(clock) -> tuple[str, str]:
     if clock is None:
         return AMBER, "DEMO"
@@ -262,6 +287,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
     else:
         snapshot, clock, rows, refreshed = telemetry
     market_colour, market_text = paper_market_badge(clock)
+    render_market_news(config)
 
     cols = st.columns(4)
     cards = [
@@ -431,7 +457,7 @@ def reset_cycle_scheduling() -> None:
 
 def clear_paper_session() -> None:
     reset_cycle_scheduling()
-    for name in ("paper_connection", "paper_telemetry", "live_decisions", "backtest_result"):
+    for name in ("paper_connection", "paper_telemetry", "paper_market_news", "live_decisions", "backtest_result"):
         st.session_state.pop(name, None)
 
 
@@ -623,6 +649,14 @@ def monitor_queued_paper_cycle(config: BetaSessionConfig) -> None:
 
 
 STRATEGY_PLAYBOOK = {
+    "auto_regime": (
+        "Uses ADX to measure trend strength and ATR to measure how much price is moving. "
+        "It switches between RSI Mean Reversion in choppy markets, SMA Trend Crossover in steady trends, "
+        "and Momentum Breakout when a trend accelerates.",
+        "Changing conditions where no single rule fits every market.",
+        "The route uses completed bars. With an OpenAI key, live Alpaca headlines can inform an optional "
+        "second opinion on the routed signal. Historical replay uses bars only.",
+    ),
     "baseline_rule": (
         "Follows steady trends by buying when the short-term average price rises above the longer-term average.",
         "Steady upward or downward trending days.",
@@ -677,6 +711,9 @@ def render_strategy_guide(config: BetaSessionConfig) -> None:
 
 
 def select_strategy(config: BetaSessionConfig) -> BetaSessionConfig:
+    if not st.session_state.get("adaptive_strategy_selector_v1"):
+        reset_cycle_scheduling()
+        st.session_state.adaptive_strategy_selector_v1 = True
     saved = st.session_state.setdefault("saved_strategies", {})
     labels = {**STRATEGY_LABELS, **{key: f"Custom · {item.strategy_name}" for key, item in saved.items()}}
     selector, builder = st.columns([3, 2])
@@ -694,7 +731,7 @@ def select_strategy(config: BetaSessionConfig) -> BetaSessionConfig:
             )
         st.write("Start with a built-in rule, adjust its parameters, then save it for this browser session.")
         name = st.text_input("Strategy name", max_chars=60)
-        rule = st.selectbox("Base rule", tuple(STRATEGY_LABELS)[:-1], format_func=STRATEGY_LABELS.__getitem__)
+        rule = st.selectbox("Base rule", ("baseline_rule", "rsi_mean_reversion", "momentum_breakout"), format_func=STRATEGY_LABELS.__getitem__)
         second = None
         exit_rsi = 55
         if rule == "baseline_rule":

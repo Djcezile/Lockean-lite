@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+import pytest
+
 from lockean_lite.backtest_runner import BacktestConfig, run_backtest
 from lockean_lite.market_evidence import MarketBar
 
@@ -243,3 +245,23 @@ def test_symmetric_rsi_rejects_overlapping_thresholds():
     for entry, exit_ in [(60, 80), (30, 40)]:
         with pytest.raises(ValueError, match="entry below 50 and exit above 50"):
             StrategyConfig("RSI", "rsi_mean_reversion", 14, entry, exit_threshold=exit_)
+
+
+@pytest.mark.parametrize("closes,expected", [
+    ([100 + (index % 2) for index in range(40)], "rsi_mean_reversion"),
+    (list(range(100, 140)), "baseline_rule"),
+    ([*range(100, 139), 180], "momentum_breakout"),
+])
+def test_auto_regime_routes_completed_bars_and_records_strategy(closes, expected):
+    from lockean_lite.backtest_runner import STRATEGY_LABELS, route_auto_regime, run_backtest
+
+    series = strategy_bars(closes)
+    mode, regime = route_auto_regime(series)
+    assert mode == expected
+    assert STRATEGY_LABELS[expected] in regime
+    assert route_auto_regime(series[:27]) is None
+
+    replay = run_backtest(series, signal_mode="auto_regime")
+    assert replay.decisions[-1].regime == regime
+    prefix = run_backtest(series[:-1], signal_mode="auto_regime")
+    assert replay.decisions[-2].regime == prefix.decisions[-1].regime

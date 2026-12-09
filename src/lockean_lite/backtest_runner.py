@@ -23,7 +23,10 @@ ZERO = Decimal("0")
 HUNDRED = Decimal("100")
 
 
+AUTO_REGIME = "auto_regime"
+REGIME_HISTORY = 100
 STRATEGY_LABELS = {
+    AUTO_REGIME: "Auto-Regime · Adaptive",
     "baseline_rule": "SMA Trend Crossover",
     "rsi_mean_reversion": "RSI Mean Reversion",
     "momentum_breakout": "Momentum Breakout",
@@ -66,13 +69,15 @@ class StrategyConfig:
 
     @property
     def required_bars(self) -> int:
+        if self.base_rule_type == AUTO_REGIME:
+            return 28
         return self.param_2 if self.base_rule_type == "baseline_rule" else self.param_1 + 1
 
 
 def resolve_strategy(mode: str, *, fast: int = 5, slow: int = 20) -> StrategyConfig | None:
     if mode == "ai_provider":
         return None
-    params = {"baseline_rule": (fast, slow), "rsi_mean_reversion": (14, 30),
+    params = {AUTO_REGIME: (14,), "baseline_rule": (fast, slow), "rsi_mean_reversion": (14, 30),
               "momentum_breakout": (10,)}
     if mode not in params:
         raise ValueError("unsupported_backtest_signal_mode")
@@ -91,7 +96,58 @@ def atr_stop_distance(bars: tuple[MarketBar, ...], price: Decimal) -> Decimal:
     return max(Decimal("1.5") * sum(ranges) / 14, price * Decimal("0.01"))
 
 
+def route_auto_regime(bars: tuple[MarketBar, ...]) -> tuple[str, str] | None:
+    """Classify completed bars using Wilder smoothing of true range, DM, and DX."""
+    if len(bars) < 28:
+        return None
+    recent = bars[-REGIME_HISTORY:]
+    ranges, positive, negative = [], [], []
+    for prior, bar in zip(recent, recent[1:]):
+        up, down = bar.high - prior.high, prior.low - bar.low
+        ranges.append(max(bar.high - bar.low, abs(bar.high - prior.close), abs(bar.low - prior.close)))
+        positive.append(up if up > max(down, ZERO) else ZERO)
+        negative.append(down if down > max(up, ZERO) else ZERO)
+
+    def smooth(values):
+        average = sum(values[:14]) / 14
+        yield average
+        for value in values[14:]:
+            average = (average * 13 + value) / 14
+            yield average
+
+    atr = list(smooth(ranges))
+    dx = [
+        HUNDRED * abs(up - down) / (up + down) if up + down else ZERO
+        for up, down in zip(smooth(positive), smooth(negative))
+    ]
+    adx = list(smooth(dx))[-1]
+    if adx < 20:
+        mode, label = "rsi_mean_reversion", "Choppy"
+    elif atr[-1] > Decimal("1.2") * (sum(atr[-10:]) / 10):
+        mode, label = "momentum_breakout", "Trending, volatility expanding"
+    else:
+        mode, label = "baseline_rule", "Steady trend"
+    return mode, f"Regime: {label} (ADX {adx:.1f}) → {STRATEGY_LABELS[mode]}"
+
+
+def evaluate_strategy_signal(
+    strategy: StrategyConfig, bars: tuple[MarketBar, ...],
+) -> tuple[str, str, str | None]:
+    regime = None
+    if strategy.base_rule_type == AUTO_REGIME:
+        route = route_auto_regime(bars)
+        if route is None:
+            return "HOLD", "Insufficient completed bars for Auto-Regime.", None
+        mode, regime = route
+        strategy = replace(resolve_strategy(mode), allow_short=strategy.allow_short)
+    signal, rationale = strategy_signal(strategy, bars)
+    return signal, rationale, regime
+
+
 def strategy_signal(strategy: StrategyConfig, bars: tuple[MarketBar, ...]) -> tuple[str, str]:
+    if strategy.base_rule_type == AUTO_REGIME:
+        signal, rationale, _ = evaluate_strategy_signal(strategy, bars)
+        return signal, rationale
     if len(bars) < strategy.required_bars:
         return "HOLD", "Insufficient completed bars for this strategy."
     rule = strategy.base_rule_type
@@ -286,7 +342,7 @@ def run_backtest(
     entry_cost = ZERO
     slip = config.slippage_bps / Decimal("10000")
     history_size = strategy.required_bars if strategy else config.slow_window
-    history = deque(maxlen=history_size)
+    history = deque(maxlen=REGIME_HISTORY if strategy and strategy.base_rule_type == AUTO_REGIME else history_size)
     trades = []
     curve = []
     decisions = []
@@ -374,7 +430,7 @@ def run_backtest(
             continue
 
         # A final-bar recommendation cannot fill, so avoid spending an API call.
-        signal, rationale = strategy_signal(strategy, tuple(history)) if strategy else ("LONG", None)
+        signal, rationale, regime = evaluate_strategy_signal(strategy, tuple(history)) if strategy else ("LONG", None, None)
         consult_ai = provider is not None and signal in ("LONG", "SHORT") and (strategy is None or not shares)
         if consult_ai and index == len(series) - 1:
             decisions.append(BacktestDecisionReport(
@@ -408,6 +464,7 @@ def run_backtest(
             "exposure_unchanged" if side == "HOLD" else "awaiting_next_bar",
             ai_recommendation_reached=consult_ai,
             ai_rationale=rationale,
+            regime=regime,
         ))
 
     if decisions and decisions[-1].status == "PENDING":
