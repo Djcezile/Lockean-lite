@@ -1,0 +1,26 @@
+name: Beta feedback triage
+on:
+  issues:
+    types: [opened]
+permissions: {}
+concurrency:
+  group: beta-feedback-triage-${{ github.event.issue.number }}
+  cancel-in-progress: false
+jobs:
+  triage:
+    if: github.repository == 'Djcezile/Lockean-lite' && github.ref == 'refs/heads/main' && startsWith(github.event.issue.title, '[Beta Feedback]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Classify and label issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: python3 .github/scripts/beta_automation.py triage "$ISSUE_NUMBER"

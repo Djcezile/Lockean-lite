@@ -1,0 +1,97 @@
+import json
+import runpy
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def harness():
+    return runpy.run_path(str(ROOT / ".github/scripts/beta_automation.py"))
+
+
+def test_harness_changes_only_the_approved_caption(harness):
+    original = (ROOT / "dashboard/app.py").read_bytes()
+    revised = harness["revised_dashboard"](
+        {"target": "empty_orders", "replacement": "Paper orders appear here after submission."},
+        original,
+    )
+    assert revised.replace(b"Paper orders appear here after submission.", b"No recent paper orders.") == original
+
+
+@pytest.mark.parametrize("change", [
+    {"target": "src/lockean_lite/autonomous_session.py", "replacement": "Open paper orders"},
+    {"target": "empty_orders", "replacement": '"; import os; os.system("bad")'},
+    {"target": "empty_orders", "replacement": "Use https://example.test/next"},
+])
+def test_harness_rejects_out_of_scope_or_non_text_model_output(harness, change):
+    with pytest.raises(ValueError):
+        harness["revised_dashboard"](change, (ROOT / "dashboard/app.py").read_bytes())
+
+
+def test_publish_failing_test_logs_without_git_writes(harness, monkeypatch, tmp_path):
+    publish = harness["publish"]
+    locals_ = publish.__globals__
+    comment = Mock()
+    git = Mock()
+    monkeypatch.setitem(locals_, "issue", Mock())
+    monkeypatch.setitem(locals_, "comment", comment)
+    monkeypatch.setattr(locals_["subprocess"], "run", git)
+    log = tmp_path / "pytest.txt"
+    log.write_text("Failed: @example <unsafe>", encoding="utf-8")
+    publish(4, "unused", "failure", str(log))
+    assert "&#64;example &lt;unsafe&gt;" in comment.call_args.args[1]
+    git.assert_not_called()
+
+
+def test_publisher_uses_a_new_draft_branch_and_only_dashboard_source(harness, monkeypatch, tmp_path):
+    publish = harness["publish"]
+    locals_ = publish.__globals__
+    item = {"title": "[Beta Feedback] Orders copy", "body": "Synthetic feedback", "labels": []}
+    monkeypatch.setitem(locals_, "issue", Mock(return_value=item))
+    monkeypatch.setitem(locals_, "apply", Mock())
+    gh = Mock()
+    monkeypatch.setitem(locals_, "gh", gh)
+    git = Mock()
+    monkeypatch.setattr(locals_["subprocess"], "run", git)
+    monkeypatch.setattr(locals_["subprocess"], "check_output", Mock(side_effect=["abc\n", "abc\trefs/heads/main\n"]))
+    monkeypatch.setenv("GITHUB_RUN_ID", "100")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    proposal = tmp_path / "proposal.json"
+    proposal.write_text(json.dumps({
+        "change": {"target": "empty_orders"}, "identity": harness["issue_identity"](item),
+    }), encoding="utf-8")
+    log = tmp_path / "pytest.txt"
+    log.write_text("==== 17 passed in 0.2s ====", encoding="utf-8")
+    publish(4, str(proposal), "success", str(log))
+    commit, push = [call.args[0] for call in git.call_args_list]
+    assert commit[-2:] == ["--", str(Path("dashboard/app.py"))]
+    assert push == ["git", "push", "origin", "HEAD:refs/heads/beta-ai/issue-4-run-100-1"]
+    assert "--draft" in gh.call_args.args
+    assert "Refs #4" in gh.call_args.args[-1]
+    assert "17 passed" in gh.call_args.args[-1]
+
+def test_public_triage_budget_uses_immutable_prior_issue_numbers(harness, monkeypatch):
+    from datetime import datetime, timezone
+
+    allowed = harness["within_triage_budget"]
+    items = [
+        {"number": i, "created_at": "2024-01-03T15:00:00Z", "title": "[Beta Feedback] Synthetic"}
+        for i in range(1, 23)
+    ]
+    monkeypatch.setitem(allowed.__globals__, "pages", Mock(return_value=items))
+    now = datetime(2024, 1, 3, 16, tzinfo=timezone.utc)
+    assert allowed(items[19], now)
+    items[0]["title"] = "Renamed after triage"
+    assert not allowed(items[20], now)
+    assert harness["fallback_triage"]({"title": "Dashboard crash", "body": ""})["category"] == "bug"
+
+
+def test_bot_escapes_markdown_images_and_mentions(harness):
+    assert harness["safe_text"]("![a](https://example.test) @person").startswith("&#33;&#91;a&#93;")
+    assert "&#64;person" in harness["safe_text"]("@person")
