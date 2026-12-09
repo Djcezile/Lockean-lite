@@ -16,7 +16,7 @@ from alpaca.data.historical import OptionHistoricalDataClient, StockHistoricalDa
 from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockBarsRequest, StockLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame
-from alpaca.trading.enums import QueryOrderStatus
+from alpaca.trading.enums import OrderSide, QueryOrderStatus
 from alpaca.trading.requests import GetCalendarRequest, GetOrdersRequest
 from openai import APITimeoutError
 from requests import get as get_news_response
@@ -135,6 +135,8 @@ _HOLD_MESSAGES = {
     "share_close_inventory_unavailable": "Alpaca could not verify the full available long share quantity.",
     "no_shares_to_flatten": "There are no open long SPY or SH share positions to close.",
     "market_closed": "Alpaca reports that the market is closed.",
+    "post_exit_cooldown": "New entries are paused after a recent paper share exit.",
+    "new_entry_cutoff": "The new-entry window has closed. Auto-Session can still manage exits.",
     "end_of_day_entry_cutoff": "The market is too close to its scheduled close for a new entry.",
     "completed_session_mismatch": "Select the latest completed market session.",
     "expiration_in_past": "Select an expiration on or after the current market date.",
@@ -161,6 +163,8 @@ class BetaSessionConfig:
     share_position_cap: int = 250
     take_profit_pct: Decimal = Decimal("1.5")
     trailing_stop_pct: Decimal = Decimal("0.4")
+    post_exit_cooldown_seconds: int = 900
+    new_entry_cutoff_minutes: int = 30
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -175,15 +179,23 @@ def _close_client(close) -> None:
         close()
 
 
-def _market_entry_check(client) -> tuple[PortfolioEntryDecision, datetime | None]:
+def _market_entry_check(
+    client, *, new_entry_cutoff_minutes: int | None = None,
+) -> tuple[PortfolioEntryDecision, datetime | None]:
     clock = client.get_clock()
     if not clock.is_open:
         return PortfolioEntryDecision(False, "market_closed"), None
     if clock.timestamp.utcoffset() is None or clock.next_close.utcoffset() is None:
         return PortfolioEntryDecision(False, "market_clock_invalid"), None
-    if clock.next_close - clock.timestamp <= timedelta(minutes=DEFAULT_EOD_ENTRY_CUTOFF_MINUTES):
+    remaining = clock.next_close - clock.timestamp
+    if remaining <= timedelta(0):
+        return PortfolioEntryDecision(False, "market_closed"), None
+    if remaining <= timedelta(minutes=DEFAULT_EOD_ENTRY_CUTOFF_MINUTES):
         return PortfolioEntryDecision(False, "end_of_day_entry_cutoff"), None
-    return PortfolioEntryDecision(True, "market_open"), clock.timestamp.astimezone(NEW_YORK)
+    now = clock.timestamp.astimezone(NEW_YORK)
+    if new_entry_cutoff_minutes is not None and remaining <= timedelta(minutes=new_entry_cutoff_minutes):
+        return PortfolioEntryDecision(False, "new_entry_cutoff"), now
+    return PortfolioEntryDecision(True, "market_open"), now
 
 
 def _session_stop_loss_reason(trading_client, now: datetime) -> str | None:
@@ -460,6 +472,36 @@ def _unfilled_entry_order(order) -> bool:
     )
 
 
+def _entry_cooldown_active(trading, now: datetime, cooldown_seconds: int) -> bool:
+    # Close-position orders have no exit-reason tag. Treat qualifying share sells
+    # as exits so the cooldown survives browser changes and server restarts.
+    orders = trading.get_orders(filter=GetOrdersRequest(
+        status=QueryOrderStatus.ALL, symbols=list(PAPER_SHARE_SYMBOLS), side=OrderSide.SELL,
+        after=now - timedelta(days=1), limit=500,
+    ))
+    if len(orders) >= 500:
+        raise ValueError("share_exit_order_snapshot_incomplete")
+    earliest = now - timedelta(seconds=cooldown_seconds)
+    for order in orders:
+        if (
+            getattr(order, "symbol", None) not in PAPER_SHARE_SYMBOLS
+            or _broker_field(order, "side") != "sell"
+            or _broker_field(order, "position_intent") == "sell_to_open"
+        ):
+            continue
+        filled = Decimal(str(getattr(order, "filled_qty", 0) or 0))
+        status = _broker_field(order, "status")
+        if filled == 0 and status in {"canceled", "expired", "rejected", "replaced"}:
+            continue
+        observed_at = getattr(order, "filled_at", None)
+        if observed_at is None:
+            timestamp_field = "updated_at" if filled > 0 else "submitted_at"
+            observed_at = getattr(order, timestamp_field, None)
+        if not isinstance(observed_at, datetime) or observed_at.utcoffset() is None or observed_at > earliest:
+            return True
+    return False
+
+
 def _cancel_paper_entries(trading, *, stale_before: datetime | None = None) -> BetaCycleReport | None:
     orders = trading.get_orders(filter=GetOrdersRequest(
         status=QueryOrderStatus.OPEN, limit=500, nested=True,
@@ -666,13 +708,27 @@ def monitor_beta_share_exits(
     try:
         with ExitStack() as resources:
             trading = _open_locked_paper_client(config, resources)
-            market, now = _market_entry_check(trading)
+            market, now = _market_entry_check(
+                trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes,
+            )
             if now is None:
                 return _hold(market.reason)
             stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
             resources.callback(_close_client, stock._session.close)
             configure_beta_alpaca_timeouts(stock)
-            return _monitor_share_exits(trading, stock, now, config, profit_state)
+            report = _monitor_share_exits(trading, stock, now, config, profit_state)
+            if market.reason == "new_entry_cutoff" and (
+                report is None or report.reason == "share_close_pending_order"
+            ):
+                # Entry cycles no longer run here, so continue their stale-order
+                # maintenance without resuming signal evaluation.
+                cancellation = _cancel_paper_entries(
+                    trading, stale_before=now.astimezone(timezone.utc) - timedelta(
+                        seconds=config.stale_entry_cancel_seconds,
+                    ),
+                )
+                return cancellation or report
+            return report
     except Exception as error:
         return _error_report(error)
 
@@ -863,6 +919,13 @@ def run_single_beta_cycle(
         return _hold("invalid_profit_protection", "Select a valid take-profit and trailing stop percentage.")
     if type(config.stale_entry_cancel_seconds) is not int or config.stale_entry_cancel_seconds <= 0:
         return _hold("invalid_stale_entry_timeout", "The stale entry cutoff must be a positive number of seconds.")
+    if (
+        type(config.post_exit_cooldown_seconds) is not int
+        or not 1 <= config.post_exit_cooldown_seconds <= 86400
+        or type(config.new_entry_cutoff_minutes) is not int
+        or not DEFAULT_EOD_ENTRY_CUTOFF_MINUTES <= config.new_entry_cutoff_minutes <= 390
+    ):
+        return _hold("invalid_entry_timing", "Select a valid entry cooldown and market-close cutoff.")
     if any(value is not None and type(value) is not date for value in (completed_through, expiration)):
         return _hold("invalid_dates", "Enter valid completed-session and expiration dates.")
 
@@ -874,7 +937,9 @@ def run_single_beta_cycle(
                     return _hold("auto_flatten_disabled")
                 return _flatten_shares(trading, action="EOD_FLATTENED")
 
-            market, clock_time = _market_entry_check(trading)
+            market, clock_time = _market_entry_check(
+                trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes,
+            )
             if clock_time is None:
                 return _hold(market.reason)
             stock = None
@@ -887,6 +952,8 @@ def run_single_beta_cycle(
                 )
                 if exit_report is not None:
                     return exit_report
+            if not market.allowed:
+                return _hold(market.reason)
             stop_reason = _session_stop_loss_reason(trading, clock_time)
             if stop_reason:
                 return _hold(stop_reason)
@@ -897,6 +964,8 @@ def run_single_beta_cycle(
             )
             if cancellation is not None:
                 return cancellation
+            if _entry_cooldown_active(trading, clock_time, config.post_exit_cooldown_seconds):
+                return _hold("post_exit_cooldown")
             if strategy is None and not has_openai:
                 return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
 
@@ -927,15 +996,19 @@ def run_single_beta_cycle(
                 risk = portfolio_check()
                 if not risk.allowed:
                     return risk
-                market, latest_time = _market_entry_check(trading)
-                if latest_time is None:
+                market, latest_time = _market_entry_check(
+                    trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes,
+                )
+                if not market.allowed or latest_time is None:
                     return market
                 if latest_time.date() != today:
                     return PortfolioEntryDecision(False, "completed_session_mismatch")
                 stop_reason = _session_stop_loss_reason(trading, latest_time)
                 if stop_reason:
                     return PortfolioEntryDecision(False, stop_reason)
-                return risk
+                if _entry_cooldown_active(trading, latest_time, config.post_exit_cooldown_seconds):
+                    return PortfolioEntryDecision(False, "post_exit_cooldown")
+                return _market_entry_check(trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes)[0]
 
             gate = portfolio_check()
             if not gate.allowed:

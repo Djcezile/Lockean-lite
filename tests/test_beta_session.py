@@ -186,7 +186,7 @@ def test_confirmed_stop_loss_halts_beta_before_inference(beta):
 def test_stop_loss_fill_seen_during_cycle_blocks_the_final_entry_check(beta):
     _, _, cycle, client = beta
     client.get_orders.side_effect = [
-        [], [],
+        [], [], [],
         [SimpleNamespace(
             id="filled-stop", client_order_id="lockean-sl-put-test",
             filled_qty="1", filled_at=NOW - timedelta(seconds=1),
@@ -203,7 +203,7 @@ def test_stop_loss_fill_seen_during_cycle_blocks_the_final_entry_check(beta):
 
     assert (report.status, report.reason) == ("HOLD", "session_stop_loss_limit_reached")
     assert report.message == "Session entry halted after confirmed stop-loss"
-    assert client.get_orders.call_count == 3
+    assert client.get_orders.call_count == 4
     client.submit_order.assert_not_called()
 
 
@@ -978,3 +978,58 @@ def test_profit_ratchet_triggers_exit_across_ticks(beta, peak, pullback, trail, 
     trading.get_all_positions.return_value = []
     assert module.monitor_beta_share_exits(settings, state) is None
     assert state == {}
+
+
+@pytest.mark.parametrize("seconds_ago,blocked", [(36, True), (899, True), (900, False)])
+def test_trailing_profit_exit_fill_blocks_reentry_for_15_minutes(beta, seconds_ago, blocked):
+    _, _, cycle, trading = beta
+    filled = NOW - timedelta(seconds=seconds_ago)
+    trading.get_orders.side_effect = lambda *, filter: [
+        SimpleNamespace(
+            id="trailing-exit", symbol="SH", side="sell", status="filled", filled_qty="39",
+            submitted_at=filled - timedelta(minutes=10), filled_at=filled,
+        )
+    ] if filter.symbols else []
+    report = run(config())
+    assert report.reason == ("post_exit_cooldown" if blocked else "agent_declined_trade")
+    assert cycle.called is not blocked
+    trading.submit_order.assert_not_called()
+
+
+def test_new_entry_cutoff_preserves_late_profit_monitoring_and_eod_flatten(beta):
+    module, _, cycle, _ = beta
+    trading = configure_mock_share_positions(beta, ["SH"])
+    clock = trading.get_clock.return_value
+    clock.next_close = NOW + timedelta(minutes=30)
+    assert run(config()).reason == "new_entry_cutoff"
+    cycle.assert_not_called()
+    trading.close_position.assert_not_called()
+
+    position = trading.get_all_positions.return_value[0]
+    position.avg_entry_price = "100"
+    position.current_price = "101.50"
+    module.StockHistoricalDataClient.return_value.get_stock_bars.return_value = SimpleNamespace(data={})
+    report = module.monitor_beta_share_exits(config(), {})
+    assert report.status == "TAKE_PROFIT_EXIT"
+
+    clock.timestamp = clock.next_close - timedelta(minutes=5)
+    assert module.monitor_beta_share_exits(config(), {}).reason == "end_of_day_entry_cutoff"
+    assert run_single_beta_cycle(config(), eod_only=True).status == "EOD_FLATTENED"
+    assert trading.close_position.call_count == 2
+    cycle.assert_not_called()
+    trading.submit_order.assert_not_called()
+
+
+def test_late_exit_poll_keeps_stale_entry_cleanup_without_inference(beta):
+    module, _, cycle, trading = beta
+    trading.get_clock.return_value.next_close = NOW + timedelta(minutes=15)
+    trading.get_all_positions.return_value = []
+    trading.get_orders.return_value = [SimpleNamespace(
+        id="stale-before-cutoff", symbol="SH", status="new", side="buy", type="limit",
+        filled_qty="0", submitted_at=NOW - timedelta(minutes=4),
+    )]
+    report = module.monitor_beta_share_exits(config(), {})
+    assert report.status == "STALE_ORDER_CANCELED"
+    trading.cancel_order_by_id.assert_called_once_with("stale-before-cutoff")
+    cycle.assert_not_called()
+    trading.submit_order.assert_not_called()

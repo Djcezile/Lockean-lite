@@ -359,12 +359,12 @@ def test_manual_flatten_and_overnight_guide(monkeypatch):
     assert app.session_state["live_decisions"][-1][1].status == "MANUAL_FLATTENED"
 
 def test_auto_session_runs_eod_close_before_next_scheduled_cycle(monkeypatch):
-    now = datetime(2024, 1, 3, 20, 54, tzinfo=timezone.utc)
-    clock = SimpleNamespace(is_open=True, timestamp=now, next_close=now + timedelta(minutes=6))
+    now = datetime(2024, 1, 3, 20, 29, tzinfo=timezone.utc)
+    clock = SimpleNamespace(is_open=True, timestamp=now, next_close=now + timedelta(minutes=31))
     client = Mock()
     client.get_clock.return_value = clock
     cycle = Mock(side_effect=[
-        BetaCycleReport("HOLD", "baseline_no_trade", "No entry."),
+        BetaCycleReport("HOLD", "ai_request_failed", "OpenAI failed."),
         BetaCycleReport("EOD_FLATTENED", "paper_share_close_submitted", "Close submitted."),
     ])
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
@@ -377,7 +377,15 @@ def test_auto_session_runs_eod_close_before_next_scheduled_cycle(monkeypatch):
     control(app.button, "Start Auto-Session").click().run()
     assert not app.exception
     assert cycle.call_count == 1
-    clock.timestamp += timedelta(minutes=1)
+    assert "active_auto_session" in app.session_state
+    poll = Mock(return_value=None)
+    monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", poll)
+    clock.timestamp = clock.next_close - timedelta(minutes=10)
+    app.run()
+    assert "active_auto_session" in app.session_state
+    assert cycle.call_count == 1
+    poll.assert_called_once()
+    clock.timestamp = clock.next_close - timedelta(minutes=5)
     app.run()
     assert not app.exception
     assert cycle.call_count == 2
@@ -498,10 +506,9 @@ def test_profit_poll_crossing_eod_cutoff_still_flattens(monkeypatch, paper_telem
     client = paper_telemetry_broker
     clock = client.get_clock.return_value
     clock.timestamp = clock.next_close - timedelta(minutes=6)
-    cycle = Mock(side_effect=[
-        BetaCycleReport("HOLD", "baseline_no_trade", "No entry."),
-        BetaCycleReport("EOD_FLATTENED", "paper_share_close_submitted", "Close submitted."),
-    ])
+    cycle = Mock(return_value=BetaCycleReport(
+        "EOD_FLATTENED", "paper_share_close_submitted", "Close submitted.",
+    ))
     poll = Mock(return_value=None)
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
     monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", poll)
@@ -510,12 +517,12 @@ def test_profit_poll_crossing_eod_cutoff_still_flattens(monkeypatch, paper_telem
     app.run()
     control(app.selectbox, "Cadence").select(15).run()
     control(app.button, "Start Auto-Session").click().run()
-    assert cycle.call_count == 1
+    cycle.assert_not_called()
     poll.return_value = BetaCycleReport("HOLD", "end_of_day_entry_cutoff", "Cutoff reached.")
     app.run()
 
     assert not app.exception
-    assert cycle.call_count == 2
+    cycle.assert_called_once()
     assert cycle.call_args.kwargs == {"eod_only": True}
     assert "active_auto_session" not in app.session_state
     assert app.session_state["live_decisions"][-1][1].status == "EOD_FLATTENED"

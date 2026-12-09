@@ -823,7 +823,6 @@ def auto_session_breaker(
             "market_closed": "Alpaca reports the market is closed.",
             "end_of_day_entry_cutoff": "The end-of-day entry cutoff was reached.",
             "provider_timeout": "A provider timed out.",
-            "ai_request_failed": "OpenAI could not complete the request.",
             "ai_invalid_response": "OpenAI returned an unusable response.",
             "cycle_unavailable": "The paper cycle could not verify provider state.",
         }
@@ -874,7 +873,9 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
         stop_auto_session("The end-of-day entry cutoff was reached.")
         st.rerun()
 
-    if cutoff or session.last_run is None or now >= session.last_run + timedelta(seconds=session.cadence_seconds):
+    entries_closed = clock.next_close - now <= timedelta(minutes=config.new_entry_cutoff_minutes)
+    due = session.last_run is None or now >= session.last_run + timedelta(seconds=session.cadence_seconds)
+    if cutoff or (due and not entries_closed):
         session = replace(session, cycles_completed=session.cycles_completed + 1, last_run=now)
         st.session_state.active_auto_session = session
         st.session_state.auto_session_progress = session
@@ -909,6 +910,8 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
         stop_auto_session("Could not verify the paper connection while refreshing telemetry.")
         st.rerun()
     st.success(f"RUNNING · Cycle {session.cycles_completed}/{session.max_cycles}")
+    if entries_closed:
+        st.caption("New entries are closed. Auto-Session is monitoring exits.")
     if session.last_run:
         st.caption(f"Last run {session.last_run:%b %d %H:%M:%S %Z}")
     render_paper_telemetry(config)
@@ -971,7 +974,8 @@ def position_lifecycle_guide() -> None:
             "4. **Intraday exits.** Auto-Session monitors the ATR loss stop and your take-profit target. "
             "After a 0.5% observed gain, the floor rises to at least two cents above entry and follows "
             "the observed peak. Prices can move past these levels before a tick or fill.\n"
-            "5. **End-of-day or manual exit.** With Auto-Session active, the app checks for SPY and SH "
+            "5. **End-of-day or manual exit.** New entries stop 30 minutes before the scheduled close, "
+            "usually 3:30 PM ET. With Auto-Session active, the app checks for SPY and SH "
             "shares five minutes before the scheduled close, usually 3:55 PM ET. You can also click "
             "**Flatten Open Positions Now** during market hours. Conflicting pending orders can block "
             "a close. Check Recent Broker Orders for fills before assuming you’re flat."
@@ -980,7 +984,7 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
