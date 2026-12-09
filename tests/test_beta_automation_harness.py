@@ -14,13 +14,18 @@ def harness():
     return runpy.run_path(str(ROOT / ".github/scripts/beta_automation.py"))
 
 
+def caption_source(*parts):
+    literals = "\n".join(f"    {part!r}" for part in parts)
+    return f"import streamlit as st\n\nst.caption(\n{literals}\n)\n".encode()
+
+
 def test_harness_changes_only_the_approved_caption(harness):
-    original = (ROOT / "dashboard/app.py").read_bytes()
+    original = caption_source(harness["COPY"]["empty_orders"])
     revised = harness["revised_dashboard"](
         {"target": "empty_orders", "replacement": "Paper orders appear here after submission."},
         original,
     )
-    assert revised.replace(b"Paper orders appear here after submission.", b"No recent paper orders.") == original
+    assert revised == b'import streamlit as st\n\nst.caption(\n    "Paper orders appear here after submission."\n)\n'
 
 
 @pytest.mark.parametrize("change", [
@@ -30,7 +35,7 @@ def test_harness_changes_only_the_approved_caption(harness):
 ])
 def test_harness_rejects_out_of_scope_or_non_text_model_output(harness, change):
     with pytest.raises(ValueError):
-        harness["revised_dashboard"](change, (ROOT / "dashboard/app.py").read_bytes())
+        harness["revised_dashboard"](change, caption_source(harness["COPY"]["empty_orders"]))
 
 
 def test_publish_failing_test_logs_without_git_writes(harness, monkeypatch, tmp_path):
@@ -42,9 +47,18 @@ def test_publish_failing_test_logs_without_git_writes(harness, monkeypatch, tmp_
     monkeypatch.setitem(locals_, "comment", comment)
     monkeypatch.setattr(locals_["subprocess"], "run", git)
     log = tmp_path / "pytest.txt"
-    log.write_text("Failed: @example <unsafe>", encoding="utf-8")
+    log.write_text(
+        "FAILED tests/test_beta_dashboard.py::TestDashboard::test_caption[with spaces] - AssertionError\n"
+        "FAILED tests/test_beta_dashboard.py::TestDashboard::test_caption[another case] - AssertionError\n"
+        "ERROR tests/test_render.py - ImportError\n"
+        + "x" * 7000 + "\nFailed: @example <unsafe>",
+        encoding="utf-8",
+    )
     publish(4, "unused", "failure", str(log))
-    assert "&#64;example &lt;unsafe&gt;" in comment.call_args.args[1]
+    message = comment.call_args.args[1]
+    assert message.startswith("Beta draft failed pytest. No PR was opened.")
+    assert "**Failed tests or collection errors:** test&#95;caption, test&#95;render.py" in message
+    assert "&#64;example &lt;unsafe&gt;" in message
     git.assert_not_called()
 
 
@@ -153,7 +167,8 @@ def test_triage_uses_real_streamlit_paths_and_filters_guesses(harness, monkeypat
     assert "Chart.tsx" not in comment.call_args.args[1]
 
 def test_builder_can_expand_the_live_cycle_caption_for_sh(harness):
-    original = (ROOT / "dashboard/app.py").read_bytes()
+    first, rest = harness["COPY"]["paper_cycle_caption"].split("Signal Proposal", 1)
+    original = caption_source(first, "Signal Proposal" + rest)
     replacement = (
         'Runs one complete autonomous loop: live SPY market data → signal proposal → '
         'Lockean Authority & risk check → an Alpaca Paper order if approved. '

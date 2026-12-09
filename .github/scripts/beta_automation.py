@@ -254,8 +254,17 @@ def apply(artifact):
 def publish(number, artifact, outcome, log):
     item = issue(number)
     if outcome == "failure":
-        excerpt = Path(log).read_text(encoding="utf-8", errors="replace")[-7000:]
-        comment(number, f"Beta draft failed pytest. No PR was opened.\n\n<pre>{safe_text(excerpt)}</pre>")
+        log_text = Path(log).read_text(encoding="utf-8", errors="replace")
+        failed_nodes = re.findall(r"^(?:FAILED|ERROR) ([^\s\[]+)", log_text, re.MULTILINE)
+        names = list(dict.fromkeys(re.split(r"::|[/\\]", node)[-1] for node in failed_nodes))
+        summary = ", ".join(safe_text(name[:200]) for name in names[:10])
+        if len(names) > 10:
+            summary += f" (+{len(names) - 10} more)"
+        if not summary:
+            summary = "Pytest did not report a test name."
+        comment(number, f"Beta draft failed pytest. No PR was opened.\n\n"
+                        f"**Failed tests or collection errors:** {summary}\n\n"
+                        f"<pre>{safe_text(log_text[-7000:])}</pre>")
         return
     proposal = json.loads(Path(artifact).read_text(encoding="utf-8"))
     if outcome == "skipped" and proposal["change"]["target"] == "manual_review":
