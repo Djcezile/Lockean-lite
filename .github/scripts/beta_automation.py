@@ -40,8 +40,12 @@ def gh(*args, data=None):
     command = ["gh", *args]
     if data is not None:
         command.extend(("--input", "-"))
+    env = os.environ.copy()
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        if name in env:
+            env[name] = env[name].strip()
     return subprocess.run(
-        command, input=json.dumps(data) if data is not None else None,
+        command, env=env, input=json.dumps(data) if data is not None else None,
         text=True, encoding="utf-8", stdout=subprocess.PIPE, check=True,
     ).stdout
 
@@ -88,7 +92,7 @@ def complete(instructions, evidence, properties):
             "text": {"format": {"type": "json_schema", "name": "beta_feedback",
                                 "schema": schema, "strict": True}},
         }).encode(),
-        headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"],
+        headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"].strip(),
                  "Content-Type": "application/json"},
     )
     with urlopen(request, timeout=90) as response:
@@ -231,7 +235,7 @@ def publish(number, artifact, outcome, log):
         raise ValueError("The feedback changed during the build. Review and dispatch it again.")
     if {label["name"] for label in item["labels"]} & {"strategy-idea", "out-of-scope-freeze"}:
         raise ValueError("This classification requires manual implementation.")
-    if os.environ["GITHUB_EVENT_NAME"] == "issues" and not any(x["name"] == "ai-build" for x in item["labels"]):
+    if os.environ["GITHUB_EVENT_NAME"].strip() == "issues" and not any(x["name"] == "ai-build" for x in item["labels"]):
         raise ValueError("The build approval label was removed.")
     base = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     remote = subprocess.check_output(["git", "ls-remote", "origin", "refs/heads/main"], text=True)
@@ -239,7 +243,7 @@ def publish(number, artifact, outcome, log):
         raise ValueError("Main advanced during testing. Re-run against the new revision.")
 
     apply(artifact)
-    branch = f"beta-ai/issue-{number}-run-{int(os.environ['GITHUB_RUN_ID'])}-{int(os.environ['GITHUB_RUN_ATTEMPT'])}"
+    branch = f"beta-ai/issue-{number}-run-{int(os.environ['GITHUB_RUN_ID'].strip())}-{int(os.environ['GITHUB_RUN_ATTEMPT'].strip())}"
     subprocess.run(["git", "-c", "user.name=github-actions[bot]",
                     "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
                     "commit", "--only", "-m", f"Polish beta dashboard copy for issue #{number}", "--", str(DASHBOARD)],

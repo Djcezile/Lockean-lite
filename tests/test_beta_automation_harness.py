@@ -95,3 +95,31 @@ def test_public_triage_budget_uses_immutable_prior_issue_numbers(harness, monkey
 def test_bot_escapes_markdown_images_and_mentions(harness):
     assert harness["safe_text"]("![a](https://example.test) @person").startswith("&#33;&#91;a&#93;")
     assert "&#64;person" in harness["safe_text"]("@person")
+
+def test_openai_key_crlf_is_trimmed_from_authorization_header(harness, monkeypatch):
+    from io import BytesIO
+
+    monkeypatch.setenv("OPENAI_API_KEY", " test-key\r\n")
+    complete = harness["complete"]
+    response = BytesIO(json.dumps({
+        "status": "completed",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "{}"}]}],
+    }).encode())
+    opener = Mock(return_value=response)
+    monkeypatch.setitem(complete.__globals__, "urlopen", opener)
+
+    assert complete("Classify feedback", {}, {}) == {}
+    assert opener.call_args.args[0].get_header("Authorization") == "Bearer test-key"
+
+
+def test_gh_trims_both_github_token_aliases(harness, monkeypatch):
+    gh = harness["gh"]
+    monkeypatch.setenv("GH_TOKEN", "sample-gh-token\r\n")
+    monkeypatch.setenv("GITHUB_TOKEN", " sample-github-token\t")
+    run = Mock(return_value=Mock(stdout="{}"))
+    monkeypatch.setattr(gh.__globals__["subprocess"], "run", run)
+
+    gh("api", "example")
+    env = run.call_args.kwargs["env"]
+    assert env["GH_TOKEN"] == "sample-gh-token"
+    assert env["GITHUB_TOKEN"] == "sample-github-token"
