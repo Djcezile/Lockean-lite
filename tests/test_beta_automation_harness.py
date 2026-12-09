@@ -25,7 +25,7 @@ def test_harness_changes_only_the_approved_caption(harness):
 
 @pytest.mark.parametrize("change", [
     {"target": "src/lockean_lite/autonomous_session.py", "replacement": "Open paper orders"},
-    {"target": "empty_orders", "replacement": '"; import os; os.system("bad")'},
+    {"target": "empty_orders", "replacement": '";\nimport os; os.system("bad")'},
     {"target": "empty_orders", "replacement": "Use https://example.test/next"},
 ])
 def test_harness_rejects_out_of_scope_or_non_text_model_output(harness, change):
@@ -151,3 +151,44 @@ def test_triage_uses_real_streamlit_paths_and_filters_guesses(harness, monkeypat
     assert schema["files"]["items"]["enum"] == expected
     assert "**Likely files:** `dashboard/app.py`\n" in comment.call_args.args[1]
     assert "Chart.tsx" not in comment.call_args.args[1]
+
+def test_builder_can_expand_the_live_cycle_caption_for_sh(harness):
+    original = (ROOT / "dashboard/app.py").read_bytes()
+    replacement = (
+        'Runs one complete autonomous loop: live SPY market data → signal proposal → '
+        'Lockean Authority & risk check → an Alpaca Paper order if approved. '
+        'On a bearish signal, the app may buy "SH" (ProShares Short S&P 500), '
+        'an inverse ETF that targets the opposite daily market move.'
+    )
+    revised = harness["revised_dashboard"](
+        {"target": "paper_cycle_caption", "replacement": "  " + replacement + "\n"}, original,
+    )
+    assert replacement.encode().replace(b'"', b'\\"') in revised
+    assert revised.count(b"import streamlit as st") == original.count(b"import streamlit as st")
+
+
+def test_rejected_proposal_is_reported_without_git_writes(harness, monkeypatch, tmp_path):
+    monkeypatch.chdir(ROOT)
+    propose = harness["propose"]
+    scope = propose.__globals__
+    monkeypatch.setitem(scope, "issue", Mock(return_value={
+        "title": "[Beta Feedback] Broad change", "body": "Rewrite the strategy", "labels": [],
+    }))
+    monkeypatch.setitem(scope, "complete", Mock(return_value={
+        "target": "strategy_engine", "replacement": "Change trade logic.",
+    }))
+    comment = Mock()
+    monkeypatch.setitem(scope, "comment", comment)
+    git = Mock()
+    monkeypatch.setattr(scope["subprocess"], "run", git)
+    artifact = tmp_path / "proposal.json"
+
+    propose(36, str(artifact))
+    assert json.loads(artifact.read_text())["change"]["target"] == "manual_review"
+    comment.assert_not_called()
+    harness["publish"](36, str(artifact), "skipped", "unused")
+    assert comment.call_args.args == (
+        36, "Automated PR builder only supports safe UI caption/copy edits in dashboard/app.py; "
+        "broader changes require manual implementation",
+    )
+    git.assert_not_called()
