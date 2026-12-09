@@ -1,4 +1,5 @@
 import os
+from html import escape
 import shutil
 import subprocess
 import sys
@@ -383,3 +384,89 @@ def test_cancel_open_orders_button_records_result(monkeypatch):
     assert not app.exception
     cancel.assert_called_once()
     assert app.session_state["live_decisions"][-1][1].status == "OPEN_ORDERS_CANCELED"
+
+
+@pytest.fixture
+def paper_telemetry_broker(monkeypatch):
+    now = datetime(2024, 1, 3, 15, tzinfo=timezone.utc)
+    client = Mock()
+    client.get_clock.return_value = SimpleNamespace(
+        is_open=True, timestamp=now, next_close=now + timedelta(hours=5),
+    )
+    client.get_account.return_value = SimpleNamespace(
+        id="paper-account", status="ACTIVE", equity="100000", last_equity="100000",
+    )
+    client.get_all_positions.return_value = []
+    client.get_orders.return_value = [SimpleNamespace(id="paper-order", status="new")]
+    monkeypatch.setattr(
+        "lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock(return_value=client),
+    )
+    return client
+
+
+@pytest.mark.parametrize(("button", "backend"), [
+    ("Execute 1 Automated SPY Cycle (Paper)", "run_single_beta_cycle"),
+    ("Flatten Open Positions Now", "flatten_beta_positions"),
+    ("Cancel Open Orders", "cancel_beta_open_orders"),
+])
+def test_paper_action_refreshes_telemetry_even_on_hold(monkeypatch, paper_telemetry_broker, button, backend):
+    client = paper_telemetry_broker
+
+    def action(config):
+        client.get_account.return_value.equity = "100151"
+        client.get_orders.return_value[0].status = "filled"
+        return BetaCycleReport("HOLD", "test_hold", "No new order.")
+
+    perform = Mock(side_effect=action)
+    monkeypatch.setattr(f"lockean_lite.beta_session.{backend}", perform)
+    app = AppTest.from_file(str(APP)).run()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.button, "Refresh Paper Telemetry").click().run()
+    assert app.session_state["paper_telemetry"][0].equity == Decimal("100000")
+    control(app.button, button).click().run()
+    assert not app.exception
+    perform.assert_called_once()
+    assert app.session_state["paper_telemetry"][0].equity == Decimal("100151")
+    assert any("$100,151.00" in item.value for item in app.markdown)
+    assert any("Status" in table.value and "filled" in table.value["Status"].tolist() for table in app.dataframe)
+
+
+def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeypatch, paper_telemetry_broker):
+    client = paper_telemetry_broker
+
+    def decide(config):
+        client.get_account.return_value.equity = "100210"
+        return BetaCycleReport("HOLD", "test_hold", "No entry.")
+
+    cycle = Mock(side_effect=decide)
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    app = AppTest.from_file(str(APP)).run()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.button, "Start Auto-Session").click().run()
+    assert not app.exception
+    assert any("$100,210.00" in item.value for item in app.markdown)
+
+    client.get_clock.return_value.timestamp += timedelta(seconds=10)
+    client.get_account.return_value.equity = "100286"
+    client.get_all_positions.return_value = [SimpleNamespace(
+        symbol="SH", qty="1", asset_class="us_equity", side="long", unrealized_pl="1.25",
+    )]
+    client.get_orders.return_value[0].status = "filled"
+    app.run()
+
+    assert not app.exception
+    cycle.assert_called_once()
+    snapshot, _, orders, _ = app.session_state["paper_telemetry"]
+    assert (snapshot.equity, snapshot.day_pl, snapshot.unrealized_pl) == (
+        Decimal("100286"), Decimal("286"), Decimal("1.25"),
+    )
+    assert snapshot.positions[0].symbol == "SH"
+    assert orders[0]["Status"] == "filled"
+    for label, value in [("Current Equity", "$100,286.00"), ("Day P&L", "+$286.00"),
+                         ("Unrealized P&L", "+$1.25")]:
+        assert any(escape(label) in item.value and value in item.value for item in app.markdown)
+    assert any("LOCKEAN SESSION CONTROLS" in item.value for item in app.markdown)
+    assert any("Symbol" in table.value and "SH" in table.value["Symbol"].tolist() for table in app.dataframe)
+    assert any("Status" in table.value and "filled" in table.value["Status"].tolist() for table in app.dataframe)

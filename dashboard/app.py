@@ -196,15 +196,8 @@ def order_rows(client) -> list[dict[str, str]]:
 
 def live_control_room(config: BetaSessionConfig) -> None:
     telemetry = st.session_state.get("paper_telemetry")
-    if telemetry is None:
-        snapshot = demo_snapshot()
-        clock = None
-        rows = []
-        refreshed = None
-    else:
-        snapshot, clock, rows, refreshed = telemetry
-    market_colour = GREEN if clock and clock.is_open else AMBER
-    market_text = ("MARKET OPEN" if clock.is_open else "MARKET CLOSED") if clock else "DEMO"
+    snapshot, clock = telemetry[:2] if telemetry else (demo_snapshot(), None)
+    market_colour, market_text = paper_market_badge(clock)
     source = "ALPACA PAPER • ACCOUNT TELEMETRY" if clock else "PAPER ACCOUNT • SYNTHETIC DEMO"
     description = (
         "View your paper account and trigger a single SPY decision."
@@ -232,6 +225,43 @@ def live_control_room(config: BetaSessionConfig) -> None:
             "or queue a paper decision cycle for next market open."
         )
     render_cycle_action(config, clock)
+    if st.session_state.get("active_auto_session") is not None:
+        monitor_auto_session(config)
+    else:
+        render_paper_telemetry(config)
+
+    st.markdown('<div class="section">SEPARATION OF POWERS</div>', unsafe_allow_html=True)
+    st.markdown(
+        f"""
+        <div class="proof">
+          <span style="color:{BLUE};font-weight:700;">AI Agent</span> — judgment only &nbsp;→&nbsp;
+          <span style="color:{GREEN};font-weight:700;">Lockean Authority</span> — authorization only &nbsp;→&nbsp;
+          <span style="color:{CYAN};font-weight:700;">Execution Gateway</span> — broker access only &nbsp;→&nbsp;
+          <span style="color:#c79cff;font-weight:700;">Alpaca Paper</span>
+          <div style="color:{MUTED};font-size:.78rem;margin-top:8px;">
+            The dashboard starts a cycle. Authority approves eligible proposals and the gateway submits paper orders.
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def paper_market_badge(clock) -> tuple[str, str]:
+    if clock is None:
+        return AMBER, "DEMO"
+    return (GREEN, "MARKET OPEN") if clock.is_open else (AMBER, "MARKET CLOSED")
+
+
+def render_paper_telemetry(config: BetaSessionConfig) -> None:
+    telemetry = st.session_state.get("paper_telemetry")
+    if telemetry is None:
+        snapshot, clock, rows, refreshed = demo_snapshot(), None, [], None
+        if st.session_state.get("paper_connection") == "verified":
+            st.warning("Account telemetry is unavailable. Showing the demo snapshot.")
+    else:
+        snapshot, clock, rows, refreshed = telemetry
+    market_colour, market_text = paper_market_badge(clock)
 
     cols = st.columns(4)
     cards = [
@@ -363,22 +393,6 @@ def live_control_room(config: BetaSessionConfig) -> None:
             unsafe_allow_html=True,
         )
 
-    st.markdown('<div class="section">SEPARATION OF POWERS</div>', unsafe_allow_html=True)
-    st.markdown(
-        f"""
-        <div class="proof">
-          <span style="color:{BLUE};font-weight:700;">AI Agent</span> — judgment only &nbsp;→&nbsp;
-          <span style="color:{GREEN};font-weight:700;">Lockean Authority</span> — authorization only &nbsp;→&nbsp;
-          <span style="color:{CYAN};font-weight:700;">Execution Gateway</span> — broker access only &nbsp;→&nbsp;
-          <span style="color:#c79cff;font-weight:700;">Alpaca Paper</span>
-          <div style="color:{MUTED};font-size:.78rem;margin-top:8px;">
-            The dashboard starts a cycle. Authority approves eligible proposals and the gateway submits paper orders.
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
     if refreshed:
         st.caption(f"Paper telemetry as of {refreshed:%Y-%m-%d %H:%M:%S %Z}")
 
@@ -421,7 +435,7 @@ def clear_paper_session() -> None:
         st.session_state.pop(name, None)
 
 
-def refresh_paper_connection(config: BetaSessionConfig) -> None:
+def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
     st.session_state.pop("paper_telemetry", None)
     st.session_state.paper_connection = "checking"
     try:
@@ -430,7 +444,8 @@ def refresh_paper_connection(config: BetaSessionConfig) -> None:
                 raise ValueError("missing paper account id")
             st.session_state.paper_connection = "verified"
             snapshot = read_live_paper_portfolio_snapshot(trading_client=client)
-            clock = client.get_clock()
+            if clock is None:
+                clock = client.get_clock()
             st.session_state.paper_telemetry = (
                 snapshot, clock, order_rows(client), datetime.now(NEW_YORK),
             )
@@ -493,8 +508,6 @@ def sidebar_controls() -> BetaSessionConfig:
         connection = st.session_state.get("paper_connection")
         if connection == "verified":
             st.success("Paper connection verified")
-            if "paper_telemetry" not in st.session_state:
-                st.warning("Account telemetry is unavailable. Showing the demo snapshot.")
         elif connection == "failed":
             st.error("Paper connection failed. Check your paper keys and try again.")
         elif key or secret:
@@ -568,8 +581,7 @@ def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> N
     st.session_state.live_decisions = (*records[-19:], (datetime.now(NEW_YORK), report))
     if report.status == "SUBMISSION_UNCONFIRMED":
         st.session_state.paper_reconciliation_required = True
-    if report.status in ("SUBMITTED", "EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED",
-                         "STALE_ORDER_CANCELED", "OPEN_ORDERS_CANCELED"):
+    if st.session_state.get("paper_connection") == "verified":
         refresh_paper_connection(config)
 
 
@@ -787,9 +799,14 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
             stop_auto_session(reason or report.message)
         st.rerun()
 
+    refresh_paper_connection(config, clock=clock)
+    if st.session_state.get("paper_connection") != "verified":
+        stop_auto_session("Could not verify the paper connection while refreshing telemetry.")
+        st.rerun()
     st.success(f"RUNNING · Cycle {session.cycles_completed}/{session.max_cycles}")
     if session.last_run:
         st.caption(f"Last run {session.last_run:%b %d %H:%M:%S %Z}")
+    render_paper_telemetry(config)
 
 
 def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
@@ -808,7 +825,6 @@ def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
             if st.button("Stop Auto-Session"):
                 stop_auto_session("Stopped by tester.")
                 st.rerun()
-            monitor_auto_session(config)
         else:
             can_start = not blocked and not st.session_state.get("queued_paper_cycle")
             if st.button("Start Auto-Session", disabled=not can_start):
