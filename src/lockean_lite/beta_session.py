@@ -159,6 +159,8 @@ class BetaSessionConfig:
     auto_flatten_eod: bool = True
     stale_entry_cancel_seconds: int = 180
     share_position_cap: int = 250
+    take_profit_pct: Decimal = Decimal("1.5")
+    trailing_stop_pct: Decimal = Decimal("0.4")
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -559,38 +561,93 @@ def _share_order_size(price: Decimal, distance: Decimal, budget: Decimal, cash: 
     return int(min(cap, budget * volatility_scale // price, cash * Decimal("0.95") // price))
 
 
-def _share_report_fields(symbol: str, quantity: Decimal, price: Decimal, distance: Decimal) -> dict:
+def _share_report_fields(
+    symbol: str, quantity: Decimal, price: Decimal, distance: Decimal, target: Decimal,
+) -> dict:
     return {
         "share_symbol": symbol,
         "share_quantity": format(quantity, "f"),
         "stop_distance_per_share": f"{distance:.4f}",
         "stop_price": f"{max(Decimal(0), price - distance):.4f}",
-        "target_price": f"{price + Decimal('1.5') * distance:.4f}",
+        "target_price": f"{target:.4f}",
     }
 
 
-def _monitor_share_exits(trading, stock, as_of: datetime) -> BetaCycleReport | None:
-    for position in trading.get_all_positions():
-        if position.symbol not in PAPER_SHARE_SYMBOLS or _broker_field(position, "side") != "long":
-            continue
+@dataclass(frozen=True)
+class ShareProfitState:
+    market_date: date
+    entry: Decimal
+    quantity: Decimal
+    peak_price: Decimal
+    distance: Decimal
+    stop_floor: Decimal
+    target_price: Decimal
+
+
+def _share_profit_levels(config: BetaSessionConfig) -> tuple[Decimal, Decimal]:
+    take = Decimal(str(config.take_profit_pct))
+    trail = Decimal(str(config.trailing_stop_pct))
+    if not take.is_finite() or not Decimal("0.5") <= take <= 5:
+        raise ValueError("invalid_take_profit_pct")
+    if not trail.is_finite() or not Decimal("0.2") <= trail <= 2:
+        raise ValueError("invalid_trailing_stop_pct")
+    return take / 100, trail / 100
+
+
+def _monitor_share_exits(
+    trading, stock, as_of: datetime, config: BetaSessionConfig, profit_state: dict[str, ShareProfitState],
+) -> BetaCycleReport | None:
+    take, trail = _share_profit_levels(config)
+    positions = [
+        position for position in trading.get_all_positions()
+        if position.symbol in PAPER_SHARE_SYMBOLS and _broker_field(position, "side") == "long"
+    ]
+    for symbol in profit_state.keys() - {position.symbol for position in positions}:
+        del profit_state[symbol]
+
+    for position in positions:
         entry = Decimal(str(position.avg_entry_price))
         current = Decimal(str(position.current_price))
-        if not entry.is_finite() or not current.is_finite() or entry <= 0 or current <= 0:
+        quantity = Decimal(str(position.qty))
+        if not all(value.is_finite() and value > 0 for value in (entry, current, quantity)):
             return _hold("share_exit_price_unavailable")
-        distance = _share_stop_distance(stock, position.symbol, entry, as_of)
-        if current <= entry - distance:
+        key = as_of.date(), entry, quantity
+        prior = profit_state.get(position.symbol)
+        if prior and (prior.market_date, prior.entry, prior.quantity) != key:
+            prior = None
+            profit_state.pop(position.symbol)
+        distance = prior.distance if prior else _share_stop_distance(stock, position.symbol, entry, as_of)
+        peak = max(prior.peak_price if prior else entry, current)
+        initial_stop = max(Decimal(0), entry - distance)
+        ratcheted = peak >= entry * Decimal("1.005")
+        floor = max(initial_stop, entry + Decimal("0.02"), peak * (1 - trail)) if ratcheted else initial_stop
+        if prior:
+            floor = max(floor, prior.stop_floor)
+        target = entry * (1 + take)
+        profit_state[position.symbol] = ShareProfitState(*key, peak, distance, floor, target)
+
+        if current <= initial_stop:
             action = "RISK_STOP_EXIT"
-        elif current >= entry + Decimal("1.5") * distance:
+        elif current >= target:
             action = "TAKE_PROFIT_EXIT"
+        elif ratcheted and current <= floor:
+            action = "TRAILING_PROFIT_EXIT"
         else:
             continue
+
+        fields = {
+            **_share_report_fields(position.symbol, quantity, entry, distance, target),
+            "stop_floor": f"{floor:.4f}", "trailing_peak": f"{peak:.4f}",
+        }
         holding, reason = _read_share_holding(trading, position.symbol)
         if holding is None:
-            return _hold(reason)
-        if holding.quantity != Decimal(str(position.qty)):
-            return _hold("share_close_inventory_unavailable")
-        report = _submit_share_close(trading, holding, eod_only=False, risk_stop=action == "RISK_STOP_EXIT")
-        fields = _share_report_fields(holding.symbol, holding.quantity, entry, distance)
+            return replace(_hold(reason), **fields)
+        if holding.quantity != quantity:
+            return replace(_hold("share_close_inventory_unavailable"), **fields)
+        try:
+            report = _submit_share_close(trading, holding, eod_only=False, risk_stop=action == "RISK_STOP_EXIT")
+        except Exception as error:
+            return replace(_error_report(error), **fields)
         if report.status == "SUBMITTED":
             report = replace(
                 report, status=action, reason="paper_share_close_submitted",
@@ -600,9 +657,29 @@ def _monitor_share_exits(trading, stock, as_of: datetime) -> BetaCycleReport | N
     return None
 
 
+def monitor_beta_share_exits(
+    config: BetaSessionConfig, profit_state: dict[str, ShareProfitState],
+) -> BetaCycleReport | None:
+    """Evaluate paper exits between scheduled strategy cycles, with no entry path."""
+    if not config.alpaca_key.strip() or not config.alpaca_secret.strip():
+        return _hold("missing_alpaca_credentials")
+    try:
+        with ExitStack() as resources:
+            trading = _open_locked_paper_client(config, resources)
+            market, now = _market_entry_check(trading)
+            if now is None:
+                return _hold(market.reason)
+            stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
+            resources.callback(_close_client, stock._session.close)
+            configure_beta_alpaca_timeouts(stock)
+            return _monitor_share_exits(trading, stock, now, config, profit_state)
+    except Exception as error:
+        return _error_report(error)
+
+
 def _run_inverse_etf_entry(
     *, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str,
-    as_of: datetime | None = None, share_cap: int = 250,
+    as_of: datetime | None = None, share_cap: int = 250, take_profit_rate: Decimal = Decimal("0.015"),
 ):
     exit_report = _flatten_shares(trading, symbols=("SPY",), action="SIGNAL_FLIP_EXIT")
     if exit_report.reason != "no_shares_to_flatten":
@@ -647,7 +724,9 @@ def _run_inverse_etf_entry(
     fields = dict(
         authority_status=decision.status, ai_decision="TRADE", ai_rationale=rationale,
         worst_case_principal=f"{principal:.2f}",
-        **_share_report_fields(INVERSE_ETF_SYMBOL, Decimal(quantity), price, distance),
+        **_share_report_fields(
+            INVERSE_ETF_SYMBOL, Decimal(quantity), price, distance, price * (1 + take_profit_rate),
+        ),
     )
     if decision.authorization_receipt is None:
         return replace(_hold(decision.reason), **fields)
@@ -744,6 +823,7 @@ def _baseline_recommendation(
 def run_single_beta_cycle(
     config: BetaSessionConfig, *, completed_through: date | None = None,
     expiration: date | None = None, eod_only: bool = False, monitor_share_exits: bool = False,
+    profit_state: dict[str, ShareProfitState] | None = None,
 ) -> BetaCycleReport:
     """Evaluate one SPY paper entry using explicit credentials and no scheduler."""
     if not all(isinstance(value, str) and value.strip() for value in (
@@ -777,6 +857,10 @@ def run_single_beta_cycle(
     ):
         return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $5,000 or less.")
     option_limit = min(proposal_limit, Decimal("150"))
+    try:
+        take_profit_rate, _ = _share_profit_levels(config)
+    except (ArithmeticError, ValueError):
+        return _hold("invalid_profit_protection", "Select a valid take-profit and trailing stop percentage.")
     if type(config.stale_entry_cancel_seconds) is not int or config.stale_entry_cancel_seconds <= 0:
         return _hold("invalid_stale_entry_timeout", "The stale entry cutoff must be a positive number of seconds.")
     if any(value is not None and type(value) is not date for value in (completed_through, expiration)):
@@ -798,7 +882,9 @@ def run_single_beta_cycle(
                 stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
                 resources.callback(_close_client, stock._session.close)
                 configure_beta_alpaca_timeouts(stock)
-                exit_report = _monitor_share_exits(trading, stock, clock_time)
+                exit_report = _monitor_share_exits(
+                    trading, stock, clock_time, config, profit_state if profit_state is not None else {},
+                )
                 if exit_report is not None:
                     return exit_report
             stop_reason = _session_stop_loss_reason(trading, clock_time)
@@ -949,7 +1035,7 @@ def run_single_beta_cycle(
                 report = _run_inverse_etf_entry(
                     trading=trading, stock=stock, risk_limit=proposal_limit,
                     recheck_entry=recheck_entry, rationale=str(signal),
-                    as_of=clock_time, share_cap=config.share_position_cap,
+                    as_of=clock_time, share_cap=config.share_position_cap, take_profit_rate=take_profit_rate,
                 )
                 return replace(report, regime=regime)
             if result.status == "SUBMITTED":

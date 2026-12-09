@@ -110,6 +110,8 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert loss_slider.value == 750
     assert loss_slider.max == 10000
     loss_slider.set_value(10000)
+    control(app.slider, "Take-Profit (%)").set_value(2.5)
+    control(app.slider, "Trailing Stop (%)").set_value(0.6)
     trend_toggle = control(app.toggle, "Require Profit-First Trend Pre-Filter")
     assert trend_toggle.value is False
     trend_toggle.set_value(True)
@@ -131,6 +133,8 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert config.max_position_cap == 2
     assert config.maximum_allowed_loss == Decimal("85")
     assert config.daily_loss_halt == Decimal("10000")
+    assert config.take_profit_pct == Decimal("2.5")
+    assert config.trailing_stop_pct == Decimal("0.6")
     assert config.require_profit_first_trend is True
     assert os.environ["ALPACA_API_KEY"] == "shared-key"
     assert app.session_state["live_decisions"][-1][1].authority_status == "REJECTED"
@@ -446,9 +450,11 @@ def test_paper_action_refreshes_telemetry_even_on_hold(monkeypatch, paper_teleme
 
 
 def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeypatch, paper_telemetry_broker):
+    monitor = Mock(return_value=None)
+    monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", monitor)
     client = paper_telemetry_broker
 
-    def decide(config, *, monitor_share_exits):
+    def decide(config, *, monitor_share_exits, profit_state):
         assert monitor_share_exits
         client.get_account.return_value.equity = "100210"
         return BetaCycleReport("HOLD", "test_hold", "No entry.")
@@ -462,6 +468,7 @@ def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeyp
     assert not app.exception
     assert any("$100,210.00" in item.value for item in app.markdown)
 
+    monitor.reset_mock()
     client.get_clock.return_value.timestamp += timedelta(seconds=10)
     client.get_account.return_value.equity = "100286"
     client.get_all_positions.return_value = [SimpleNamespace(
@@ -472,6 +479,7 @@ def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeyp
 
     assert not app.exception
     cycle.assert_called_once()
+    monitor.assert_called_once()
     snapshot, _, orders, _ = app.session_state["paper_telemetry"]
     assert (snapshot.equity, snapshot.day_pl, snapshot.unrealized_pl) == (
         Decimal("100286"), Decimal("286"), Decimal("1.25"),
@@ -484,3 +492,30 @@ def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeyp
     assert any("LOCKEAN SESSION CONTROLS" in item.value for item in app.markdown)
     assert any("Symbol" in table.value and "SH" in table.value["Symbol"].tolist() for table in app.dataframe)
     assert any("Status" in table.value and "filled" in table.value["Status"].tolist() for table in app.dataframe)
+
+
+def test_profit_poll_crossing_eod_cutoff_still_flattens(monkeypatch, paper_telemetry_broker):
+    client = paper_telemetry_broker
+    clock = client.get_clock.return_value
+    clock.timestamp = clock.next_close - timedelta(minutes=6)
+    cycle = Mock(side_effect=[
+        BetaCycleReport("HOLD", "baseline_no_trade", "No entry."),
+        BetaCycleReport("EOD_FLATTENED", "paper_share_close_submitted", "Close submitted."),
+    ])
+    poll = Mock(return_value=None)
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", poll)
+    app = AppTest.from_file(str(APP)).run()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.selectbox, "Cadence").select(15).run()
+    control(app.button, "Start Auto-Session").click().run()
+    assert cycle.call_count == 1
+    poll.return_value = BetaCycleReport("HOLD", "end_of_day_entry_cutoff", "Cutoff reached.")
+    app.run()
+
+    assert not app.exception
+    assert cycle.call_count == 2
+    assert cycle.call_args.kwargs == {"eod_only": True}
+    assert "active_auto_session" not in app.session_state
+    assert app.session_state["live_decisions"][-1][1].status == "EOD_FLATTENED"

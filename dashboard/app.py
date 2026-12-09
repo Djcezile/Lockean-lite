@@ -288,6 +288,15 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
         snapshot, clock, rows, refreshed = telemetry
     market_colour, market_text = paper_market_badge(clock)
     render_market_news(config)
+    protection = st.session_state.get("share_profit_state", {})
+    open_symbols = {position.symbol for position in snapshot.positions}
+    if protection.keys() & open_symbols:
+        st.markdown("**Intraday Profit Protection**")
+        st.dataframe([
+            {"Symbol": symbol, "Stop Floor": money(state.stop_floor),
+             "Trailing Peak": money(state.peak_price), "Take-Profit Target": money(state.target_price)}
+            for symbol, state in protection.items() if symbol in open_symbols
+        ], hide_index=True, width="stretch")
 
     cols = st.columns(4)
     cards = [
@@ -457,7 +466,7 @@ def reset_cycle_scheduling() -> None:
 
 def clear_paper_session() -> None:
     reset_cycle_scheduling()
-    for name in ("paper_connection", "paper_telemetry", "paper_market_news", "live_decisions", "backtest_result"):
+    for name in ("paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "live_decisions", "backtest_result"):
         st.session_state.pop(name, None)
 
 
@@ -470,6 +479,11 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
                 raise ValueError("missing paper account id")
             st.session_state.paper_connection = "verified"
             snapshot = read_live_paper_portfolio_snapshot(trading_client=client)
+            protection = st.session_state.get("share_profit_state", {})
+            open_quantities = {position.symbol: position.qty for position in snapshot.positions}
+            for symbol in tuple(protection):
+                if open_quantities.get(symbol) != protection[symbol].quantity:
+                    del protection[symbol]
             if clock is None:
                 clock = client.get_clock()
             st.session_state.paper_telemetry = (
@@ -505,6 +519,14 @@ def sidebar_controls() -> BetaSessionConfig:
             help="Caps the full cost of an SH entry. Option spreads retain their $150 ceiling.",
         )
         daily_loss = st.slider("Daily Loss Halt", 50, 10000, 750, step=50, format="$%d", on_change=reset_cycle_scheduling)
+        if not st.session_state.get("share_profit_controls_v1"):
+            reset_cycle_scheduling()
+            st.session_state.share_profit_controls_v1 = True
+        take_profit = st.slider("Take-Profit (%)", 0.5, 5.0, 1.5, step=0.1, on_change=reset_cycle_scheduling)
+        trailing_stop = st.slider(
+            "Trailing Stop (%)", 0.2, 2.0, 0.4, step=0.1, on_change=reset_cycle_scheduling,
+            help="Activates at a 0.5% observed gain. The stop floor then follows the highest observed price.",
+        )
         require_trend = st.toggle(
             "Require Profit-First Trend Pre-Filter",
             value=False,
@@ -530,6 +552,10 @@ def sidebar_controls() -> BetaSessionConfig:
             maximum_allowed_loss=Decimal(proposal_loss),
             daily_loss_halt=Decimal(daily_loss),
         )
+        if hasattr(config, "take_profit_pct") and hasattr(config, "trailing_stop_pct"):
+            config = replace(
+                config, take_profit_pct=Decimal(str(take_profit)), trailing_stop_pct=Decimal(str(trailing_stop)),
+            )
         if hasattr(config, "share_position_cap"):
             config = replace(config, share_position_cap=share_cap)
         if hasattr(config, "auto_flatten_eod"):
@@ -604,7 +630,10 @@ def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True,
             if eod_only:
                 report = run_single_beta_cycle(config, eod_only=True)
             elif not rerun:
-                report = run_single_beta_cycle(config, monitor_share_exits=True)
+                report = run_single_beta_cycle(
+                    config, monitor_share_exits=True,
+                    profit_state=st.session_state.setdefault("share_profit_state", {}),
+                )
             else:
                 report = run_single_beta_cycle(config)
         except Exception:
@@ -850,12 +879,32 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
         st.session_state.active_auto_session = session
         st.session_state.auto_session_progress = session
         report = run_and_record_paper_cycle(config, rerun=False, eod_only=cutoff)
+        if not cutoff and config.auto_flatten_eod and report.reason == "end_of_day_entry_cutoff":
+            cutoff = True
+            report = run_and_record_paper_cycle(config, rerun=False, eod_only=True)
         reason = auto_session_breaker(session, market_open=True, report=report)
         if reason or cutoff:
             stop_auto_session(reason or report.message)
         st.rerun()
 
-    refresh_paper_connection(config, clock=clock)
+    protection = st.session_state.setdefault("share_profit_state", {})
+    # Poll exits on the fragment's 10-second cadence, independently of entry cycles.
+    report = beta_session.monitor_beta_share_exits(config, protection)
+    if report is not None:
+        if config.auto_flatten_eod and report.reason == "end_of_day_entry_cutoff":
+            report = run_and_record_paper_cycle(config, rerun=False, eod_only=True)
+            stop_auto_session(report.message)
+            st.rerun()
+        reason = auto_session_breaker(session, market_open=True, report=report)
+        if report.status != "HOLD" or reason:
+            record_paper_report(config, report)
+        if reason:
+            stop_auto_session(reason)
+            st.rerun()
+        if report.status in {"TRAILING_PROFIT_EXIT", "TAKE_PROFIT_EXIT"}:
+            st.success(f"{report.status} · {report.message}")
+    if report is None or report.status == "HOLD":
+        refresh_paper_connection(config, clock=clock)
     if st.session_state.get("paper_connection") != "verified":
         stop_auto_session("Could not verify the paper connection while refreshing telemetry.")
         st.rerun()
@@ -919,9 +968,9 @@ def position_lifecycle_guide() -> None:
             "A cash-funded buy caps the investment loss at its purchase cost.\n"
             "3. **Signal flip → Close the opposite shares first.** The app requests a close and waits "
             "for the broker to clear the position and order before a later cycle can enter the other side.\n"
-            "4. **Intraday exits.** Auto-Session checks long shares against an ATR stop and a target "
-            "1.5 times the stop distance from entry. See the stop, target, and share sizing in the Decision "
-            "& Authority Log. Prices can move past these levels before a cycle or fill.\n"
+            "4. **Intraday exits.** Auto-Session monitors the ATR loss stop and your take-profit target. "
+            "After a 0.5% observed gain, the floor rises to at least two cents above entry and follows "
+            "the observed peak. Prices can move past these levels before a tick or fill.\n"
             "5. **End-of-day or manual exit.** With Auto-Session active, the app checks for SPY and SH "
             "shares five minutes before the scheduled close, usually 3:55 PM ET. You can also click "
             "**Flatten Open Positions Now** during market hours. Conflicting pending orders can block "
@@ -931,7 +980,7 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -983,7 +1032,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         if last.status == "SUBMITTED":
             st.success(f"EXECUTED · {text} Fill status is in Recent Broker Orders.")
         elif last.status in ("EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED",
-                         "STALE_ORDER_CANCELED", "OPEN_ORDERS_CANCELED", "RISK_STOP_EXIT", "TAKE_PROFIT_EXIT"):
+                         "STALE_ORDER_CANCELED", "OPEN_ORDERS_CANCELED", "RISK_STOP_EXIT", "TAKE_PROFIT_EXIT", "TRAILING_PROFIT_EXIT"):
             st.success(f"{last.status} · {text}")
         elif last.status == "SUBMISSION_UNCONFIRMED":
             st.warning(f"SUBMISSION_UNCONFIRMED · {text}")

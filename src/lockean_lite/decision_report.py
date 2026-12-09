@@ -218,3 +218,5 @@ class BetaCycleReport:
     stop_price: str | None = None
     target_price: str | None = None
     regime: str | None = None
+    stop_floor: str | None = None
+    trailing_peak: str | None = None

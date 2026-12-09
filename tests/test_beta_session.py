@@ -811,7 +811,7 @@ def test_share_sizing_respects_principal_cash_quantity_and_volatility(beta, budg
 
 @pytest.mark.parametrize("symbol,current,expected", [
     ("SH", "37", "RISK_STOP_EXIT"),
-    ("SPY", "44.50", "TAKE_PROFIT_EXIT"),
+    ("SPY", "40.60", "TAKE_PROFIT_EXIT"),
     ("SH", "38", "HOLD"),
 ])
 def test_intraday_cycle_exits_owned_shares_at_atr_thresholds(beta, symbol, current, expected):
@@ -838,7 +838,7 @@ def test_intraday_cycle_exits_owned_shares_at_atr_thresholds(beta, symbol, curre
         trading.close_position.assert_not_called()
     else:
         assert (report.share_symbol, report.share_quantity) == (symbol, "1.125")
-        assert (report.stop_price, report.target_price) == ("37.0000", "44.5000")
+        assert (report.stop_price, report.target_price) == ("37.0000", "40.6000")
         assert report.authority_status == "AUTHORIZED"
         cycle.assert_not_called()
         if expected == "RISK_STOP_EXIT":
@@ -943,3 +943,38 @@ def test_auto_regime_advisor_gets_untrusted_news_but_cannot_reverse_route(beta, 
     assert "untrusted market-news data" in prompt
     assert "CPI report" in prompt
     trading.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("peak,pullback,trail,expected_floor", [
+    ("100.60", "100.02", "2.0", "100.0200"),
+    ("101.00", "100.596", "0.4", "100.5960"),
+    ("100.60", "99.99", "2.0", "100.0200"),
+])
+def test_profit_ratchet_triggers_exit_across_ticks(beta, peak, pullback, trail, expected_floor):
+    module, _, cycle, _ = beta
+    trading = configure_mock_share_positions(beta, ["SH"])
+    position = trading.get_all_positions.return_value[0]
+    position.avg_entry_price = "100"
+    position.current_price = peak
+    module.StockHistoricalDataClient.return_value.get_stock_bars.return_value = SimpleNamespace(data={})
+    state = {}
+    settings = config(trailing_stop_pct=Decimal(trail))
+
+    assert module.monitor_beta_share_exits(settings, state) is None
+    assert state["SH"].peak_price == Decimal(peak)
+    assert state["SH"].stop_floor == Decimal(expected_floor)
+    trading.close_position.assert_not_called()
+
+    position.current_price = pullback
+    report = module.monitor_beta_share_exits(settings, state)
+    assert report.status == "TRAILING_PROFIT_EXIT"
+    assert report.stop_floor == expected_floor
+    assert report.trailing_peak == f"{Decimal(peak):.4f}"
+    assert report.target_price == "101.5000"
+    trading.close_position.assert_called_once()
+    trading.submit_order.assert_not_called()
+    cycle.assert_not_called()
+
+    trading.get_all_positions.return_value = []
+    assert module.monitor_beta_share_exits(settings, state) is None
+    assert state == {}
