@@ -123,3 +123,31 @@ def test_gh_trims_both_github_token_aliases(harness, monkeypatch):
     env = run.call_args.kwargs["env"]
     assert env["GH_TOKEN"] == "sample-gh-token"
     assert env["GITHUB_TOKEN"] == "sample-github-token"
+
+def test_triage_uses_real_streamlit_paths_and_filters_guesses(harness, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    triage = harness["triage"]
+    scope = triage.__globals__
+    monkeypatch.setitem(scope, "issue", Mock(return_value={"title": "[Beta Feedback] Chart", "body": ""}))
+    monkeypatch.setitem(scope, "within_triage_budget", Mock(return_value=True))
+    model = Mock(return_value={
+        "category": "bug", "summary": "Equity chart breaks.", "priority": "medium",
+        "files": ["dashboard/app.py", "frontend/components/Chart.tsx", "dashboard/app.py"],
+    })
+    monkeypatch.setitem(scope, "complete", model)
+    monkeypatch.setitem(scope, "pages", Mock(return_value=[{"name": "bug"}]))
+    monkeypatch.setitem(scope, "api", Mock())
+    comment = Mock()
+    monkeypatch.setitem(scope, "comment", comment)
+
+    triage(36)
+
+    prompt, _, schema = model.call_args.args
+    expected = [
+        "dashboard/app.py", "src/lockean_lite/beta_session.py",
+        "src/lockean_lite/backtest_runner.py", "src/lockean_lite/data_loader.py",
+    ]
+    assert all(path in prompt and (ROOT / path).is_file() for path in expected)
+    assert schema["files"]["items"]["enum"] == expected
+    assert "**Likely files:** `dashboard/app.py`\n" in comment.call_args.args[1]
+    assert "Chart.tsx" not in comment.call_args.args[1]
