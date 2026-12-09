@@ -467,6 +467,9 @@ def sidebar_controls() -> BetaSessionConfig:
         )
         openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key", on_change=reset_cycle_scheduling)
         st.subheader("Risk Limits")
+        if not st.session_state.get("daily_loss_slider_v2"):
+            reset_cycle_scheduling()
+            st.session_state.daily_loss_slider_v2 = True
         position_cap = st.slider(
             "Position Cap", 1, 5, 5, on_change=reset_cycle_scheduling, help="Maximum managed option spreads.",
         )
@@ -475,7 +478,7 @@ def sidebar_controls() -> BetaSessionConfig:
             "Per-Proposal Max Loss", 25, 5000, 150, step=5, format="$%d", on_change=reset_cycle_scheduling,
             help="Caps the full cost of an SH entry. Option spreads retain their $150 ceiling.",
         )
-        daily_loss = st.slider("Daily Loss Halt", 50, 750, 750, step=25, format="$%d", on_change=reset_cycle_scheduling)
+        daily_loss = st.slider("Daily Loss Halt", 50, 10000, 750, step=50, format="$%d", on_change=reset_cycle_scheduling)
         require_trend = st.toggle(
             "Require Profit-First Trend Pre-Filter",
             value=False,

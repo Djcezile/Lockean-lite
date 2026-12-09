@@ -99,7 +99,10 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     app.text_input(key="paper_secret").set_value("tester-secret")
     control(app.slider, "Position Cap").set_value(2)
     control(app.slider, "Per-Proposal Max Loss").set_value(85)
-    control(app.slider, "Daily Loss Halt").set_value(350)
+    loss_slider = control(app.slider, "Daily Loss Halt")
+    assert loss_slider.value == 750
+    assert loss_slider.max == 10000
+    loss_slider.set_value(10000)
     trend_toggle = control(app.toggle, "Require Profit-First Trend Pre-Filter")
     assert trend_toggle.value is False
     trend_toggle.set_value(True)
@@ -120,7 +123,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert config.signal_mode == "baseline_rule"
     assert config.max_position_cap == 2
     assert config.maximum_allowed_loss == Decimal("85")
-    assert config.daily_loss_halt == Decimal("350")
+    assert config.daily_loss_halt == Decimal("10000")
     assert config.require_profit_first_trend is True
     assert os.environ["ALPACA_API_KEY"] == "shared-key"
     assert app.session_state["live_decisions"][-1][1].authority_status == "REJECTED"
