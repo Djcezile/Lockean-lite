@@ -185,7 +185,7 @@ def test_confirmed_stop_loss_halts_beta_before_inference(beta):
 def test_stop_loss_fill_seen_during_cycle_blocks_the_final_entry_check(beta):
     _, _, cycle, client = beta
     client.get_orders.side_effect = [
-        [],
+        [], [],
         [SimpleNamespace(
             id="filled-stop", client_order_id="lockean-sl-put-test",
             filled_qty="1", filled_at=NOW - timedelta(seconds=1),
@@ -202,7 +202,7 @@ def test_stop_loss_fill_seen_during_cycle_blocks_the_final_entry_check(beta):
 
     assert (report.status, report.reason) == ("HOLD", "session_stop_loss_limit_reached")
     assert report.message == "Session entry halted after confirmed stop-loss"
-    assert client.get_orders.call_count == 2
+    assert client.get_orders.call_count == 3
     client.submit_order.assert_not_called()
 
 
@@ -628,3 +628,126 @@ def test_manual_entry_click_does_not_trigger_automatic_eod_exit(beta):
     assert (report.status, report.reason) == ("HOLD", "end_of_day_entry_cutoff")
     cycle.assert_not_called()
     trading.close_position.assert_not_called()
+
+
+@pytest.mark.parametrize("symbol,status", [("SH", "new"), ("SPY", "accepted"), ("SH", "pending_new")])
+def test_beta_cancels_stale_entry_and_defers_reentry(beta, symbol, status):
+    from alpaca.trading.enums import QueryOrderStatus
+
+    _, _, cycle, trading = beta
+    order = SimpleNamespace(
+        id="stale", symbol=symbol, status=status, side="buy", type="limit",
+        filled_qty="0", submitted_at=NOW - timedelta(seconds=181),
+    )
+    trading.get_orders.side_effect = lambda *, filter: (
+        [order] if filter.status == QueryOrderStatus.OPEN else []
+    )
+    trading.get_all_positions.return_value = []
+
+    report = run(config())
+
+    assert report.status == "STALE_ORDER_CANCELED"
+    trading.cancel_order_by_id.assert_called_once_with("stale")
+    cycle.assert_not_called()
+    trading.submit_order.assert_not_called()
+
+
+def test_stale_cleanup_preserves_fresh_partial_and_protective_orders(beta):
+    from alpaca.trading.enums import QueryOrderStatus
+
+    _, _, cycle, trading = beta
+    entry = dict(symbol="SH", status="new", side="buy", type="limit",
+                 filled_qty="0", submitted_at=NOW - timedelta(seconds=181))
+    orders = [
+        SimpleNamespace(id=name, **(entry | fields))
+        for name, fields in [
+            ("fresh", {"submitted_at": NOW - timedelta(seconds=179)}),
+            ("partial", {"filled_qty": "0.5"}),
+            ("sell", {"side": "sell"}),
+            ("cover", {"position_intent": "buy_to_close"}),
+            ("unknown-age", {"submitted_at": None}),
+            ("other-symbol", {"symbol": "AAPL"}),
+            ("cancel-pending", {"status": "pending_cancel"}),
+        ]
+    ]
+    trading.get_orders.side_effect = lambda *, filter: (
+        orders if filter.status == QueryOrderStatus.OPEN else []
+    )
+    assert run(config()).reason == "agent_declined_trade"
+    trading.cancel_order_by_id.assert_not_called()
+    cycle.assert_called_once()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_manual_cancel_only_requests_unfilled_entry_cancellation(beta, timeout):
+    module, _, _, trading = beta
+    trading.get_all_positions.return_value = [SimpleNamespace(symbol="SPY", side="short")]
+    entry = dict(status="new", side="buy", type="limit", filled_qty="0", submitted_at=NOW)
+    trading.get_orders.return_value = [
+        SimpleNamespace(id="cover", symbol="SPY", **entry),
+        SimpleNamespace(id="pending-sell", symbol="SH", **(entry | {"side": "sell"})),
+        SimpleNamespace(id="possible-cover", symbol="SH", **entry),
+        SimpleNamespace(id="entry", symbol="SH", position_intent="buy_to_open", **entry),
+    ]
+    if timeout:
+        trading.cancel_order_by_id.side_effect = TimeoutError()
+    report = module.cancel_beta_open_orders(config())
+    assert report.status == ("SUBMISSION_UNCONFIRMED" if timeout else "OPEN_ORDERS_CANCELED")
+    trading.cancel_order_by_id.assert_called_once_with("entry")
+    trading.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("intent,filled_qty,should_cancel", [
+    ("sell_to_open", "0", True),
+    ("sell_to_close", "0", False),
+    ("sell_to_open", "1", False),
+])
+def test_manual_cancel_classifies_nested_spy_orders(beta, intent, filled_qty, should_cancel):
+    module, _, _, trading = beta
+    trading.get_orders.return_value = [SimpleNamespace(
+        id="spread", status="new", order_class="mleg", filled_qty="0",
+        legs=[
+            SimpleNamespace(symbol="SPY240105C00470000", position_intent="buy_to_open", filled_qty="0"),
+            SimpleNamespace(symbol="SPY240105C00480000", position_intent=intent, filled_qty=filled_qty),
+        ],
+    )]
+    report = module.cancel_beta_open_orders(config())
+    if should_cancel:
+        assert report.status == "OPEN_ORDERS_CANCELED"
+        trading.cancel_order_by_id.assert_called_once_with("spread")
+    else:
+        assert report.reason == "no_open_entry_orders"
+        trading.cancel_order_by_id.assert_not_called()
+
+
+@pytest.mark.parametrize("ask,cap,reason", [
+    ("34.20", "34.19", "max_loss_exceeds_limit"),
+    ("34.205", "35", "inverse_etf_quote_invalid"),
+])
+def test_sh_entry_does_not_chase_ask_past_authority_or_valid_tick(beta, ask, cap, reason):
+    module, _, _, trading = beta
+    trading.get_all_positions.return_value = []
+    trading.get_account.return_value = SimpleNamespace(
+        status="ACTIVE", currency="USD", cash="100", trading_blocked=False,
+    )
+    stock = Mock()
+    stock.get_stock_latest_quote.return_value = {"SH": SimpleNamespace(
+        symbol="SH", bid_price="34.18", ask_price=ask, timestamp=datetime.now(timezone.utc),
+    )}
+    report = module._run_inverse_etf_entry(
+        trading=trading, stock=stock, risk_limit=Decimal(cap), recheck_entry=Mock(), rationale="Bearish",
+    )
+    assert (report.status, report.reason) == ("HOLD", reason)
+    trading.submit_order.assert_not_called()
+
+
+def test_cancel_preserves_legacy_share_buy_if_open_orders_snapshot_is_full(beta):
+    module, _, _, trading = beta
+    trading.get_all_positions.return_value = []
+    trading.get_orders.return_value = [
+        *[SimpleNamespace(symbol="AAPL", side="buy") for _ in range(499)],
+        SimpleNamespace(id="unknown-entry", symbol="SH", status="new", side="buy",
+                        type="limit", filled_qty="0"),
+    ]
+    assert module.cancel_beta_open_orders(config()).reason == "no_open_entry_orders"
+    trading.cancel_order_by_id.assert_not_called()

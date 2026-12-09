@@ -4,7 +4,7 @@ import json
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal
 from functools import partial
 from itertools import combinations
 from threading import Lock
@@ -90,6 +90,7 @@ class BetaSessionConfig:
     require_profit_first_trend: bool = False
     allow_short: bool = True
     auto_flatten_eod: bool = True
+    stale_entry_cancel_seconds: int = 180
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -351,6 +352,111 @@ def flatten_beta_positions(config: BetaSessionConfig) -> BetaCycleReport:
         return _error_report(error)
 
 
+def _broker_field(record, name):
+    value = getattr(record, name, None)
+    return getattr(value, "value", value)
+
+
+def _unfilled_entry_order(order) -> bool:
+    legs = getattr(order, "legs", None) or ()
+    if (
+        _broker_field(order, "status") not in {"new", "accepted", "pending_new"}
+        or any(
+            getattr(item, "filled_qty", None) is None or Decimal(str(item.filled_qty)) != 0
+            for item in (order, *legs)
+        )
+    ):
+        return False
+    if legs:
+        return _broker_field(order, "order_class") == "mleg" and all(
+            _has_symbol(leg, "SPY") and getattr(leg, "symbol", None) != "SPY"
+            and _broker_field(leg, "position_intent") in {"buy_to_open", "sell_to_open"}
+            for leg in legs
+        )
+    symbol = getattr(order, "symbol", None)
+    intent = _broker_field(order, "position_intent")
+    return (
+        symbol in PAPER_SHARE_SYMBOLS
+        and _broker_field(order, "order_class") in {None, "", "simple"}
+        and _broker_field(order, "side") == "buy" and _broker_field(order, "type") == "limit"
+        and intent in {None, "", "buy_to_open"}
+    )
+
+
+def _cancel_paper_entries(trading, *, stale_before: datetime | None = None) -> BetaCycleReport | None:
+    orders = trading.get_orders(filter=GetOrdersRequest(
+        status=QueryOrderStatus.OPEN, limit=500, nested=True,
+    ))
+    candidates = []
+    for order in orders:
+        submitted_at = getattr(order, "submitted_at", None)
+        if stale_before is not None and (
+            not isinstance(submitted_at, datetime) or submitted_at.utcoffset() is None
+            or submitted_at > stale_before
+        ):
+            continue
+        if getattr(order, "id", None) and _unfilled_entry_order(order):
+            candidates.append(order)
+    potential_cover_symbols = set()
+    if any(getattr(order, "symbol", None) in PAPER_SHARE_SYMBOLS for order in candidates):
+        # An untagged share buy could cover an existing short or a pending sell.
+        # Read orders before positions so a sell filling between reads is still visible.
+        potential_cover_symbols = {
+            order.symbol for order in orders
+            if getattr(order, "symbol", None) in PAPER_SHARE_SYMBOLS
+            and _broker_field(order, "side") != "buy"
+        }
+        potential_cover_symbols.update(
+            position.symbol for position in trading.get_all_positions()
+            if position.symbol in PAPER_SHARE_SYMBOLS and _broker_field(position, "side") != "long"
+        )
+    requested = []
+    for order in candidates:
+        order_id = order.id
+        if (
+            str(order_id) in requested
+            or (
+                getattr(order, "symbol", None) in PAPER_SHARE_SYMBOLS
+                and _broker_field(order, "position_intent") != "buy_to_open"
+                and (len(orders) >= 500 or order.symbol in potential_cover_symbols)
+            )
+        ):
+            continue
+        try:
+            trading.cancel_order_by_id(order_id)
+        except Exception:
+            return BetaCycleReport(
+                "SUBMISSION_UNCONFIRMED", "paper_cancel_unconfirmed",
+                f"Alpaca did not confirm a cancellation request. Previously accepted requests: "
+                f"{len(requested)}. Check paper orders for cancellations or fills before continuing.",
+                ", ".join(requested) or None,
+            )
+        requested.append(str(order_id))
+    if not requested:
+        return None
+    return BetaCycleReport(
+        "STALE_ORDER_CANCELED" if stale_before is not None else "OPEN_ORDERS_CANCELED",
+        "paper_entry_cancellation_requested",
+        f"Alpaca accepted cancellation requests for {len(requested)} unfilled paper entry order(s). "
+        "Check Recent Broker Orders to confirm cancellation or see any fills.",
+        ", ".join(requested),
+    )
+
+
+def cancel_beta_open_orders(config: BetaSessionConfig) -> BetaCycleReport:
+    """Request cancellation of unfilled SPY and SH entries on Alpaca Paper."""
+    if not config.alpaca_key.strip() or not config.alpaca_secret.strip():
+        return _hold("missing_alpaca_credentials")
+    try:
+        with ExitStack() as resources:
+            trading = _open_locked_paper_client(config, resources)
+            return _cancel_paper_entries(trading) or _hold(
+                "no_open_entry_orders", "There are no eligible unfilled SPY or SH entry orders to cancel.",
+            )
+    except Exception as error:
+        return _error_report(error)
+
+
 def _run_inverse_etf_entry(*, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str):
     exit_report = _flatten_shares(trading, symbols=("SPY",), action="SIGNAL_FLIP_EXIT")
     if exit_report.reason != "no_shares_to_flatten":
@@ -370,7 +476,11 @@ def _run_inverse_etf_entry(*, trading, stock, risk_limit: Decimal, recheck_entry
     )
     if not quote.ask.is_finite() or quote.ask <= 0:
         return _hold("inverse_etf_quote_invalid")
-    price = quote.ask.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    # Use the current executable ask. Flooring a sub-cent ask would rest below it,
+    # while rounding up would exceed the evidenced quote accepted by Authority.
+    price = quote.ask.quantize(Decimal("0.01"))
+    if price != quote.ask:
+        return _hold("inverse_etf_quote_invalid")
     proposal = TradeProposal(str(uuid4()), INVERSE_ETF_SYMBOL, INVERSE_ETF_STRATEGY, 1, net_debit=price)
     signing_key = uuid4().bytes
     authority = LockeanAuthority(risk_limit, signing_key, allow_beta_inverse_etf=True)
@@ -496,6 +606,8 @@ def run_single_beta_cycle(
         or not 0 < proposal_limit <= Decimal("150")
     ):
         return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $150 or less.")
+    if type(config.stale_entry_cancel_seconds) is not int or config.stale_entry_cancel_seconds <= 0:
+        return _hold("invalid_stale_entry_timeout", "The stale entry cutoff must be a positive number of seconds.")
     if any(value is not None and type(value) is not date for value in (completed_through, expiration)):
         return _hold("invalid_dates", "Enter valid completed-session and expiration dates.")
 
@@ -510,10 +622,17 @@ def run_single_beta_cycle(
             market, clock_time = _market_entry_check(trading)
             if clock_time is None:
                 return _hold(market.reason)
-            if strategy is None and not has_openai:
-                return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
             if _session_stop_loss_halted(trading, clock_time):
                 return _hold(STOP_LOSS_HALT_REASON)
+            cancellation = _cancel_paper_entries(
+                trading, stale_before=clock_time.astimezone(timezone.utc) - timedelta(
+                    seconds=config.stale_entry_cancel_seconds,
+                ),
+            )
+            if cancellation is not None:
+                return cancellation
+            if strategy is None and not has_openai:
+                return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
 
             today = clock_time.date()
             calendar = trading.get_calendar(GetCalendarRequest(

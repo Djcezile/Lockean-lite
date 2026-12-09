@@ -568,7 +568,8 @@ def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> N
     st.session_state.live_decisions = (*records[-19:], (datetime.now(NEW_YORK), report))
     if report.status == "SUBMISSION_UNCONFIRMED":
         st.session_state.paper_reconciliation_required = True
-    if report.status in ("SUBMITTED", "EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED"):
+    if report.status in ("SUBMITTED", "EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED",
+                         "STALE_ORDER_CANCELED", "OPEN_ORDERS_CANCELED"):
         refresh_paper_connection(config)
 
 
@@ -855,7 +856,7 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -873,7 +874,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         "Runs one complete autonomous loop: Live SPY Market Data → Signal Proposal → "
         "Lockean Authority & Risk Check → Alpaca Paper Order Submission (if approved)."
     )
-    execute, flatten = st.columns(2)
+    execute, flatten, cancel = st.columns(3)
     if execute.button("Execute 1 Automated SPY Cycle (Paper)", type="primary", disabled=cycle_disabled):
         run_and_record_paper_cycle(config)
     if flatten.button(
@@ -886,6 +887,17 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         record_paper_report(config, report)
         st.rerun()
 
+    if cancel.button(
+        "Cancel Open Orders",
+        help="Requests cancellation of unfilled SPY and SH paper entries. Exit orders are left in place.",
+        disabled=not connected or st.session_state.get("paper_reconciliation_required", False),
+    ):
+        reset_cycle_scheduling()
+        with st.spinner("Requesting paper order cancellations…"):
+            report = beta_session.cancel_beta_open_orders(config)
+        record_paper_report(config, report)
+        st.rerun()
+
     position_lifecycle_guide()
     render_auto_session(config, blocked=blocked)
     blocked = blocked or st.session_state.get("active_auto_session") is not None
@@ -895,7 +907,8 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         text = f"{last.message} ({last.reason})"
         if last.status == "SUBMITTED":
             st.success(f"EXECUTED · {text} Fill status is in Recent Broker Orders.")
-        elif last.status in ("EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED"):
+        elif last.status in ("EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED",
+                         "STALE_ORDER_CANCELED", "OPEN_ORDERS_CANCELED"):
             st.success(f"{last.status} · {text}")
         elif last.status == "SUBMISSION_UNCONFIRMED":
             st.warning(f"SUBMISSION_UNCONFIRMED · {text}")

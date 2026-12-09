@@ -366,3 +366,20 @@ def test_auto_session_runs_eod_close_before_next_scheduled_cycle(monkeypatch):
     assert cycle.call_args.kwargs == {"eod_only": True}
     assert "active_auto_session" not in app.session_state
     assert app.session_state["live_decisions"][-1][1].status == "EOD_FLATTENED"
+
+
+def test_cancel_open_orders_button_records_result(monkeypatch):
+    cancel = Mock(return_value=BetaCycleReport(
+        "OPEN_ORDERS_CANCELED", "paper_entry_cancellation_requested", "Cancellation requested.",
+    ))
+    monkeypatch.setattr("lockean_lite.beta_session.cancel_beta_open_orders", cancel)
+    monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock())
+    app = AppTest.from_file(str(APP)).run()
+    assert control(app.button, "Cancel Open Orders").disabled
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.button, "Cancel Open Orders").click().run()
+
+    assert not app.exception
+    cancel.assert_called_once()
+    assert app.session_state["live_decisions"][-1][1].status == "OPEN_ORDERS_CANCELED"
