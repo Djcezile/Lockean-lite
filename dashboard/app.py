@@ -351,7 +351,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
             tile(
                 "Position Cap",
                 f"{config.max_position_cap} spreads",
-                "New entries halt at the cap",
+                f"Up to {getattr(config, 'share_position_cap', 250)} SH shares",
                 BLUE,
             ),
             unsafe_allow_html=True,
@@ -467,8 +467,14 @@ def sidebar_controls() -> BetaSessionConfig:
         )
         openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key", on_change=reset_cycle_scheduling)
         st.subheader("Risk Limits")
-        position_cap = st.slider("Position Cap", 1, 5, 5, on_change=reset_cycle_scheduling)
-        proposal_loss = st.slider("Per-Proposal Max Loss", 25, 150, 150, step=5, format="$%d", on_change=reset_cycle_scheduling)
+        position_cap = st.slider(
+            "Position Cap", 1, 5, 5, on_change=reset_cycle_scheduling, help="Maximum managed option spreads.",
+        )
+        share_cap = st.slider("SH Share Position Cap", 1, 1000, 250, on_change=reset_cycle_scheduling)
+        proposal_loss = st.slider(
+            "Per-Proposal Max Loss", 25, 5000, 150, step=5, format="$%d", on_change=reset_cycle_scheduling,
+            help="Caps the full cost of an SH entry. Option spreads retain their $150 ceiling.",
+        )
         daily_loss = st.slider("Daily Loss Halt", 50, 750, 750, step=25, format="$%d", on_change=reset_cycle_scheduling)
         require_trend = st.toggle(
             "Require Profit-First Trend Pre-Filter",
@@ -495,6 +501,8 @@ def sidebar_controls() -> BetaSessionConfig:
             maximum_allowed_loss=Decimal(proposal_loss),
             daily_loss_halt=Decimal(daily_loss),
         )
+        if hasattr(config, "share_position_cap"):
+            config = replace(config, share_position_cap=share_cap)
         if hasattr(config, "auto_flatten_eod"):
             config = replace(config, auto_flatten_eod=auto_flatten)
         if hasattr(config, "allow_short"):
@@ -564,7 +572,12 @@ def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True,
         st.text("3. Verifying Lockean Authority & risk caps")
         st.text("4. Routing to Alpaca Paper Execution Gateway")
         try:
-            report = run_single_beta_cycle(config, eod_only=True) if eod_only else run_single_beta_cycle(config)
+            if eod_only:
+                report = run_single_beta_cycle(config, eod_only=True)
+            elif not rerun:
+                report = run_single_beta_cycle(config, monitor_share_exits=True)
+            else:
+                report = run_single_beta_cycle(config)
         except Exception:
             report = BetaCycleReport(
                 "SUBMISSION_UNCONFIRMED", "cycle_interrupted",
@@ -732,7 +745,10 @@ def auto_session_breaker(
     if report is not None:
         if report.status == "SUBMISSION_UNCONFIRMED":
             return "Submission unconfirmed. Review paper orders before continuing."
+        if report.status == "RISK_STOP_EXIT":
+            return "Paper share risk-stop order submitted. Check broker orders for fills."
         alerts = {
+            "beta_share_stop_entry_halt": "Session entry halted after a paper share stop.",
             "session_stop_loss_limit_reached": "Session entry halted after confirmed stop-loss.",
             "daily_loss_limit_reached": "Daily loss halt reached.",
             "market_closed": "Alpaca reports the market is closed.",
@@ -863,7 +879,10 @@ def position_lifecycle_guide() -> None:
             "A cash-funded buy caps the investment loss at its purchase cost.\n"
             "3. **Signal flip → Close the opposite shares first.** The app requests a close and waits "
             "for the broker to clear the position and order before a later cycle can enter the other side.\n"
-            "4. **End-of-day or manual exit.** With Auto-Session active, the app checks for SPY and SH "
+            "4. **Intraday exits.** Auto-Session checks long shares against an ATR stop and a target "
+            "1.5 times the stop distance from entry. See the stop, target, and share sizing in the Decision "
+            "& Authority Log. Prices can move past these levels before a cycle or fill.\n"
+            "5. **End-of-day or manual exit.** With Auto-Session active, the app checks for SPY and SH "
             "shares five minutes before the scheduled close, usually 3:55 PM ET. You can also click "
             "**Flatten Open Positions Now** during market hours. Conflicting pending orders can block "
             "a close. Check Recent Broker Orders for fills before assuming you’re flat."
@@ -872,7 +891,7 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -924,7 +943,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         if last.status == "SUBMITTED":
             st.success(f"EXECUTED · {text} Fill status is in Recent Broker Orders.")
         elif last.status in ("EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED",
-                         "STALE_ORDER_CANCELED", "OPEN_ORDERS_CANCELED"):
+                         "STALE_ORDER_CANCELED", "OPEN_ORDERS_CANCELED", "RISK_STOP_EXIT", "TAKE_PROFIT_EXIT"):
             st.success(f"{last.status} · {text}")
         elif last.status == "SUBMISSION_UNCONFIRMED":
             st.warning(f"SUBMISSION_UNCONFIRMED · {text}")

@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 from alpaca.trading.enums import QueryOrderStatus
 from alpaca.trading.requests import GetOrdersRequest
 
+from lockean_lite.trade_proposal import PAPER_SHARE_STOP_PREFIX
+
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _STOP_LOSS_PREFIX = "lockean-sl-"
@@ -88,6 +90,7 @@ def read_session_loss_loop_state(
     now: datetime,
     direction_cooldown_seconds: int = 3600,
     maximum_stop_loss_fills: int = 2,
+    include_beta_share_stops: bool = False,
 ) -> SessionLossLoopState:
     if direction_cooldown_seconds < 0:
         raise ValueError(
@@ -100,7 +103,7 @@ def read_session_loss_loop_state(
     session_start, session_end = _session_bounds(normalized_now)
     orders = trading_client.get_orders(
         filter=GetOrdersRequest(
-            status=QueryOrderStatus.CLOSED,
+            status=QueryOrderStatus.ALL if include_beta_share_stops else QueryOrderStatus.CLOSED,
             after=session_start,
             until=normalized_now,
             limit=500,
@@ -108,6 +111,8 @@ def read_session_loss_loop_state(
         )
     )
 
+    if include_beta_share_stops and len(orders) >= 500:
+        raise ValueError("stop_loss_order_snapshot_incomplete")
     fills: list[tuple[datetime, str, int]] = []
     seen_order_ids: set[str] = set()
 
@@ -115,9 +120,23 @@ def read_session_loss_loop_state(
         client_order_id = str(
             getattr(order, "client_order_id", "") or ""
         )
+        if include_beta_share_stops and client_order_id.startswith(PAPER_SHARE_STOP_PREFIX):
+            status = getattr(order, "status", None)
+            status = getattr(status, "value", status)
+            filled = Decimal(str(getattr(order, "filled_qty", 0) or 0))
+            # Pending exits also block entry, including for another browser session.
+            if filled > 0 or status not in {"canceled", "expired", "rejected"}:
+                return SessionLossLoopState(
+                    int(filled > 0), 0, None, None, True, "beta_share_stop_entry_halt",
+                )
+            continue
         direction = _tagged_stop_direction(client_order_id)
         if direction is None:
             continue
+        if include_beta_share_stops:
+            status = getattr(order, "status", None)
+            if getattr(status, "value", status) == "partially_filled":
+                continue
 
         filled_quantity = Decimal(
             str(getattr(order, "filled_qty", 0) or 0)

@@ -225,7 +225,7 @@ def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
     legacy_config = make_dataclass("LegacyBetaSessionConfig", [
         (item.name, item.type, field(default=item.default))
         for item in fields(BetaSessionConfig)
-        if item.name != "signal_mode"
+        if item.name not in {"signal_mode", "share_position_cap"}
     ])
     cycle = Mock()
     monkeypatch.setattr("lockean_lite.beta_session.BetaSessionConfig", legacy_config)
@@ -240,6 +240,8 @@ def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
 
 @pytest.mark.parametrize(("reason", "status", "message", "count"), [
     ("market_closed", "HOLD", "market is closed", 1),
+    ("paper_share_close_submitted", "RISK_STOP_EXIT", "risk-stop order submitted", 1),
+    ("beta_share_stop_entry_halt", "HOLD", "after a paper share stop", 1),
     ("daily_loss_limit_reached", "HOLD", "Daily loss halt", 1),
     ("session_stop_loss_limit_reached", "HOLD", "confirmed stop-loss", 1),
     ("paper_submission_unconfirmed", "SUBMISSION_UNCONFIRMED", "Submission unconfirmed", 1),
@@ -435,7 +437,8 @@ def test_paper_action_refreshes_telemetry_even_on_hold(monkeypatch, paper_teleme
 def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeypatch, paper_telemetry_broker):
     client = paper_telemetry_broker
 
-    def decide(config):
+    def decide(config, *, monitor_share_exits):
+        assert monitor_share_exits
         client.get_account.return_value.equity = "100210"
         return BetaCycleReport("HOLD", "test_hold", "No entry.")
 

@@ -210,3 +210,9 @@ class BetaCycleReport:
     authority_status: str = "NOT_REACHED"
     ai_decision: str | None = None
     ai_rationale: str | None = None
+    share_symbol: str | None = None
+    share_quantity: str | None = None
+    worst_case_principal: str | None = None
+    stop_distance_per_share: str | None = None
+    stop_price: str | None = None
+    target_price: str | None = None

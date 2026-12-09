@@ -13,7 +13,8 @@ from zoneinfo import ZoneInfo
 
 from alpaca.data.historical import OptionHistoricalDataClient, StockHistoricalDataClient
 from alpaca.data.enums import DataFeed
-from alpaca.data.requests import StockLatestQuoteRequest
+from alpaca.data.requests import StockBarsRequest, StockLatestQuoteRequest
+from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.enums import QueryOrderStatus
 from alpaca.trading.requests import GetCalendarRequest, GetOrdersRequest
 from openai import APITimeoutError
@@ -25,7 +26,7 @@ from lockean_lite.alpaca_option_quote_adapter import read_spy_directional_candid
 from lockean_lite.automation.session_plan import following_friday
 from lockean_lite.autonomous_session import DEFAULT_EOD_ENTRY_CUTOFF_MINUTES
 from lockean_lite.backtest_runner import (
-    StrategyConfig, resolve_strategy, strategy_context, strategy_signal,
+    StrategyConfig, atr_stop_distance, resolve_strategy, strategy_context, strategy_signal,
 )
 from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.evidence_ingestion import read_spy_daily_evidence
@@ -33,6 +34,7 @@ from lockean_lite.execution_gateway import PaperExecutionGateway, PaperSubmissio
 from lockean_lite.lockean_authority import (
     InverseEtfQuote, LockeanAuthority, PaperCashAccount, PaperShareHolding,
 )
+from lockean_lite.market_evidence import MarketBar
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 from lockean_lite.portfolio_gate import PortfolioEntryDecision, evaluate_portfolio_entry
@@ -45,7 +47,8 @@ from lockean_lite.production_runtime import (
 from lockean_lite.risk_calculation import calculate_bull_call_spread_maximum_loss
 from lockean_lite.session_loss_loop_policy import read_session_loss_loop_state
 from lockean_lite.trade_proposal import (
-    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_SYMBOLS, TradeProposal,
+    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP,
+    PAPER_SHARE_SYMBOLS, TradeProposal,
 )
 from lockean_lite.vix_history_source import ResilientVixHistorySource, fetch_official_vix_history
 
@@ -58,6 +61,7 @@ _ACCOUNT_LOCKS = tuple(Lock() for _ in range(64))
 _HOLD_MESSAGES = {
     "portfolio_spread_limit_reached": "The account has reached its open or pending position cap.",
     STOP_LOSS_HALT_REASON: "Session entry halted after confirmed stop-loss",
+    "beta_share_stop_entry_halt": "Session entry halted after a paper share stop. Check broker orders for fills.",
     "daily_loss_limit_reached": "The account has reached its daily loss halt.",
     "short_selling_disabled": "Short selling is disabled for the selected strategy.",
     "inverse_etf_exposure_conflict": "An open SPY or SH position or order conflicts with the inverse ETF entry.",
@@ -91,6 +95,7 @@ class BetaSessionConfig:
     allow_short: bool = True
     auto_flatten_eod: bool = True
     stale_entry_cancel_seconds: int = 180
+    share_position_cap: int = 250
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -116,11 +121,15 @@ def _market_entry_check(client) -> tuple[PortfolioEntryDecision, datetime | None
     return PortfolioEntryDecision(True, "market_open"), clock.timestamp.astimezone(NEW_YORK)
 
 
-def _session_stop_loss_halted(trading_client, now: datetime) -> bool:
+def _session_stop_loss_reason(trading_client, now: datetime) -> str | None:
     state = read_session_loss_loop_state(
-        trading_client=trading_client, now=now, maximum_stop_loss_fills=1,
+        trading_client=trading_client, now=now, maximum_stop_loss_fills=1, include_beta_share_stops=True,
     )
-    return state.halt_all_entries or state.confirmed_stop_loss_fills > 0
+    if state.halt_all_entries or state.confirmed_stop_loss_fills > 0:
+        if getattr(state, "reason", None) == "beta_share_stop_entry_halt":
+            return "beta_share_stop_entry_halt"
+        return STOP_LOSS_HALT_REASON
+    return None
 
 
 def _hold(reason: str, message: str | None = None) -> BetaCycleReport:
@@ -270,10 +279,13 @@ def _read_share_holding(trading, symbol: str):
     return PaperShareHolding(symbol, quantity), "share_close_inventory_verified"
 
 
-def _submit_share_close(trading, holding: PaperShareHolding, *, eod_only: bool) -> BetaCycleReport:
+def _submit_share_close(
+    trading, holding: PaperShareHolding, *, eod_only: bool, risk_stop: bool = False,
+) -> BetaCycleReport:
     signing_key = uuid4().bytes
     proposal = TradeProposal(
-        str(uuid4()), holding.symbol, PAPER_SHARE_CLOSE, 0, close_quantity=holding.quantity,
+        str(uuid4()), holding.symbol, PAPER_SHARE_RISK_STOP if risk_stop else PAPER_SHARE_CLOSE,
+        0, close_quantity=holding.quantity,
     )
     authority = LockeanAuthority(authorization_signing_key=signing_key, allow_beta_share_close=True)
     decision = authority.evaluate(
@@ -457,7 +469,78 @@ def cancel_beta_open_orders(config: BetaSessionConfig) -> BetaCycleReport:
         return _error_report(error)
 
 
-def _run_inverse_etf_entry(*, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str):
+def _share_stop_distance(stock, symbol: str, price: Decimal, as_of: datetime) -> Decimal:
+    # Daily ATR uses completed sessions only. Exclude today's partial daily bar.
+    local_today = as_of.astimezone(NEW_YORK).replace(hour=0, minute=0, second=0, microsecond=0)
+    response = stock.get_stock_bars(StockBarsRequest(
+        symbol_or_symbols=symbol, timeframe=TimeFrame.Day, feed=DataFeed.IEX,
+        start=local_today - timedelta(days=40), end=local_today,
+    ))
+    bars = {}
+    for raw in response.data.get(symbol, ()):
+        timestamp = raw.timestamp
+        if timestamp.utcoffset() is None:
+            raise ValueError("invalid_share_bar_timestamp")
+        session = timestamp.astimezone(NEW_YORK).date()
+        if session >= local_today.date():
+            continue
+        high, low, close = (Decimal(str(value)) for value in (raw.high, raw.low, raw.close))
+        if not all(value.is_finite() for value in (high, low, close)) or not 0 < low <= close <= high:
+            raise ValueError("invalid_share_bar_prices")
+        bars[session] = MarketBar(timestamp, close, high, low, close, 0)
+    return atr_stop_distance(tuple(bars[day] for day in sorted(bars)), price)
+
+
+def _share_order_size(price: Decimal, distance: Decimal, budget: Decimal, cash: Decimal, cap: int) -> int:
+    volatility_scale = min(Decimal(1), price * Decimal("0.02") / distance)
+    return int(min(cap, budget * volatility_scale // price, cash * Decimal("0.95") // price))
+
+
+def _share_report_fields(symbol: str, quantity: Decimal, price: Decimal, distance: Decimal) -> dict:
+    return {
+        "share_symbol": symbol,
+        "share_quantity": format(quantity, "f"),
+        "stop_distance_per_share": f"{distance:.4f}",
+        "stop_price": f"{max(Decimal(0), price - distance):.4f}",
+        "target_price": f"{price + Decimal('1.5') * distance:.4f}",
+    }
+
+
+def _monitor_share_exits(trading, stock, as_of: datetime) -> BetaCycleReport | None:
+    for position in trading.get_all_positions():
+        if position.symbol not in PAPER_SHARE_SYMBOLS or _broker_field(position, "side") != "long":
+            continue
+        entry = Decimal(str(position.avg_entry_price))
+        current = Decimal(str(position.current_price))
+        if not entry.is_finite() or not current.is_finite() or entry <= 0 or current <= 0:
+            return _hold("share_exit_price_unavailable")
+        distance = _share_stop_distance(stock, position.symbol, entry, as_of)
+        if current <= entry - distance:
+            action = "RISK_STOP_EXIT"
+        elif current >= entry + Decimal("1.5") * distance:
+            action = "TAKE_PROFIT_EXIT"
+        else:
+            continue
+        holding, reason = _read_share_holding(trading, position.symbol)
+        if holding is None:
+            return _hold(reason)
+        if holding.quantity != Decimal(str(position.qty)):
+            return _hold("share_close_inventory_unavailable")
+        report = _submit_share_close(trading, holding, eod_only=False, risk_stop=action == "RISK_STOP_EXIT")
+        fields = _share_report_fields(holding.symbol, holding.quantity, entry, distance)
+        if report.status == "SUBMITTED":
+            report = replace(
+                report, status=action, reason="paper_share_close_submitted",
+                message=f"Alpaca accepted a close order for {holding.symbol}. Check Recent Broker Orders for fills.",
+            )
+        return replace(report, **fields)
+    return None
+
+
+def _run_inverse_etf_entry(
+    *, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str,
+    as_of: datetime | None = None, share_cap: int = 250,
+):
     exit_report = _flatten_shares(trading, symbols=("SPY",), action="SIGNAL_FLIP_EXIT")
     if exit_report.reason != "no_shares_to_flatten":
         return exit_report
@@ -481,13 +564,28 @@ def _run_inverse_etf_entry(*, trading, stock, risk_limit: Decimal, recheck_entry
     price = quote.ask.quantize(Decimal("0.01"))
     if price != quote.ask:
         return _hold("inverse_etf_quote_invalid")
-    proposal = TradeProposal(str(uuid4()), INVERSE_ETF_SYMBOL, INVERSE_ETF_STRATEGY, 1, net_debit=price)
+    if risk_limit < price:
+        return _hold("max_loss_exceeds_limit")
+    account = _cash_snapshot(trading.get_account())
+    if not account.cash.is_finite() or account.cash <= 0:
+        return _hold("inverse_etf_insufficient_cash")
+    distance = _share_stop_distance(stock, INVERSE_ETF_SYMBOL, price, as_of or quote.timestamp)
+    quantity = _share_order_size(price, distance, risk_limit, account.cash, share_cap)
+    if quantity < 1:
+        reason = "inverse_etf_insufficient_cash" if account.cash * Decimal("0.95") < price else "atr_size_below_one"
+        return _hold(reason)
+    principal = quantity * price
+    proposal = TradeProposal(str(uuid4()), INVERSE_ETF_SYMBOL, INVERSE_ETF_STRATEGY, quantity, net_debit=price)
     signing_key = uuid4().bytes
     authority = LockeanAuthority(risk_limit, signing_key, allow_beta_inverse_etf=True)
     decision = authority.evaluate(
-        proposal, account_snapshot=_cash_snapshot(trading.get_account()), inverse_etf_quote=quote,
+        proposal, account_snapshot=account, inverse_etf_quote=quote,
     )
-    fields = dict(authority_status=decision.status, ai_decision="TRADE", ai_rationale=rationale)
+    fields = dict(
+        authority_status=decision.status, ai_decision="TRADE", ai_rationale=rationale,
+        worst_case_principal=f"{principal:.2f}",
+        **_share_report_fields(INVERSE_ETF_SYMBOL, Decimal(quantity), price, distance),
+    )
     if decision.authorization_receipt is None:
         return replace(_hold(decision.reason), **fields)
 
@@ -498,7 +596,7 @@ def _run_inverse_etf_entry(*, trading, stock, risk_limit: Decimal, recheck_entry
         account = _cash_snapshot(trading.get_account())
         if account.status != "ACTIVE" or account.trading_blocked:
             return PortfolioEntryDecision(False, "account_trading_blocked")
-        if account.currency != "USD" or not account.cash.is_finite() or account.cash < price:
+        if account.currency != "USD" or not account.cash.is_finite() or account.cash * Decimal("0.95") < principal:
             return PortfolioEntryDecision(False, "inverse_etf_insufficient_cash")
         gate = recheck_entry()
         if gate.allowed and not quote.fresh_at(datetime.now(timezone.utc)):
@@ -512,7 +610,7 @@ def _run_inverse_etf_entry(*, trading, stock, risk_limit: Decimal, recheck_entry
         return replace(_hold(result.reason), **fields)
     order_id = result.execution_proof.broker_order_id if result.execution_proof else None
     return BetaCycleReport(
-        "SUBMITTED", result.reason, "Alpaca accepted a paper limit order to buy one SH share.",
+        "SUBMITTED", result.reason, f"Alpaca accepted a paper limit order to buy {quantity} SH share(s).",
         order_id, **fields,
     )
 
@@ -576,7 +674,7 @@ def _baseline_recommendation(
 
 def run_single_beta_cycle(
     config: BetaSessionConfig, *, completed_through: date | None = None,
-    expiration: date | None = None, eod_only: bool = False,
+    expiration: date | None = None, eod_only: bool = False, monitor_share_exits: bool = False,
 ) -> BetaCycleReport:
     """Evaluate one SPY paper entry using explicit credentials and no scheduler."""
     if not all(isinstance(value, str) and value.strip() for value in (
@@ -596,16 +694,19 @@ def run_single_beta_cycle(
         daily_loss = Decimal(str(config.daily_loss_halt))
         proposal_limit = Decimal(str(config.maximum_allowed_loss))
     except ArithmeticError:
-        return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $150 or less.")
+        return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $5,000 or less.")
     if (
         type(config.max_position_cap) is not int
         or config.max_position_cap <= 0
         or not daily_loss.is_finite()
         or daily_loss <= 0
         or not proposal_limit.is_finite()
-        or not 0 < proposal_limit <= Decimal("150")
+        or not 0 < proposal_limit <= Decimal("5000")
+        or type(config.share_position_cap) is not int
+        or not 1 <= config.share_position_cap <= 1000
     ):
-        return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $150 or less.")
+        return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $5,000 or less.")
+    option_limit = min(proposal_limit, Decimal("150"))
     if type(config.stale_entry_cancel_seconds) is not int or config.stale_entry_cancel_seconds <= 0:
         return _hold("invalid_stale_entry_timeout", "The stale entry cutoff must be a positive number of seconds.")
     if any(value is not None and type(value) is not date for value in (completed_through, expiration)):
@@ -622,8 +723,17 @@ def run_single_beta_cycle(
             market, clock_time = _market_entry_check(trading)
             if clock_time is None:
                 return _hold(market.reason)
-            if _session_stop_loss_halted(trading, clock_time):
-                return _hold(STOP_LOSS_HALT_REASON)
+            stock = None
+            if monitor_share_exits:
+                stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
+                resources.callback(_close_client, stock._session.close)
+                configure_beta_alpaca_timeouts(stock)
+                exit_report = _monitor_share_exits(trading, stock, clock_time)
+                if exit_report is not None:
+                    return exit_report
+            stop_reason = _session_stop_loss_reason(trading, clock_time)
+            if stop_reason:
+                return _hold(stop_reason)
             cancellation = _cancel_paper_entries(
                 trading, stale_before=clock_time.astimezone(timezone.utc) - timedelta(
                     seconds=config.stale_entry_cancel_seconds,
@@ -666,17 +776,19 @@ def run_single_beta_cycle(
                     return market
                 if latest_time.date() != today:
                     return PortfolioEntryDecision(False, "completed_session_mismatch")
-                if _session_stop_loss_halted(trading, latest_time):
-                    return PortfolioEntryDecision(False, STOP_LOSS_HALT_REASON)
+                stop_reason = _session_stop_loss_reason(trading, latest_time)
+                if stop_reason:
+                    return PortfolioEntryDecision(False, stop_reason)
                 return risk
 
             gate = portfolio_check()
             if not gate.allowed:
                 return _hold(gate.reason)
 
-            stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
-            resources.callback(_close_client, stock._session.close)
-            configure_beta_alpaca_timeouts(stock)
+            if stock is None:
+                stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
+                resources.callback(_close_client, stock._session.close)
+                configure_beta_alpaca_timeouts(stock)
             options = OptionHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
             resources.callback(_close_client, options._session.close)
             configure_beta_alpaca_timeouts(options)
@@ -700,7 +812,7 @@ def run_single_beta_cycle(
                     return _baseline_recommendation(
                         trading=trading, stock=stock, options=options,
                         completed_through=completed_through, expiration=expiration,
-                        maximum_allowed_loss=proposal_limit, strategy=strategy,
+                        maximum_allowed_loss=option_limit, strategy=strategy,
                         ai_advisor=advise if ai_model is not None else None,
                         allow_short=allow_short,
                     )
@@ -719,7 +831,7 @@ def run_single_beta_cycle(
                 result = run_live_production_autonomous_cycle(
                     completed_through=completed_through,
                     expiration=expiration,
-                    maximum_allowed_loss=proposal_limit,
+                    maximum_allowed_loss=option_limit,
                     authorization_signing_key=uuid4().bytes,
                     agent_activity_mode="profit_first",
                     require_profit_first_trend=config.require_profit_first_trend,
@@ -735,6 +847,7 @@ def run_single_beta_cycle(
                 return _run_inverse_etf_entry(
                     trading=trading, stock=stock, risk_limit=proposal_limit,
                     recheck_entry=recheck_entry, rationale=str(signal),
+                    as_of=clock_time, share_cap=config.share_position_cap,
                 )
             if result.status == "SUBMITTED":
                 order_id = result.execution_proof.broker_order_id if result.execution_proof else None

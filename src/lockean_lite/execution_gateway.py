@@ -1,8 +1,8 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from alpaca.trading.enums import OrderSide, TimeInForce
-from alpaca.trading.requests import ClosePositionRequest, LimitOrderRequest
+from alpaca.trading.enums import OrderSide, PositionIntent, TimeInForce
+from alpaca.trading.requests import ClosePositionRequest, LimitOrderRequest, MarketOrderRequest
 
 from lockean_lite.alpaca_credentials import validate_paper_endpoint
 from lockean_lite.authorization_receipt import (
@@ -14,7 +14,8 @@ from lockean_lite.proposal_fingerprint import (
     fingerprint_trade_proposal,
 )
 from lockean_lite.trade_proposal import (
-    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_SYMBOLS, TradeProposal,
+    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP,
+    PAPER_SHARE_STOP_PREFIX, PAPER_SHARE_SYMBOLS, TradeProposal,
 )
 
 from lockean_lite.alpaca_execution_adapter import (
@@ -119,7 +120,7 @@ def execute_authorized_paper_order(
 
     validate_paper_endpoint(base_url)
     close_request = None
-    if proposal.strategy == PAPER_SHARE_CLOSE:
+    if proposal.strategy in {PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP}:
         quantity = proposal.close_quantity
         if (
             proposal.symbol not in PAPER_SHARE_SYMBOLS or proposal.contracts != 0
@@ -128,18 +129,26 @@ def execute_authorized_paper_order(
             or before_submit is None or submission_clock is None
         ):
             return ExecutionSubmissionResult(False, "invalid_share_close_execution")
-        close_request = ClosePositionRequest(qty=format(quantity, "f"))
+        if proposal.strategy == PAPER_SHARE_RISK_STOP:
+            order_request = MarketOrderRequest(
+                symbol=proposal.symbol, qty=quantity, side=OrderSide.SELL,
+                position_intent=PositionIntent.SELL_TO_CLOSE, time_in_force=TimeInForce.DAY,
+                extended_hours=False,
+                client_order_id=PAPER_SHARE_STOP_PREFIX + fingerprint_trade_proposal(proposal)[:32],
+            )
+        else:
+            close_request = ClosePositionRequest(qty=format(quantity, "f"))
     elif proposal.strategy == INVERSE_ETF_STRATEGY:
         price = proposal.net_debit
         if (
             proposal.symbol != INVERSE_ETF_SYMBOL or type(proposal.contracts) is not int
-            or proposal.contracts != 1 or proposal.legs or price is None
+            or not 1 <= proposal.contracts <= 1000 or proposal.legs or price is None
             or not price.is_finite() or price <= 0
             or before_submit is None or submission_clock is None
         ):
             return ExecutionSubmissionResult(False, "invalid_inverse_etf_execution")
         order_request = LimitOrderRequest(
-            symbol=INVERSE_ETF_SYMBOL, qty=1, side=OrderSide.BUY,
+            symbol=INVERSE_ETF_SYMBOL, qty=proposal.contracts, side=OrderSide.BUY,
             time_in_force=TimeInForce.DAY, limit_price=float(price), extended_hours=False,
         )
     else:

@@ -175,7 +175,7 @@ def test_confirmed_stop_loss_halts_beta_before_inference(beta):
     assert (report.status, report.reason) == ("HOLD", "session_stop_loss_limit_reached")
     assert report.message == "Session entry halted after confirmed stop-loss"
     request = client.get_orders.call_args.kwargs["filter"]
-    assert request.status == QueryOrderStatus.CLOSED
+    assert request.status == QueryOrderStatus.ALL
     assert request.until == NOW
     cycle.assert_not_called()
     module.create_openai_recommendation_model.assert_not_called()
@@ -391,7 +391,7 @@ def test_independent_authority_rejects_naked_equity_short():
     ("baseline_rule", True, "late:SH", "inverse_etf_exposure_conflict"),
     ("baseline_rule", True, "SPY240105C00470000", "inverse_etf_exposure_conflict"),
 ])
-def test_bearish_beta_routes_one_cash_paid_sh_share(beta, monkeypatch, mode, allow_short, conflict, expected):
+def test_bearish_beta_routes_cash_paid_sh_shares(beta, monkeypatch, mode, allow_short, conflict, expected):
     from lockean_lite.execution_gateway import OrderSide, TimeInForce
     from lockean_lite.lockean_authority import LockeanAuthority
     from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY
@@ -407,6 +407,7 @@ def test_bearish_beta_routes_one_cash_paid_sh_share(beta, monkeypatch, mode, all
         trading.get_all_positions.side_effect = [[], [], [SimpleNamespace(symbol="SH")]]
     trading.submit_order.return_value = SimpleNamespace(id="paper-order-sh")
     stock = module.StockHistoricalDataClient.return_value
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
     stock.get_stock_latest_quote.return_value = {"SH": SimpleNamespace(
         symbol="SH", ask_price=32.80, bid_price=32.78, timestamp=datetime.now(timezone.utc),
     )}
@@ -485,15 +486,17 @@ def test_bearish_beta_routes_one_cash_paid_sh_share(beta, monkeypatch, mode, all
 
     proposal, approval = approvals[0]
     assert (proposal.strategy, proposal.symbol, proposal.contracts, proposal.net_debit) == (
-        INVERSE_ETF_STRATEGY, "SH", 1, Decimal("32.80"),
+        INVERSE_ETF_STRATEGY, "SH", 2, Decimal("32.80"),
     )
     assert approval.authorization_receipt is not None
     order = trading.submit_order.call_args.kwargs["order_data"]
     assert (order.symbol, order.side, order.qty, order.limit_price, order.time_in_force) == (
-        "SH", OrderSide.BUY, 1, 32.80, TimeInForce.DAY,
+        "SH", OrderSide.BUY, 2, 32.80, TimeInForce.DAY,
     )
     assert order.extended_hours is False
     assert report.paper_order_id == "paper-order-sh"
+    assert report.share_quantity == "2"
+    assert report.worst_case_principal == "65.60"
     assert report.authority_status == "AUTHORIZED"
     assert trading.get_all_positions.call_count == 3
 
@@ -751,3 +754,119 @@ def test_cancel_preserves_legacy_share_buy_if_open_orders_snapshot_is_full(beta)
     ]
     assert module.cancel_beta_open_orders(config()).reason == "no_open_entry_orders"
     trading.cancel_order_by_id.assert_not_called()
+
+
+def test_authority_and_gateway_bind_multishare_principal_to_receipt(beta):
+    from dataclasses import replace
+
+    from lockean_lite.lockean_authority import InverseEtfQuote, LockeanAuthority, PaperCashAccount
+    from lockean_lite.portfolio_gate import PortfolioEntryDecision
+    from lockean_lite.trade_proposal import INVERSE_ETF_STRATEGY, TradeProposal
+
+    _, _, _, trading = beta
+    trading._base_url = "https://paper-api.alpaca.markets"
+    signing_key = b"unit-test"
+    price = Decimal("34.20")
+    principal = price * 4
+    quote = InverseEtfQuote("SH", Decimal("34.18"), price, datetime.now(timezone.utc))
+    account = PaperCashAccount("ACTIVE", False, "USD", principal)
+    proposal = TradeProposal("test", "SH", INVERSE_ETF_STRATEGY, 4, net_debit=price)
+    authority = LockeanAuthority(principal, signing_key, allow_beta_inverse_etf=True)
+    receipt = authority.evaluate(proposal, account, inverse_etf_quote=quote).authorization_receipt
+    assert receipt is not None
+    gateway = PaperExecutionGateway(
+        client=trading, signing_key=signing_key,
+        before_submit=lambda: PortfolioEntryDecision(True, "tests"),
+    )
+
+    for tampered in (replace(proposal, contracts=5), replace(proposal, net_debit=Decimal("34.21"))):
+        assert authority.evaluate(tampered, account, inverse_etf_quote=quote).reason == "max_loss_exceeds_limit"
+        assert not gateway.execute(tampered, receipt).submitted
+    assert not gateway.execute(replace(proposal, contracts=3), receipt).submitted
+    assert not gateway.execute(replace(proposal, net_debit=Decimal("34.19")), receipt).submitted
+    trading.submit_order.assert_not_called()
+
+    assert gateway.execute(proposal, receipt).submitted
+    request = trading.submit_order.call_args.kwargs["order_data"]
+    assert (request.qty, request.limit_price) == (4, 34.20)
+
+
+@pytest.mark.parametrize("budget,distance,cash,cap,expected", [
+    ("150", "0.68", "100000", 250, 4),
+    ("5000", "0.68", "100000", 250, 146),
+    ("5000", "1.36", "100000", 250, 73),
+    ("5000", "0.68", "100", 250, 2),
+    ("5000", "0.68", "100000", 25, 25),
+    ("25", "0.68", "100000", 250, 0),
+])
+def test_share_sizing_respects_principal_cash_quantity_and_volatility(beta, budget, distance, cash, cap, expected):
+    from lockean_lite.beta_session import _share_order_size
+
+    price = Decimal("34.20")
+    qty = _share_order_size(price, Decimal(distance), Decimal(budget), Decimal(cash), cap)
+    assert qty == expected
+    assert qty * price <= Decimal(budget)
+
+
+@pytest.mark.parametrize("symbol,current,expected", [
+    ("SH", "37", "RISK_STOP_EXIT"),
+    ("SPY", "44.50", "TAKE_PROFIT_EXIT"),
+    ("SH", "38", "HOLD"),
+])
+def test_intraday_cycle_exits_owned_shares_at_atr_thresholds(beta, symbol, current, expected):
+    module, _, cycle, _ = beta
+    trading = configure_mock_share_positions(beta, [symbol])
+    position = trading.get_all_positions.return_value[0]
+    position.avg_entry_price = "40"
+    position.current_price = current
+    # Each completed bar has a $2 true range. Today's much larger range is excluded.
+    completed = [
+        SimpleNamespace(timestamp=NOW - timedelta(days=days), high="41", low="39", close="40")
+        for days in range(15, 0, -1)
+    ]
+    partial = SimpleNamespace(timestamp=NOW, high="80", low="20", close="40")
+    module.StockHistoricalDataClient.return_value.get_stock_bars.return_value = SimpleNamespace(
+        data={symbol: [*completed, partial]},
+    )
+
+    report = run_single_beta_cycle(config(), monitor_share_exits=True)
+
+    assert report.status == expected
+    if expected == "HOLD":
+        cycle.assert_called_once()
+        trading.close_position.assert_not_called()
+    else:
+        assert (report.share_symbol, report.share_quantity) == (symbol, "1.125")
+        assert (report.stop_price, report.target_price) == ("37.0000", "44.5000")
+        assert report.authority_status == "AUTHORIZED"
+        cycle.assert_not_called()
+        if expected == "RISK_STOP_EXIT":
+            from lockean_lite.trade_proposal import PAPER_SHARE_STOP_PREFIX
+
+            order = trading.submit_order.call_args.kwargs["order_data"]
+            assert (order.symbol, order.qty, order.position_intent.value) == (symbol, 1.125, "sell_to_close")
+            assert order.client_order_id.startswith(PAPER_SHARE_STOP_PREFIX)
+            trading.close_position.assert_not_called()
+            return
+        assert trading.close_position.call_args.args == (symbol,)
+    trading.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("status,filled,blocked", [
+    ("new", "0", True),
+    ("filled", "1.125", True),
+    ("canceled", "0.125", True),
+    ("canceled", "0", False),
+])
+def test_share_stop_order_halts_new_entries_across_beta_cycles(beta, status, filled, blocked):
+    from lockean_lite.trade_proposal import PAPER_SHARE_STOP_PREFIX
+
+    _, _, cycle, trading = beta
+    trading.get_orders.return_value = [SimpleNamespace(
+        id="share-stop", status=status, symbol="SH", side="sell",
+        client_order_id=PAPER_SHARE_STOP_PREFIX + "test", filled_qty=filled,
+    )]
+    report = run(config())
+    assert report.reason == ("beta_share_stop_entry_halt" if blocked else "agent_declined_trade")
+    assert cycle.called is not blocked
+    trading.submit_order.assert_not_called()

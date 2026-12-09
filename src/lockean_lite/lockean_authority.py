@@ -8,7 +8,8 @@ from lockean_lite.risk_calculation import (
     calculate_bull_call_spread_maximum_loss,
 )
 from lockean_lite.trade_proposal import (
-    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_SYMBOLS, TradeProposal,
+    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP,
+    PAPER_SHARE_SYMBOLS, TradeProposal,
 )
 from lockean_lite.paper_account_snapshot import PaperAccountSnapshot
 
@@ -116,7 +117,7 @@ class LockeanAuthority:
         inverse_etf_quote: InverseEtfQuote | None = None,
         share_holding: PaperShareHolding | None = None,
     ) -> AuthorityDecision:
-        if proposal.strategy == PAPER_SHARE_CLOSE and self.allow_beta_share_close:
+        if proposal.strategy in {PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP} and self.allow_beta_share_close:
             return self._evaluate_share_close(proposal, account_snapshot, share_holding)
         if proposal.close_quantity is not None:
             return AuthorityDecision("REJECTED", "unexpected_close_quantity", proposal.proposal_id)
@@ -316,13 +317,13 @@ class LockeanAuthority:
        price = proposal.net_debit
        if (
            proposal.symbol != INVERSE_ETF_SYMBOL or type(proposal.contracts) is not int
-           or proposal.contracts != 1 or proposal.legs or price is None
+           or not 1 <= proposal.contracts <= 1000 or proposal.legs or price is None
            or not price.is_finite() or price <= 0
        ):
            reason = "invalid_inverse_etf_proposal"
        elif self.maximum_allowed_loss is None or not self.authorization_signing_key:
            reason = "authorization_requirements_incomplete"
-       elif not self.maximum_allowed_loss.is_finite() or self._loss_exceeds_limit(price):
+       elif not self.maximum_allowed_loss.is_finite() or self._loss_exceeds_limit(proposal.contracts * price):
            reason = "max_loss_exceeds_limit"
        elif (
            quote is None or quote.symbol != INVERSE_ETF_SYMBOL
@@ -336,7 +337,7 @@ class LockeanAuthority:
            reason = "account_not_active"
        elif account.trading_blocked:
            reason = "account_trading_blocked"
-       elif account.currency != "USD" or not account.cash.is_finite() or account.cash < price:
+       elif account.currency != "USD" or not account.cash.is_finite() or account.cash < proposal.contracts * price:
            reason = "inverse_etf_insufficient_cash"
        else:
            return self._authorize(proposal)

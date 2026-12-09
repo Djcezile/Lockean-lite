@@ -79,6 +79,18 @@ def resolve_strategy(mode: str, *, fast: int = 5, slow: int = 20) -> StrategyCon
     return StrategyConfig(STRATEGY_LABELS[mode], mode, *params[mode])
 
 
+def atr_stop_distance(bars: tuple[MarketBar, ...], price: Decimal) -> Decimal:
+    """Use 14 completed true ranges with a 1% floor and 2% short-history fallback."""
+    if len(bars) < 15:
+        return price * Decimal("0.02")
+    recent = bars[-15:]
+    ranges = [
+        max(bar.high - bar.low, abs(bar.high - prior.close), abs(bar.low - prior.close))
+        for prior, bar in zip(recent, recent[1:])
+    ]
+    return max(Decimal("1.5") * sum(ranges) / 14, price * Decimal("0.01"))
+
+
 def strategy_signal(strategy: StrategyConfig, bars: tuple[MarketBar, ...]) -> tuple[str, str]:
     if len(bars) < strategy.required_bars:
         return "HOLD", "Insufficient completed bars for this strategy."
