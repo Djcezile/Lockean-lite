@@ -14,7 +14,8 @@ from lockean_lite.proposal_fingerprint import (
     fingerprint_trade_proposal,
 )
 from lockean_lite.trade_proposal import (
-    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP,
+    INVERSE_ETF_ADD_STRATEGY, INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE,
+    PAPER_SHARE_RISK_STOP, SH_ADD_ORDER_PREFIX, SH_INITIAL_ORDER_PREFIX,
     PAPER_SHARE_STOP_PREFIX, PAPER_SHARE_SYMBOLS, TradeProposal,
 )
 
@@ -138,7 +139,7 @@ def execute_authorized_paper_order(
             )
         else:
             close_request = ClosePositionRequest(qty=format(quantity, "f"))
-    elif proposal.strategy == INVERSE_ETF_STRATEGY:
+    elif proposal.strategy in {INVERSE_ETF_STRATEGY, INVERSE_ETF_ADD_STRATEGY}:
         price = proposal.net_debit
         if (
             proposal.symbol != INVERSE_ETF_SYMBOL or type(proposal.contracts) is not int
@@ -147,7 +148,9 @@ def execute_authorized_paper_order(
             or before_submit is None or submission_clock is None
         ):
             return ExecutionSubmissionResult(False, "invalid_inverse_etf_execution")
+        prefix = SH_ADD_ORDER_PREFIX if proposal.strategy == INVERSE_ETF_ADD_STRATEGY else SH_INITIAL_ORDER_PREFIX
         order_request = LimitOrderRequest(
+            client_order_id=prefix + fingerprint_trade_proposal(proposal)[:32],
             symbol=INVERSE_ETF_SYMBOL, qty=proposal.contracts, side=OrderSide.BUY,
             time_in_force=TimeInForce.DAY, limit_price=float(price), extended_hours=False,
         )

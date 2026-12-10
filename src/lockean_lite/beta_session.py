@@ -34,7 +34,7 @@ from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.evidence_ingestion import read_spy_daily_evidence
 from lockean_lite.execution_gateway import PaperExecutionGateway, PaperSubmissionUnconfirmed
 from lockean_lite.lockean_authority import (
-    InverseEtfQuote, LockeanAuthority, PaperCashAccount, PaperShareHolding,
+    InverseEtfQuote, InverseEtfTranche, LockeanAuthority, PaperCashAccount, PaperShareHolding,
 )
 from lockean_lite.market_evidence import MarketBar
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
@@ -49,7 +49,8 @@ from lockean_lite.production_runtime import (
 from lockean_lite.risk_calculation import calculate_bull_call_spread_maximum_loss
 from lockean_lite.session_loss_loop_policy import read_session_loss_loop_state
 from lockean_lite.trade_proposal import (
-    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP,
+    INVERSE_ETF_ADD_STRATEGY, INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE,
+    PAPER_SHARE_RISK_STOP, SH_ADD_ORDER_PREFIX, SH_INITIAL_ORDER_PREFIX,
     PAPER_SHARE_SYMBOLS, TradeProposal,
 )
 from lockean_lite.vix_history_source import ResilientVixHistorySource, fetch_official_vix_history
@@ -129,6 +130,10 @@ _HOLD_MESSAGES = {
     "short_selling_disabled": "Short selling is disabled for the selected strategy.",
     "inverse_etf_exposure_conflict": "An open SPY or SH position or order conflicts with the inverse ETF entry.",
     "inverse_etf_pending_orders": "Resolve pending paper orders before opening an SH position.",
+    "pyramid_breakeven_not_confirmed": "The existing SH tranche needs a matching stop floor above its entry.",
+    "pyramid_first_tranche_unverified": "The broker history could not verify a first SH tranche.",
+    "pyramid_tranche_limit": "A second SH tranche has already filled this market day.",
+    "pyramid_share_cap_exceeded": "The combined shares would exceed the SH position cap.",
     "inverse_etf_quote_invalid": "A fresh executable SH quote is unavailable.",
     "inverse_etf_insufficient_cash": "The paper account lacks sufficient USD cash for one SH share.",
     "share_close_pending_order": "An existing paper order conflicts with the share close.",
@@ -165,6 +170,7 @@ class BetaSessionConfig:
     trailing_stop_pct: Decimal = Decimal("0.4")
     post_exit_cooldown_seconds: int = 900
     new_entry_cutoff_minutes: int = 30
+    max_tranches: int = 2
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -634,6 +640,11 @@ class ShareProfitState:
     distance: Decimal
     stop_floor: Decimal
     target_price: Decimal
+    active_tranches: int = 1
+    expected_add_quantity: Decimal | None = None
+
+    def accepts_add_fill(self, quantity: Decimal) -> bool:
+        return self.expected_add_quantity is not None and self.quantity < quantity <= self.expected_add_quantity
 
 
 def _share_profit_levels(config: BetaSessionConfig) -> tuple[Decimal, Decimal]:
@@ -665,24 +676,30 @@ def _monitor_share_exits(
             return _hold("share_exit_price_unavailable")
         key = as_of.date(), entry, quantity
         prior = profit_state.get(position.symbol)
-        if prior and (prior.market_date, prior.entry, prior.quantity) != key:
+        add_fill = bool(prior and prior.market_date == as_of.date()
+                        and getattr(prior, "accepts_add_fill", lambda _: False)(quantity))
+        if prior and (prior.market_date, prior.entry, prior.quantity) != key and not add_fill:
             prior = None
             profit_state.pop(position.symbol)
         distance = prior.distance if prior else _share_stop_distance(stock, position.symbol, entry, as_of)
-        peak = max(prior.peak_price if prior else entry, current)
+        peak = max(prior.peak_price if prior and not add_fill else entry, current)
         initial_stop = max(Decimal(0), entry - distance)
         ratcheted = peak >= entry * Decimal("1.005")
         floor = max(initial_stop, entry + Decimal("0.02"), peak * (1 - trail)) if ratcheted else initial_stop
         if prior:
             floor = max(floor, prior.stop_floor)
         target = entry * (1 + take)
-        profit_state[position.symbol] = ShareProfitState(*key, peak, distance, floor, target)
+        expected = getattr(prior, "expected_add_quantity", None)
+        tranches = 2 if add_fill else getattr(prior, "active_tranches", 1)
+        profit_state[position.symbol] = ShareProfitState(
+            *key, peak, distance, floor, target, tranches, expected if expected != quantity else None,
+        )
 
         if current <= initial_stop:
             action = "RISK_STOP_EXIT"
         elif current >= target:
             action = "TAKE_PROFIT_EXIT"
-        elif ratcheted and current <= floor:
+        elif floor > initial_stop and current <= floor:
             action = "TRAILING_PROFIT_EXIT"
         else:
             continue
@@ -743,16 +760,74 @@ def monitor_beta_share_exits(
         return _error_report(error)
 
 
+def _sh_entry_tranche(
+    trading, state: ShareProfitState | None, as_of: datetime | None, max_tranches: int,
+) -> tuple[str | None, InverseEtfTranche | None]:
+    orders = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True))
+    positions = trading.get_all_positions()
+    if orders:
+        reason = "inverse_etf_exposure_conflict" if any(
+            _has_symbol(item, symbol)
+            for order in orders for item in (order, *(getattr(order, "legs", None) or ()))
+            for symbol in PAPER_SHARE_SYMBOLS
+        ) else "inverse_etf_pending_orders"
+        return reason, None
+    matching = [position for position in positions if any(_has_symbol(position, s) for s in PAPER_SHARE_SYMBOLS)]
+    if not matching:
+        return None, None
+    position = matching[0]
+    if len(matching) != 1 or position.symbol != INVERSE_ETF_SYMBOL or _broker_field(position, "side") != "long":
+        return "inverse_etf_exposure_conflict", None
+    if max_tranches < 2 or state is None or as_of is None:
+        return "inverse_etf_exposure_conflict", None
+    entry, quantity = (Decimal(str(value)) for value in (position.avg_entry_price, position.qty))
+    if (
+        (state.market_date, state.entry, state.quantity) != (as_of.date(), entry, quantity)
+        or not entry.is_finite() or not quantity.is_finite() or quantity <= 0
+        or not state.stop_floor.is_finite() or not 0 < entry < state.stop_floor
+    ):
+        return "pyramid_breakeven_not_confirmed", None
+    if getattr(state, "active_tranches", 1) >= max_tranches or getattr(state, "expected_add_quantity", None) is not None:
+        return "pyramid_tranche_limit", None
+
+    # An untagged or older holding is never promoted to an authorized first tranche.
+    history = trading.get_orders(filter=GetOrdersRequest(
+        status=QueryOrderStatus.CLOSED, symbols=[INVERSE_ETF_SYMBOL], side=OrderSide.BUY,
+        after=as_of.astimezone(NEW_YORK).replace(hour=0, minute=0, second=0, microsecond=0), limit=500,
+    ))
+    if len(history) >= 500:
+        return "pyramid_first_tranche_unverified", None
+    buys = [
+        order for order in history
+        if getattr(order, "symbol", None) == INVERSE_ETF_SYMBOL and _broker_field(order, "side") == "buy"
+        and Decimal(str(getattr(order, "filled_qty", 0) or 0)) > 0
+    ]
+    if any(str(getattr(order, "client_order_id", "")).startswith(SH_ADD_ORDER_PREFIX) for order in buys):
+        return "pyramid_tranche_limit", None
+    if len(buys) != 1:
+        return "pyramid_first_tranche_unverified", None
+    order = buys[0]
+    if (
+        not str(getattr(order, "client_order_id", "")).startswith(SH_INITIAL_ORDER_PREFIX)
+        or Decimal(str(order.filled_qty)) != quantity
+        or Decimal(str(order.filled_avg_price)) != entry
+    ):
+        return "pyramid_first_tranche_unverified", None
+    return None, InverseEtfTranche(quantity, entry, state.stop_floor)
+
+
 def _run_inverse_etf_entry(
     *, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str,
     as_of: datetime | None = None, share_cap: int = 250, take_profit_rate: Decimal = Decimal("0.015"),
+    max_tranches: int = 2, profit_state: dict[str, ShareProfitState] | None = None,
 ):
     exit_report = _flatten_shares(trading, symbols=("SPY",), action="SIGNAL_FLIP_EXIT")
     if exit_report.reason != "no_shares_to_flatten":
         return exit_report
-    gate = _check_inverse_exposure(trading, entering_sh=True)
-    if not gate.allowed:
-        return _hold(gate.reason)
+    state = profit_state.get(INVERSE_ETF_SYMBOL) if profit_state is not None else None
+    reason, tranche = _sh_entry_tranche(trading, state, as_of, max_tranches)
+    if reason:
+        return _hold(reason)
 
     data = stock.get_stock_latest_quote(StockLatestQuoteRequest(
         symbol_or_symbols=INVERSE_ETF_SYMBOL, feed=DataFeed.IEX,
@@ -776,23 +851,36 @@ def _run_inverse_etf_entry(
     if not account.cash.is_finite() or account.cash <= 0:
         return _hold("inverse_etf_insufficient_cash")
     distance = _share_stop_distance(stock, INVERSE_ETF_SYMBOL, price, as_of or quote.timestamp)
-    quantity = _share_order_size(price, distance, risk_limit, account.cash, share_cap)
+    existing = tranche.quantity if tranche else Decimal(0)
+    room = risk_limit - existing * price
+    shares_left = int(share_cap - existing)
+    if room < price:
+        return _hold("max_loss_exceeds_limit")
+    if shares_left < 1:
+        return _hold("pyramid_share_cap_exceeded")
+    if tranche is None and max_tranches == 2 and profit_state is not None and shares_left > 1:
+        # Reserve buying capacity for an add-on while still allowing an affordable first share.
+        room = max(price, room / 2)
+        shares_left = max(1, shares_left // 2)
+    quantity = _share_order_size(price, distance, room, account.cash, shares_left)
     if quantity < 1:
         reason = "inverse_etf_insufficient_cash" if account.cash * Decimal("0.95") < price else "atr_size_below_one"
         return _hold(reason)
     principal = quantity * price
-    proposal = TradeProposal(str(uuid4()), INVERSE_ETF_SYMBOL, INVERSE_ETF_STRATEGY, quantity, net_debit=price)
+    strategy = INVERSE_ETF_ADD_STRATEGY if tranche else INVERSE_ETF_STRATEGY
+    proposal = TradeProposal(str(uuid4()), INVERSE_ETF_SYMBOL, strategy, quantity, net_debit=price)
     signing_key = uuid4().bytes
     authority = LockeanAuthority(risk_limit, signing_key, allow_beta_inverse_etf=True)
     decision = authority.evaluate(
         proposal, account_snapshot=account, inverse_etf_quote=quote,
+        inverse_etf_tranche=tranche, inverse_etf_share_cap=share_cap,
     )
     receipt = decision.authorization_receipt
     fields = dict(
         authority_status=decision.status, ai_decision="TRADE", ai_rationale=rationale,
         authority_rules_evaluated=(decision.reason,),
         receipt_fingerprint=receipt.proposal_fingerprint if receipt else None,
-        worst_case_principal=f"{principal:.2f}",
+        worst_case_principal=f"{principal + existing * price:.2f}",
         **_share_report_fields(
             INVERSE_ETF_SYMBOL, Decimal(quantity), price, distance, price * (1 + take_profit_rate),
         ),
@@ -801,9 +889,9 @@ def _run_inverse_etf_entry(
         return replace(_hold(decision.reason), **fields)
 
     def before_submit():
-        gate = _check_inverse_exposure(trading, entering_sh=True)
-        if not gate.allowed:
-            return gate
+        reason, current = _sh_entry_tranche(trading, state, as_of, max_tranches)
+        if reason or current != tranche:
+            return PortfolioEntryDecision(False, reason or "pyramid_inventory_changed")
         account = _cash_snapshot(trading.get_account())
         if account.status != "ACTIVE" or account.trading_blocked:
             return PortfolioEntryDecision(False, "account_trading_blocked")
@@ -820,8 +908,11 @@ def _run_inverse_etf_entry(
     if not result.submitted:
         return replace(_hold(result.reason), **fields)
     order_id = result.execution_proof.broker_order_id if result.execution_proof else None
+    if tranche is not None and profit_state is not None:
+        profit_state[INVERSE_ETF_SYMBOL] = replace(state, expected_add_quantity=existing + quantity)
+    tranche_label = "Tranche 2" if tranche else "Tranche 1"
     return BetaCycleReport(
-        "SUBMITTED", result.reason, f"Alpaca accepted a paper limit order to buy {quantity} SH share(s).",
+        "SUBMITTED", result.reason, f"{tranche_label}: Alpaca accepted a paper limit buy for {quantity} SH share(s).",
         order_id, **fields,
     )
 
@@ -921,6 +1012,8 @@ def run_single_beta_cycle(
         or daily_loss <= 0
         or not proposal_limit.is_finite()
         or not 0 < proposal_limit <= Decimal("5000")
+        or type(config.max_tranches) is not int
+        or not 1 <= config.max_tranches <= 2
         or type(config.share_position_cap) is not int
         or not 1 <= config.share_position_cap <= 1000
     ):
@@ -1122,6 +1215,7 @@ def run_single_beta_cycle(
                     trading=trading, stock=stock, risk_limit=proposal_limit,
                     recheck_entry=recheck_entry, rationale=str(signal),
                     as_of=clock_time, share_cap=config.share_position_cap, take_profit_rate=take_profit_rate,
+                    max_tranches=config.max_tranches, profit_state=profit_state if monitor_share_exits else None,
                 )
                 return replace(report, regime=regime)
             if result.status == "SUBMITTED":

@@ -1033,3 +1033,123 @@ def test_late_exit_poll_keeps_stale_entry_cleanup_without_inference(beta):
     trading.cancel_order_by_id.assert_called_once_with("stale-before-cutoff")
     cycle.assert_not_called()
     trading.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("floor,budget,expect_reason", [
+    ("34.00", "150", "pyramid_breakeven_not_confirmed"),
+    ("34.10", "100", "max_loss_exceeds_limit"),
+    ("34.10", "150", "paper_order_submitted"),
+])
+def test_sh_pyramid_requires_profit_floor_and_combined_principal(beta, floor, budget, expect_reason):
+    from lockean_lite.trade_proposal import SH_ADD_ORDER_PREFIX, SH_INITIAL_ORDER_PREFIX
+
+    module, _, _, trading = beta
+    trading._base_url = "https://paper-api.alpaca.markets"
+    trading.get_account.return_value = SimpleNamespace(
+        id="pyramid-account", status="ACTIVE", currency="USD", cash="1000", trading_blocked=False,
+    )
+    trading.get_all_positions.return_value = [
+        SimpleNamespace(symbol="SH", side="long", qty="2", avg_entry_price="34"),
+    ]
+    trading.get_orders.side_effect = lambda *, filter: [
+        SimpleNamespace(
+            symbol="SH", side="buy", client_order_id=SH_INITIAL_ORDER_PREFIX + "first",
+            filled_qty="2", filled_avg_price="34",
+        )
+    ] if filter.symbols else []
+    trading.submit_order.return_value = SimpleNamespace(id="second-tranche")
+    stock = module.StockHistoricalDataClient.return_value
+    stock.get_stock_latest_quote.return_value = {"SH": SimpleNamespace(
+        symbol="SH", bid_price="34.49", ask_price="34.50", timestamp=datetime.now(timezone.utc),
+    )}
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    state = {"SH": module.ShareProfitState(
+        NOW.date(), Decimal("34"), Decimal("2"), Decimal("34.50"),
+        Decimal("0.68"), Decimal(floor), Decimal("34.51"),
+    )}
+
+    from lockean_lite.portfolio_gate import PortfolioEntryDecision
+
+    report = module._run_inverse_etf_entry(
+        trading=trading, stock=stock, risk_limit=Decimal(budget), rationale="Bearish",
+        recheck_entry=lambda: PortfolioEntryDecision(True, "market_open"), as_of=NOW, profit_state=state,
+    )
+    assert report.reason == expect_reason
+    if expect_reason == "paper_order_submitted":
+        order = trading.submit_order.call_args.kwargs["order_data"]
+        assert order.qty == 2
+        assert order.client_order_id.startswith(SH_ADD_ORDER_PREFIX)
+        assert report.worst_case_principal == "138.00"
+        assert state["SH"].expected_add_quantity == 4
+        trading.get_all_positions.return_value[0].qty = "4"
+        trading.get_all_positions.return_value[0].avg_entry_price = "34.25"
+        trading.get_all_positions.return_value[0].current_price = "34.40"
+        assert module._monitor_share_exits(trading, stock, NOW, config(), state) is None
+        assert state["SH"].active_tranches == 2
+        assert state["SH"].stop_floor >= Decimal(floor)
+    else:
+        trading.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("eod", [False, True])
+def test_flatten_closes_aggregate_sh_quantity_across_tranches(beta, eod):
+    module, _, _, _ = beta
+    trading = configure_mock_share_positions(beta, ["SH"])
+    position = trading.get_all_positions.return_value[0]
+    position.qty = position.qty_available = "4"
+    if eod:
+        trading.get_clock.return_value.next_close = NOW + timedelta(minutes=5)
+        report = run_single_beta_cycle(config(), eod_only=True)
+    else:
+        report = module.flatten_beta_positions(config())
+    assert report.status == ("EOD_FLATTENED" if eod else "MANUAL_FLATTENED")
+    trading.close_position.assert_called_once()
+    assert trading.close_position.call_args.kwargs["close_options"].qty == "4"
+
+
+def test_authority_rejects_add_that_exceeds_combined_caps_or_is_third():
+    from lockean_lite.lockean_authority import InverseEtfQuote, InverseEtfTranche, LockeanAuthority, PaperCashAccount
+    from lockean_lite.trade_proposal import INVERSE_ETF_ADD_STRATEGY, TradeProposal
+
+    price = Decimal("34.50")
+    proposal = TradeProposal("add", "SH", INVERSE_ETF_ADD_STRATEGY, 2, net_debit=price)
+    quote = InverseEtfQuote("SH", Decimal("34.49"), price, datetime.now(timezone.utc))
+    account = PaperCashAccount("ACTIVE", False, "USD", Decimal("100"))
+    tranche = InverseEtfTranche(Decimal(2), Decimal(34), Decimal("34.10"))
+    for budget, cap, count, expected in [
+        ("137.99", 4, 1, "max_loss_exceeds_limit"),
+        ("138", 3, 1, "pyramid_share_cap_exceeded"),
+        ("138", 4, 2, "pyramid_breakeven_not_confirmed"),
+        ("138", 4, 1, "authorization_granted"),
+    ]:
+        authority = LockeanAuthority(Decimal(budget), b"test", allow_beta_inverse_etf=True)
+        decision = authority.evaluate(
+            proposal, account, inverse_etf_quote=quote, inverse_etf_share_cap=cap,
+            inverse_etf_tranche=InverseEtfTranche(tranche.quantity, tranche.average_entry, tranche.stop_floor, count),
+        )
+        assert decision.reason == expected
+
+
+def test_auto_initial_sh_order_reserves_capacity_for_second_tranche(beta):
+    from lockean_lite.portfolio_gate import PortfolioEntryDecision
+    from lockean_lite.trade_proposal import SH_INITIAL_ORDER_PREFIX
+
+    module, _, _, trading = beta
+    trading._base_url = "https://paper-api.alpaca.markets"
+    trading.get_all_positions.return_value = []
+    trading.get_account.return_value = SimpleNamespace(
+        status="ACTIVE", currency="USD", cash="1000", trading_blocked=False,
+    )
+    stock = Mock()
+    stock.get_stock_latest_quote.return_value = {"SH": SimpleNamespace(
+        symbol="SH", bid_price="33.99", ask_price="34.00", timestamp=datetime.now(timezone.utc),
+    )}
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    report = module._run_inverse_etf_entry(
+        trading=trading, stock=stock, risk_limit=Decimal("150"), rationale="Bearish",
+        recheck_entry=lambda: PortfolioEntryDecision(True, "market_open"), as_of=NOW, profit_state={},
+    )
+    assert report.status == "SUBMITTED"
+    order = trading.submit_order.call_args.kwargs["order_data"]
+    assert order.qty == 2 and order.client_order_id.startswith(SH_INITIAL_ORDER_PREFIX)
+    assert report.worst_case_principal == "68.00"

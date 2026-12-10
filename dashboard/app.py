@@ -300,11 +300,20 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
     open_symbols = {position.symbol for position in snapshot.positions}
     if protection.keys() & open_symbols:
         st.markdown("**Intraday Profit Protection**")
-        st.dataframe([
-            {"Symbol": symbol, "Stop Floor": money(state.stop_floor),
-             "Trailing Peak": money(state.peak_price), "Take-Profit Target": money(state.target_price)}
-            for symbol, state in protection.items() if symbol in open_symbols
-        ], hide_index=True, width="stretch")
+        current_prices = {position.symbol: position.current_price for position in snapshot.positions}
+        rows = []
+        for symbol, state in protection.items():
+            if symbol not in open_symbols:
+                continue
+            row = {"Symbol": symbol, "Stop Floor": money(state.stop_floor),
+                   "Trailing Peak": money(state.peak_price), "Take-Profit Target": money(state.target_price)}
+            if symbol == "SH":
+                row["Active Tranches"] = f"{getattr(state, 'active_tranches', 1)}/{getattr(config, 'max_tranches', 2)}"
+                estimate = state.quantity * max(current_prices[symbol], state.entry)
+                row["Remaining Risk Budget ($)"] = money(max(Decimal(0), config.maximum_allowed_loss - estimate))
+            rows.append(row)
+        st.dataframe(rows, hide_index=True, width="stretch")
+        st.caption("SH budget uses the last observed price. Authority checks the combined position at the order limit.")
 
     cols = st.columns(4)
     cards = [
@@ -490,7 +499,9 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
             protection = st.session_state.get("share_profit_state", {})
             open_quantities = {position.symbol: position.qty for position in snapshot.positions}
             for symbol in tuple(protection):
-                if open_quantities.get(symbol) != protection[symbol].quantity:
+                quantity = open_quantities.get(symbol)
+                state = protection[symbol]
+                if quantity is None or (quantity != state.quantity and not getattr(state, 'accepts_add_fill', lambda _: False)(quantity)):
                     del protection[symbol]
             if clock is None:
                 clock = client.get_clock()
@@ -515,6 +526,9 @@ def sidebar_controls() -> BetaSessionConfig:
         )
         openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key", on_change=reset_cycle_scheduling)
         st.subheader("Risk Limits")
+        if not st.session_state.get("share_pyramid_v1"):
+            reset_cycle_scheduling()
+            st.session_state.share_pyramid_v1 = True
         if not st.session_state.get("daily_loss_slider_v2"):
             reset_cycle_scheduling()
             st.session_state.daily_loss_slider_v2 = True
@@ -996,7 +1010,9 @@ def position_lifecycle_guide() -> None:
             "1. **Bullish signal → SPY upside exposure.** The beta uses a defined-risk SPY call spread "
             "for eligible bullish signals.\n"
             "2. **Bearish signal → Buy SH shares.** SH targets the inverse of the S&P 500’s daily move. "
-            "A cash-funded buy caps the investment loss at its purchase cost.\n"
+            "A cash-funded buy caps the investment loss at its purchase cost. Auto-Session can add one "
+            "SH tranche when the original stop floor is above its entry and the combined buy fits the "
+            "share and principal caps. Its initial order reserves part of that capacity.\n"
             "3. **Signal flip → Close the opposite shares first.** The app requests a close and waits "
             "for the broker to clear the position and order before a later cycle can enter the other side.\n"
             "4. **Intraday exits.** Auto-Session monitors the ATR loss stop and your take-profit target. "
@@ -1012,7 +1028,7 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return

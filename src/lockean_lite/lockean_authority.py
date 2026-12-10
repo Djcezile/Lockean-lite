@@ -8,7 +8,7 @@ from lockean_lite.risk_calculation import (
     calculate_bull_call_spread_maximum_loss,
 )
 from lockean_lite.trade_proposal import (
-    INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP,
+    INVERSE_ETF_ADD_STRATEGY, INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP,
     PAPER_SHARE_SYMBOLS, TradeProposal,
 )
 from lockean_lite.paper_account_snapshot import PaperAccountSnapshot
@@ -72,6 +72,14 @@ class PaperShareHolding:
     quantity: Decimal
 
 
+@dataclass(frozen=True)
+class InverseEtfTranche:
+    quantity: Decimal
+    average_entry: Decimal
+    stop_floor: Decimal
+    active_tranches: int = 1
+
+
 class LockeanAuthority:
    def __init__(
        self,
@@ -116,13 +124,17 @@ class LockeanAuthority:
         *,
         inverse_etf_quote: InverseEtfQuote | None = None,
         share_holding: PaperShareHolding | None = None,
+        inverse_etf_tranche: InverseEtfTranche | None = None,
+        inverse_etf_share_cap: int = 1000,
     ) -> AuthorityDecision:
         if proposal.strategy in {PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP} and self.allow_beta_share_close:
             return self._evaluate_share_close(proposal, account_snapshot, share_holding)
         if proposal.close_quantity is not None:
             return AuthorityDecision("REJECTED", "unexpected_close_quantity", proposal.proposal_id)
-        if proposal.strategy == INVERSE_ETF_STRATEGY and self.allow_beta_inverse_etf:
-            return self._evaluate_inverse_etf(proposal, account_snapshot, inverse_etf_quote)
+        if proposal.strategy in {INVERSE_ETF_STRATEGY, INVERSE_ETF_ADD_STRATEGY} and self.allow_beta_inverse_etf:
+            return self._evaluate_inverse_etf(
+                proposal, account_snapshot, inverse_etf_quote, inverse_etf_tranche, inverse_etf_share_cap,
+            )
         if proposal.strategy not in SUPPORTED_STRATEGIES:
             return AuthorityDecision(
                 status="REJECTED",
@@ -313,7 +325,7 @@ class LockeanAuthority:
 
         return self._authorize(proposal)
 
-   def _evaluate_inverse_etf(self, proposal, account, quote) -> AuthorityDecision:
+   def _evaluate_inverse_etf(self, proposal, account, quote, tranche, share_cap) -> AuthorityDecision:
        price = proposal.net_debit
        if (
            proposal.symbol != INVERSE_ETF_SYMBOL or type(proposal.contracts) is not int
@@ -323,13 +335,29 @@ class LockeanAuthority:
            reason = "invalid_inverse_etf_proposal"
        elif self.maximum_allowed_loss is None or not self.authorization_signing_key:
            reason = "authorization_requirements_incomplete"
-       elif not self.maximum_allowed_loss.is_finite() or self._loss_exceeds_limit(proposal.contracts * price):
+       elif proposal.strategy == INVERSE_ETF_ADD_STRATEGY and (
+           not isinstance(tranche, InverseEtfTranche)
+           or not all(value.is_finite() for value in (tranche.quantity, tranche.average_entry, tranche.stop_floor))
+           or type(tranche.active_tranches) is not int or tranche.active_tranches != 1
+           or tranche.quantity <= 0 or not 0 < tranche.average_entry < tranche.stop_floor < price
+       ):
+           reason = "pyramid_breakeven_not_confirmed"
+       elif proposal.strategy == INVERSE_ETF_STRATEGY and tranche is not None:
+           reason = "unexpected_existing_tranche"
+       elif type(share_cap) is not int or not 1 <= share_cap <= 1000 or (
+           proposal.contracts + (tranche.quantity if tranche else 0) > share_cap
+       ):
+           reason = "pyramid_share_cap_exceeded"
+       elif not self.maximum_allowed_loss.is_finite() or self._loss_exceeds_limit(
+           (proposal.contracts + (tranche.quantity if tranche else 0)) * price
+       ):
            reason = "max_loss_exceeds_limit"
        elif (
            quote is None or quote.symbol != INVERSE_ETF_SYMBOL
            or not quote.fresh_at(datetime.now(timezone.utc))
            or not quote.bid.is_finite() or not quote.ask.is_finite()
            or not 0 < quote.bid <= price <= quote.ask
+           or (tranche is not None and quote.bid <= tranche.stop_floor)
            or price != price.quantize(Decimal("0.01"))
        ):
            reason = "inverse_etf_quote_invalid"
