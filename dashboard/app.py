@@ -61,6 +61,7 @@ from lockean_lite.beta_session import (
     run_single_beta_cycle,
 )
 from lockean_lite.decision_report import BetaCycleReport
+from lockean_lite.forward_ledger import load_ledger
 from lockean_lite.paper_portfolio_snapshot import (
     create_paper_portfolio_snapshot,
     read_live_paper_portfolio_snapshot,
@@ -1241,6 +1242,48 @@ def paper_audit_exports(records) -> tuple[str, str]:
     return jsonl, output.getvalue()
 
 
+def render_forward_ledger() -> None:
+    try:
+        ledger = load_ledger()
+    except (OSError, ValueError):
+        st.warning("The historical paper ledger is unavailable.")
+        return
+
+    st.subheader("Real Sanitized Paper Decisions & Rejections")
+    st.caption(
+        "Examples from historical beta logs. The logs record cycle outcomes and rule codes "
+        "but do not identify LockeanAuthority as the source of each rejection."
+    )
+    for event in ledger["events"]:
+        with st.expander(f'{event["date"]} · {event["status"]} · {event["rule"]}'):
+            st.text(f'Logged rule: {event["rule"]}')
+            st.text(f'Source log SHA-256: {event["source_log_sha256"]}')
+            st.caption(f'Log line {event["source_line"]}')
+
+    st.subheader("Verified Pre-R&D Forward-Test Paper Ledger (Sep 4–Oct 19, 2026)")
+    st.caption(
+        "Historical paper-session records, separate from simulated backtests. The ledger covers dates "
+        "with supplied logs. SHA-256 hashes link rows to source files. A submitted order does not "
+        "confirm a fill. Blank values mean the source did not establish the figure."
+    )
+    st.dataframe([{
+        "Date": day["date"],
+        "Session": day["session_label"],
+        "Status": day["status"].replace("_", " "),
+        "Attempts": day["cycle_attempts"],
+        "Evaluated": day["evaluated_cycles"],
+        "Approved submissions": day["approved_submissions"],
+        "Held": day["held"],
+        "Rejected": day["rejected"],
+        "Waiting": day["waiting"],
+        "Errors": day["errors"],
+        "Broker day P&L ($)": day["broker_day_pnl_usd"],
+        "Broker P&L source": (day["broker_day_pnl_basis"] or "").replace("_", " "),
+        "Net equity change ($)": day["net_equity_change_usd"],
+        "All-in net P&L ($)": day["all_in_net_pnl_usd"],
+    } for day in ledger["days"]], hide_index=True, width="stretch")
+
+
 def decision_log() -> None:
     st.subheader("Paper Decisions")
     recent = st.session_state.get("live_decisions", ())
@@ -1257,6 +1300,7 @@ def decision_log() -> None:
         st.download_button("Download CSV", csv_content, "paper-audit.csv", "text/csv")
     else:
         st.caption("Run a paper cycle to see its decision and authority outcome here.")
+        render_forward_ledger()
     st.subheader("Backtest Decisions")
     backtest = st.session_state.get("backtest_result")
     if backtest:

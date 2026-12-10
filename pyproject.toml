@@ -23,6 +23,9 @@ dev = [
     "PyNaCl==1.6.2",
 ]
 
+[tool.setuptools.package-data]
+lockean_lite = ["data/*.json"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]

@@ -1,0 +1,761 @@
+{
+  "schema_version": 1,
+  "period_start": "2026-09-04",
+  "period_end": "2026-10-19",
+  "source_logs": [
+    {
+      "file": "lockean_lite_20260904_145459.log",
+      "date": "2026-09-04",
+      "source_log_sha256": "671e33c77800a397b6497da021b0fa2251522f4a732498b9a7f2bbce76cbd8dc"
+    },
+    {
+      "file": "lockean_lite_20260908_092525.log",
+      "date": "2026-09-08",
+      "source_log_sha256": "08c15be140b2d7921381537e40669aa8ad7b6f6f7eebe5c359d5b213ba32cc4c"
+    },
+    {
+      "file": "lockean_lite_20260909_092936.log",
+      "date": "2026-09-09",
+      "source_log_sha256": "24c81efd1c4aefd8f5e29b7cd7758cba092440d6f93e17831fce5b0f269087ce"
+    },
+    {
+      "file": "lockean_lite_20260910_092843.log",
+      "date": "2026-09-10",
+      "source_log_sha256": "a08dba675ed718f21108125d0a8edbfd5e1c25ee0ec90db15cc3213eb10e08da"
+    },
+    {
+      "file": "lockean_lite_20260911_093156.log",
+      "date": "2026-09-11",
+      "source_log_sha256": "e34979afeaf584839abf82b6b4d264e98f9f0b0fbc5b572128fc45ea102f603b"
+    },
+    {
+      "file": "lockean_lite_20260911_122012.log",
+      "date": "2026-09-11",
+      "source_log_sha256": "2c3029ce8f72f22b467f384b5874a162832858a9b8683b8fc50765c3f2b0b90a"
+    },
+    {
+      "file": "lockean_lite_20260911_122538.log",
+      "date": "2026-09-11",
+      "source_log_sha256": "7ce792555ae2f479ed93896f4d860c9f1242bbd3231bafb7ffc3fa6e185fb194"
+    },
+    {
+      "file": "lockean_lite_20260911_145253.log",
+      "date": "2026-09-11",
+      "source_log_sha256": "a13196262d405f08004eb7a0cc5c5f6b118098426596df5ed746ea1540cea419"
+    },
+    {
+      "file": "lockean_lite_DAY5_20260914_090723.log",
+      "date": "2026-09-14",
+      "source_log_sha256": "51328c0622d2a0f9cd66775bab04a7718c744d63e7bda0a728eb6d378052aae0"
+    },
+    {
+      "file": "lockean_lite_DAY6_20260915_091702.log",
+      "date": "2026-09-15",
+      "source_log_sha256": "2f751876e0cca1a82529d439c4044e31c9f3a9daf0eb743fe0057bb632855a1f"
+    },
+    {
+      "file": "lockean_lite_DAY7_20260916_092745.log",
+      "date": "2026-09-16",
+      "source_log_sha256": "0a8906c5db86aa7a42e5efa00b286af0aef0a05ef2c4e75a4e740c20dc1e7628"
+    },
+    {
+      "file": "lockean_lite_DAY8_20260917_093403.log",
+      "date": "2026-09-17",
+      "source_log_sha256": "db2d0a0e85a60619b3fe58a62d93a694a0317e62519486ad05722eefa8342f03"
+    },
+    {
+      "file": "lockean_lite_DAY9_20260918_095437.log",
+      "date": "2026-09-18",
+      "source_log_sha256": "733fe3fbc2589433edef00f70b99d1af7a7b386dfd99f953e8fdd03b9f3e43ac"
+    },
+    {
+      "file": "lockean_lite_DAY10_20260921_093113.log",
+      "date": "2026-09-21",
+      "source_log_sha256": "99ec1640640d9fac016cf829b5feae3b111a50bf7cf2b76f3d7cc76c1082bf03"
+    },
+    {
+      "file": "lockean_lite_DAY10_20260921_093312.log",
+      "date": "2026-09-21",
+      "source_log_sha256": "361e371fc7b074329d7029fa91b45cd368c12f55bef0af00ac46b5e606fa7cee"
+    },
+    {
+      "file": "lockean_lite_DAY11_20260922_092718.log",
+      "date": "2026-09-22",
+      "source_log_sha256": "525b42993ca7dbb5b2e46feb32de1d21c1e536450722d67d9987055d3c3a4b7e"
+    },
+    {
+      "file": "lockean_lite_DAY12_20260923_094007.log",
+      "date": "2026-09-23",
+      "source_log_sha256": "97cb7329cc5c87ca5ee79fcad5eccb122b04225d22eb07ec1bcb813f2262cd36"
+    },
+    {
+      "file": "lockean_lite_DAY13_20260924_093104.log",
+      "date": "2026-09-24",
+      "source_log_sha256": "e49a9c33c489791a7d4ab8433c55b1a6b9d2516633336ae927bd48662b011e1d"
+    },
+    {
+      "file": "lockean_lite_DAY14_20260925_092650.log",
+      "date": "2026-09-25",
+      "source_log_sha256": "434efa8290f9b8e66c13b157faf6ed5f6946a5d1cfc37b317d4f5daa2a040ddd"
+    },
+    {
+      "file": "lockean_lite_DAY15_RISK_ONLY_20260928_092838.log",
+      "date": "2026-09-28",
+      "source_log_sha256": "dbb62a45c227f692da33cf3cc3984bf8a4004b33d900e011aeb23d98594a570a"
+    },
+    {
+      "file": "lockean_lite_DAY16_20260929_091846.log",
+      "date": "2026-09-29",
+      "source_log_sha256": "bdfea112a75d442caca60a7a6df53076e11517f8623cc30f278f39df7e832357"
+    },
+    {
+      "file": "lockean_lite_DAY17_20260930_093035.log",
+      "date": "2026-09-30",
+      "source_log_sha256": "0fb7a78bbb041892f0486ffe9f627392ecc72541be69b56ce6071e4f06980df0"
+    },
+    {
+      "file": "lockean_lite_DAY18_20261001_093604.log",
+      "date": "2026-10-01",
+      "source_log_sha256": "e8ed83fbbd294df30c6e0306777ac54b2a7bfd9f29fc9cb60c049bdefd8df6bf"
+    },
+    {
+      "file": "lockean_lite_DAY19_20261002_091348.log",
+      "date": "2026-10-02",
+      "source_log_sha256": "c2902aa8fe1d76049aec5b1dd848c2afbd46a01fcf8de23efbe691c8e026f7f8"
+    },
+    {
+      "file": "lockean_lite_DAY20_20261005_053708.log",
+      "date": "2026-10-05",
+      "source_log_sha256": "5a5015eeb54f2745c14df777b578d7a0b50ccc6f6f5a2f6698b5cba84c851d57"
+    },
+    {
+      "file": "lockean_lite_DAY20_20261005_152602.log",
+      "date": "2026-10-05",
+      "source_log_sha256": "68bacce004db07b6f9ef32bd5031b1233eeb659bf2d46e08727788a95747e31d"
+    },
+    {
+      "file": "lockean_lite_DAY20_20261005_153319.log",
+      "date": "2026-10-05",
+      "source_log_sha256": "882b3b63f540a2c014e90ff6564f45b7b77d62203dbd72fa47ae1d9af220e385"
+    },
+    {
+      "file": "lockean_lite_DAY21_20261006_060730.log",
+      "date": "2026-10-06",
+      "source_log_sha256": "91647ff99d5777284e14228398a3ac56ec1e4eb90debbb26fc55eafcf5547e06"
+    },
+    {
+      "file": "lockean_lite_DAY22_20261008_145357.log",
+      "date": "2026-10-08",
+      "source_log_sha256": "d11d2a5cebd7e95149eb9013ffa0d00052770fa2dd36ff409ae24b83fceacde1"
+    },
+    {
+      "file": "lockean_lite_DAY23_20261009_091509.log",
+      "date": "2026-10-09",
+      "source_log_sha256": "448054e3064aa02d40731b7f86276319491d7cbd87bca03a36d0dd303086f6a4"
+    },
+    {
+      "file": "lockean_lite_DAY24_20261012_091510.log",
+      "date": "2026-10-12",
+      "source_log_sha256": "5793c9068914164228e1bac5345956f3050c443a8249e8f517682c6e3bd85072"
+    },
+    {
+      "file": "lockean_lite_DAY25_20261013_091514.log",
+      "date": "2026-10-13",
+      "source_log_sha256": "caef0ef17b819dedbbda587ff143fd93087aeb7cb894520df888e71f9851c05f"
+    },
+    {
+      "file": "lockean_lite_DAY26_20261014_091514.log",
+      "date": "2026-10-14",
+      "source_log_sha256": "8822b6eddbf2de552b02dca06cf2bc355de1f2c7e66c11c9eeee64bcfcd80155"
+    },
+    {
+      "file": "lockean_lite_DAY27_20261019_091636.log",
+      "date": "2026-10-19",
+      "source_log_sha256": "74607b9a861805c0af0decb7c3fb623084b92481dfd0741514e688264ea29fda"
+    }
+  ],
+  "days": [
+    {
+      "date": "2026-09-04",
+      "session_label": "Unnumbered",
+      "status": "no_completed_entry_cycles_recorded",
+      "cycle_attempts": 31,
+      "evaluated_cycles": 0,
+      "approved_submissions": 0,
+      "held": 0,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 31,
+      "broker_day_pnl_usd": "-26.05",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "671e33c77800a397b6497da021b0fa2251522f4a732498b9a7f2bbce76cbd8dc"
+      ]
+    },
+    {
+      "date": "2026-09-08",
+      "session_label": "Unnumbered",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 7,
+      "evaluated_cycles": 5,
+      "approved_submissions": 5,
+      "held": 0,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 2,
+      "broker_day_pnl_usd": "-64.35",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "08c15be140b2d7921381537e40669aa8ad7b6f6f7eebe5c359d5b213ba32cc4c"
+      ]
+    },
+    {
+      "date": "2026-09-09",
+      "session_label": "Unnumbered",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 6,
+      "evaluated_cycles": 6,
+      "approved_submissions": 5,
+      "held": 0,
+      "rejected": 1,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "-107.35",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "24c81efd1c4aefd8f5e29b7cd7758cba092440d6f93e17831fce5b0f269087ce"
+      ]
+    },
+    {
+      "date": "2026-09-10",
+      "session_label": "Unnumbered",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 25,
+      "evaluated_cycles": 11,
+      "approved_submissions": 10,
+      "held": 0,
+      "rejected": 1,
+      "waiting": 0,
+      "errors": 14,
+      "broker_day_pnl_usd": "-159.75",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "a08dba675ed718f21108125d0a8edbfd5e1c25ee0ec90db15cc3213eb10e08da"
+      ]
+    },
+    {
+      "date": "2026-09-11",
+      "session_label": "Unnumbered",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 99,
+      "evaluated_cycles": 99,
+      "approved_submissions": 0,
+      "held": 99,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "124.75",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "e34979afeaf584839abf82b6b4d264e98f9f0b0fbc5b572128fc45ea102f603b",
+        "2c3029ce8f72f22b467f384b5874a162832858a9b8683b8fc50765c3f2b0b90a",
+        "7ce792555ae2f479ed93896f4d860c9f1242bbd3231bafb7ffc3fa6e185fb194",
+        "a13196262d405f08004eb7a0cc5c5f6b118098426596df5ed746ea1540cea419"
+      ]
+    },
+    {
+      "date": "2026-09-14",
+      "session_label": "DAY5",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 183,
+      "evaluated_cycles": 183,
+      "approved_submissions": 0,
+      "held": 183,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "51328c0622d2a0f9cd66775bab04a7718c744d63e7bda0a728eb6d378052aae0"
+      ]
+    },
+    {
+      "date": "2026-09-15",
+      "session_label": "DAY6",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 187,
+      "evaluated_cycles": 187,
+      "approved_submissions": 0,
+      "held": 187,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "2f751876e0cca1a82529d439c4044e31c9f3a9daf0eb743fe0057bb632855a1f"
+      ]
+    },
+    {
+      "date": "2026-09-16",
+      "session_label": "DAY7",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 154,
+      "evaluated_cycles": 154,
+      "approved_submissions": 26,
+      "held": 120,
+      "rejected": 8,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "-127.15",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "0a8906c5db86aa7a42e5efa00b286af0aef0a05ef2c4e75a4e740c20dc1e7628"
+      ]
+    },
+    {
+      "date": "2026-09-17",
+      "session_label": "DAY8",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 85,
+      "evaluated_cycles": 85,
+      "approved_submissions": 13,
+      "held": 70,
+      "rejected": 2,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "-161.25",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "db2d0a0e85a60619b3fe58a62d93a694a0317e62519486ad05722eefa8342f03"
+      ]
+    },
+    {
+      "date": "2026-09-18",
+      "session_label": "DAY9",
+      "status": "no_completed_entry_cycles_recorded",
+      "cycle_attempts": 0,
+      "evaluated_cycles": 0,
+      "approved_submissions": 0,
+      "held": 0,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "-73.00",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "733fe3fbc2589433edef00f70b99d1af7a7b386dfd99f953e8fdd03b9f3e43ac"
+      ]
+    },
+    {
+      "date": "2026-09-21",
+      "session_label": "DAY10",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 113,
+      "evaluated_cycles": 112,
+      "approved_submissions": 15,
+      "held": 14,
+      "rejected": 83,
+      "waiting": 0,
+      "errors": 1,
+      "broker_day_pnl_usd": "168.90",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "99ec1640640d9fac016cf829b5feae3b111a50bf7cf2b76f3d7cc76c1082bf03",
+        "361e371fc7b074329d7029fa91b45cd368c12f55bef0af00ac46b5e606fa7cee"
+      ]
+    },
+    {
+      "date": "2026-09-22",
+      "session_label": "DAY11",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 149,
+      "evaluated_cycles": 149,
+      "approved_submissions": 9,
+      "held": 115,
+      "rejected": 25,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "-85.70",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "525b42993ca7dbb5b2e46feb32de1d21c1e536450722d67d9987055d3c3a4b7e"
+      ]
+    },
+    {
+      "date": "2026-09-23",
+      "session_label": "DAY12",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 45,
+      "evaluated_cycles": 45,
+      "approved_submissions": 27,
+      "held": 0,
+      "rejected": 18,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "-70.60",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "97cb7329cc5c87ca5ee79fcad5eccb122b04225d22eb07ec1bcb813f2262cd36"
+      ]
+    },
+    {
+      "date": "2026-09-24",
+      "session_label": "DAY13",
+      "status": "no_completed_entry_cycles_recorded",
+      "cycle_attempts": 75,
+      "evaluated_cycles": 0,
+      "approved_submissions": 0,
+      "held": 0,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 75,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "e49a9c33c489791a7d4ab8433c55b1a6b9d2516633336ae927bd48662b011e1d"
+      ]
+    },
+    {
+      "date": "2026-09-25",
+      "session_label": "DAY14",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 58,
+      "evaluated_cycles": 29,
+      "approved_submissions": 18,
+      "held": 0,
+      "rejected": 11,
+      "waiting": 29,
+      "errors": 0,
+      "broker_day_pnl_usd": "-80.40",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "434efa8290f9b8e66c13b157faf6ed5f6946a5d1cfc37b317d4f5daa2a040ddd"
+      ]
+    },
+    {
+      "date": "2026-09-28",
+      "session_label": "DAY15_RISK_ONLY",
+      "status": "risk_only",
+      "cycle_attempts": 0,
+      "evaluated_cycles": 0,
+      "approved_submissions": 0,
+      "held": 0,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "-23.10",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "dbb62a45c227f692da33cf3cc3984bf8a4004b33d900e011aeb23d98594a570a"
+      ]
+    },
+    {
+      "date": "2026-09-29",
+      "session_label": "DAY16",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 3,
+      "evaluated_cycles": 3,
+      "approved_submissions": 2,
+      "held": 0,
+      "rejected": 1,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "-10.20",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "bdfea112a75d442caca60a7a6df53076e11517f8623cc30f278f39df7e832357"
+      ]
+    },
+    {
+      "date": "2026-09-30",
+      "session_label": "DAY17",
+      "status": "paper_entries_submitted",
+      "cycle_attempts": 15,
+      "evaluated_cycles": 15,
+      "approved_submissions": 3,
+      "held": 1,
+      "rejected": 11,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "-23.30",
+      "broker_day_pnl_basis": "last_logged_snapshot",
+      "net_equity_change_usd": null,
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "0fb7a78bbb041892f0486ffe9f627392ecc72541be69b56ce6071e4f06980df0"
+      ]
+    },
+    {
+      "date": "2026-10-01",
+      "session_label": "DAY18",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 24,
+      "evaluated_cycles": 24,
+      "approved_submissions": 0,
+      "held": 24,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "e8ed83fbbd294df30c6e0306777ac54b2a7bfd9f29fc9cb60c049bdefd8df6bf"
+      ]
+    },
+    {
+      "date": "2026-10-02",
+      "session_label": "DAY19",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 24,
+      "evaluated_cycles": 24,
+      "approved_submissions": 0,
+      "held": 24,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "c2902aa8fe1d76049aec5b1dd848c2afbd46a01fcf8de23efbe691c8e026f7f8"
+      ]
+    },
+    {
+      "date": "2026-10-05",
+      "session_label": "DAY20",
+      "status": "no_completed_entry_cycles_recorded",
+      "cycle_attempts": 0,
+      "evaluated_cycles": 0,
+      "approved_submissions": 0,
+      "held": 0,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "5a5015eeb54f2745c14df777b578d7a0b50ccc6f6f5a2f6698b5cba84c851d57",
+        "68bacce004db07b6f9ef32bd5031b1233eeb659bf2d46e08727788a95747e31d",
+        "882b3b63f540a2c014e90ff6564f45b7b77d62203dbd72fa47ae1d9af220e385"
+      ]
+    },
+    {
+      "date": "2026-10-06",
+      "session_label": "DAY21",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 1,
+      "evaluated_cycles": 1,
+      "approved_submissions": 0,
+      "held": 1,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "91647ff99d5777284e14228398a3ac56ec1e4eb90debbb26fc55eafcf5547e06"
+      ]
+    },
+    {
+      "date": "2026-10-08",
+      "session_label": "DAY22",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 1,
+      "evaluated_cycles": 1,
+      "approved_submissions": 0,
+      "held": 1,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "d11d2a5cebd7e95149eb9013ffa0d00052770fa2dd36ff409ae24b83fceacde1"
+      ]
+    },
+    {
+      "date": "2026-10-09",
+      "session_label": "DAY23",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 1,
+      "evaluated_cycles": 1,
+      "approved_submissions": 0,
+      "held": 1,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "448054e3064aa02d40731b7f86276319491d7cbd87bca03a36d0dd303086f6a4"
+      ]
+    },
+    {
+      "date": "2026-10-12",
+      "session_label": "DAY24",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 1,
+      "evaluated_cycles": 1,
+      "approved_submissions": 0,
+      "held": 1,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "5793c9068914164228e1bac5345956f3050c443a8249e8f517682c6e3bd85072"
+      ]
+    },
+    {
+      "date": "2026-10-13",
+      "session_label": "DAY25",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 1,
+      "evaluated_cycles": 1,
+      "approved_submissions": 0,
+      "held": 1,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "caef0ef17b819dedbbda587ff143fd93087aeb7cb894520df888e71f9851c05f"
+      ]
+    },
+    {
+      "date": "2026-10-14",
+      "session_label": "DAY26",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 1,
+      "evaluated_cycles": 1,
+      "approved_submissions": 0,
+      "held": 1,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "8822b6eddbf2de552b02dca06cf2bc355de1f2c7e66c11c9eeee64bcfcd80155"
+      ]
+    },
+    {
+      "date": "2026-10-19",
+      "session_label": "DAY27",
+      "status": "no_entry_submissions_recorded",
+      "cycle_attempts": 1,
+      "evaluated_cycles": 1,
+      "approved_submissions": 0,
+      "held": 1,
+      "rejected": 0,
+      "waiting": 0,
+      "errors": 0,
+      "broker_day_pnl_usd": "0.00",
+      "broker_day_pnl_basis": "session_summary",
+      "net_equity_change_usd": "0.00",
+      "all_in_net_pnl_usd": null,
+      "source_log_sha256": [
+        "74607b9a861805c0af0decb7c3fb623084b92481dfd0741514e688264ea29fda"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "date": "2026-09-08",
+      "status": "SUBMITTED",
+      "rule": "paper_order_submitted",
+      "source_log_sha256": "08c15be140b2d7921381537e40669aa8ad7b6f6f7eebe5c359d5b213ba32cc4c",
+      "source_line": 100
+    },
+    {
+      "date": "2026-09-09",
+      "status": "REJECTED",
+      "rule": "autonomous_contract_quantity_must_be_one",
+      "source_log_sha256": "24c81efd1c4aefd8f5e29b7cd7758cba092440d6f93e17831fce5b0f269087ce",
+      "source_line": 199
+    },
+    {
+      "date": "2026-09-11",
+      "status": "HOLD",
+      "rule": "agent_declined_trade",
+      "source_log_sha256": "e34979afeaf584839abf82b6b4d264e98f9f0b0fbc5b572128fc45ea102f603b",
+      "source_line": 57
+    },
+    {
+      "date": "2026-09-16",
+      "status": "REJECTED",
+      "rule": "entry_conflicts_with_pending_exit_order",
+      "source_log_sha256": "0a8906c5db86aa7a42e5efa00b286af0aef0a05ef2c4e75a4e740c20dc1e7628",
+      "source_line": 865
+    },
+    {
+      "date": "2026-09-28",
+      "status": "HOLD",
+      "rule": "risk_management_only",
+      "source_log_sha256": "dbb62a45c227f692da33cf3cc3984bf8a4004b33d900e011aeb23d98594a570a",
+      "source_line": 178
+    },
+    {
+      "date": "2026-10-19",
+      "status": "HOLD",
+      "rule": "profit_first_trend_not_confirmed",
+      "source_log_sha256": "74607b9a861805c0af0decb7c3fb623084b92481dfd0741514e688264ea29fda",
+      "source_line": 634
+    }
+  ]
+}

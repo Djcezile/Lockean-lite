@@ -548,3 +548,18 @@ def test_profit_poll_crossing_eod_cutoff_still_flattens(monkeypatch, paper_telem
     assert cycle.call_args.kwargs == {"eod_only": True}
     assert "active_auto_session" not in app.session_state
     assert app.session_state["live_decisions"][-1][1].status == "EOD_FLATTENED"
+
+
+def test_zero_key_audit_center_shows_historical_paper_ledger():
+    app = AppTest.from_file(str(APP)).run()
+    app.session_state["dashboard_tab"] = "Decision & Authority Log"
+    app.run()
+
+    assert not app.exception
+    assert any("Real Sanitized Paper Decisions & Rejections" in heading.value for heading in app.subheader)
+    assert any("Verified Pre-R&D Forward-Test Paper Ledger" in heading.value for heading in app.subheader)
+    assert any("entry_conflicts_with_pending_exit_order" in panel.label for panel in app.expander)
+    ledger, = [table.value for table in app.dataframe if "Approved submissions" in table.value]
+    assert len(ledger) == 28
+    assert ledger["Date"].iloc[-1] == "2026-10-19"
+    assert "DAY15_RISK_ONLY" in ledger["Session"].tolist()
