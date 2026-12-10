@@ -220,3 +220,7 @@ class BetaCycleReport:
     regime: str | None = None
     stop_floor: str | None = None
     trailing_peak: str | None = None
+    authority_rules_evaluated: tuple[str, ...] = ()
+    receipt_fingerprint: str | None = None
+    git_commit_sha: str | None = None
+    strategy_mode: str | None = None

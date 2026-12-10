@@ -25,11 +25,18 @@ for module_name, module in tuple(sys.modules.copy().items()):
         if parent is not None and vars(parent).get(child_name) is module:
             delattr(parent, child_name)
 
+import csv
+import json
+import os
+import re
+import subprocess
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from functools import lru_cache
 from html import escape
+from io import StringIO
 from types import SimpleNamespace
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -647,8 +654,28 @@ def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True,
     return report
 
 
+@lru_cache(maxsize=1)
+def audit_checkout_sha() -> str | None:
+    revision = os.getenv("LOCKEAN_GIT_COMMIT_SHA", "").strip()
+    if not revision and (ROOT_DIR / ".git").exists():
+        try:
+            revision = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ROOT_DIR, text=True,
+                stderr=subprocess.DEVNULL, timeout=2,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return revision.lower() if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", revision) else None
+
+
 def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> None:
     records = st.session_state.get("live_decisions", ())
+    metadata = {item.name for item in fields(report)}
+    if {"git_commit_sha", "strategy_mode"}.issubset(metadata):
+        report = replace(
+            report, git_commit_sha=audit_checkout_sha(),
+            strategy_mode="custom" if getattr(config, "strategy", None) else getattr(config, "signal_mode", None),
+        )
     st.session_state.live_decisions = (*records[-19:], (datetime.now(NEW_YORK), report))
     if report.status == "SUBMISSION_UNCONFIRMED":
         st.session_state.paper_reconciliation_required = True
@@ -1185,6 +1212,35 @@ def backtest_sandbox(config: BetaSessionConfig) -> None:
             st.caption("No simulated orders filled in this run.")
 
 
+def paper_audit_exports(records) -> tuple[str, str]:
+    # Export structured decision provenance. Free text and broker order IDs stay in the session view.
+    rows = [{
+        "time": at.isoformat(),
+        "git_commit_sha": getattr(report, "git_commit_sha", None),
+        "strategy_mode": getattr(report, "strategy_mode", None),
+        "detected_regime": report.regime,
+        "status": report.status,
+        "reason": report.reason,
+        "authority_status": report.authority_status,
+        "authority_rules_evaluated": list(getattr(report, "authority_rules_evaluated", ())),
+        "receipt_fingerprint": getattr(report, "receipt_fingerprint", None),
+    } for at, report in records]
+    jsonl = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    if not rows:
+        return jsonl, ""
+    output = StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=list(rows[0]))
+    writer.writeheader()
+    for row in rows:
+        cells = {key: json.dumps(value) if isinstance(value, list) else str(value or "")
+                 for key, value in row.items()}
+        writer.writerow({
+            key: "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
+            for key, value in cells.items()
+        })
+    return jsonl, output.getvalue()
+
+
 def decision_log() -> None:
     st.subheader("Paper Decisions")
     recent = st.session_state.get("live_decisions", ())
@@ -1193,6 +1249,12 @@ def decision_log() -> None:
             [{"time": at.isoformat(), **asdict(report)} for at, report in reversed(recent)],
             hide_index=True,
         )
+        st.caption("Receipt fingerprints identify the signed proposal when available. Rule details reflect recorded Authority outcomes.")
+        jsonl, csv_content = paper_audit_exports(recent)
+        st.download_button(
+            "Download Forensic Audit Log (JSONL)", jsonl, "paper-audit.jsonl", "application/x-ndjson",
+        )
+        st.download_button("Download CSV", csv_content, "paper-audit.csv", "text/csv")
     else:
         st.caption("Run a paper cycle to see its decision and authority outcome here.")
     st.subheader("Backtest Decisions")

@@ -1,3 +1,5 @@
+import csv
+import json
 import os
 from html import escape
 import shutil
@@ -93,11 +95,17 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     factory = Mock(return_value=client)
     cycle = Mock(return_value=BetaCycleReport(
         "HOLD", "max_loss_exceeds_limit", "The proposal exceeded its loss limit.",
-        authority_status="REJECTED", ai_decision="TRADE", ai_rationale="Momentum improved.",
+        paper_order_id="private-broker-order-id",
+        authority_status="REJECTED", ai_decision="TRADE", ai_rationale="Private session rationale.",
+        regime="Regime: Choppy (ADX 16.4) → RSI Mean Reversion",
+        authority_rules_evaluated=("max_loss_exceeds_limit",),
     ))
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
     monkeypatch.setenv("ALPACA_API_KEY", "shared-key")
+    monkeypatch.setenv("LOCKEAN_GIT_COMMIT_SHA", "a" * 40)
+    downloads = Mock(wraps=st.download_button)
+    monkeypatch.setattr(st, "download_button", downloads)
     status = Mock(wraps=st.status)
     monkeypatch.setattr(st, "status", status)
 
@@ -141,6 +149,20 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     control(app.button, "View Decision & Authority Log").click().run()
     assert not app.exception
     assert app.session_state["dashboard_tab"] == "Decision & Authority Log"
+    download_data = {call.args[0]: call.args[1] for call in downloads.call_args_list}
+    jsonl = download_data["Download Forensic Audit Log (JSONL)"]
+    csv_content = download_data["Download CSV"]
+    record = json.loads(jsonl)
+    assert record["git_commit_sha"] == "a" * 40
+    assert record["strategy_mode"] == "auto_regime"
+    assert "RSI Mean Reversion" in record["detected_regime"]
+    assert record["authority_rules_evaluated"] == ["max_loss_exceeds_limit"]
+    assert record["receipt_fingerprint"] is None
+    row, = csv.DictReader(csv_content.splitlines())
+    assert json.loads(row["authority_rules_evaluated"]) == record["authority_rules_evaluated"]
+    for payload in (jsonl, csv_content):
+        for private in ("tester-secret", "private-broker-order-id", "Private session rationale"):
+            assert private not in payload
 
     control(app.selectbox, "Strategy Selector").select("ai_provider").run()
     assert not app.exception

@@ -368,8 +368,14 @@ def _submit_share_close(
     decision = authority.evaluate(
         proposal, account_snapshot=_cash_snapshot(trading.get_account()), share_holding=holding,
     )
-    if decision.authorization_receipt is None:
-        return replace(_hold(decision.reason), authority_status=decision.status)
+    receipt = decision.authorization_receipt
+    audit = {
+        "authority_status": decision.status,
+        "authority_rules_evaluated": (decision.reason,),
+        "receipt_fingerprint": receipt.proposal_fingerprint if receipt else None,
+    }
+    if receipt is None:
+        return replace(_hold(decision.reason), **audit)
 
     def before_submit():
         current, reason = _read_share_holding(trading, holding.symbol)
@@ -391,7 +397,7 @@ def _submit_share_close(
         result.reason,
         "Paper close order accepted." if result.submitted else _hold(result.reason).message,
         order_id,
-        authority_status=decision.status,
+        **audit,
     )
 
 
@@ -411,7 +417,7 @@ def _flatten_shares(trading, *, symbols=PAPER_SHARE_SYMBOLS, action: str) -> Bet
         except Exception as error:
             report = _error_report(error)
         if report.status == "SUBMITTED":
-            accepted.append((symbol, report.paper_order_id))
+            accepted.append((symbol, report))
         elif report.status == "SUBMISSION_UNCONFIRMED":
             known = f" Previously accepted: {', '.join(ticker for ticker, _ in accepted)}." if accepted else ""
             return replace(report, message=f"{symbol}: {report.message}{known}")
@@ -424,8 +430,12 @@ def _flatten_shares(trading, *, symbols=PAPER_SHARE_SYMBOLS, action: str) -> Bet
     return BetaCycleReport(
         action, "paper_share_close_submitted",
         f"Alpaca accepted close orders for {tickers}. Check Recent Broker Orders to confirm fills.{outstanding}",
-        ", ".join(order_id for _, order_id in accepted if order_id) or None,
+        ", ".join(report.paper_order_id for _, report in accepted if report.paper_order_id) or None,
         authority_status="AUTHORIZED",
+        authority_rules_evaluated=tuple(dict.fromkeys(
+            reason for _, report in accepted for reason in report.authority_rules_evaluated
+        )),
+        receipt_fingerprint=accepted[0][1].receipt_fingerprint if len(accepted) == 1 else None,
     )
 
 
@@ -777,8 +787,11 @@ def _run_inverse_etf_entry(
     decision = authority.evaluate(
         proposal, account_snapshot=account, inverse_etf_quote=quote,
     )
+    receipt = decision.authorization_receipt
     fields = dict(
         authority_status=decision.status, ai_decision="TRADE", ai_rationale=rationale,
+        authority_rules_evaluated=(decision.reason,),
+        receipt_fingerprint=receipt.proposal_fingerprint if receipt else None,
         worst_case_principal=f"{principal:.2f}",
         **_share_report_fields(
             INVERSE_ETF_SYMBOL, Decimal(quantity), price, distance, price * (1 + take_profit_rate),
@@ -1125,9 +1138,15 @@ def run_single_beta_cycle(
                 for entry in getattr(result, "diagnostics", ())
                 if entry.startswith(("agent_decision=", "agent_rationale="))
             )
+            authority_status = getattr(result, "authority_status", "NOT_REACHED")
+            proof = getattr(result, "execution_proof", None) if result.status == "SUBMITTED" else None
             return replace(
                 report,
-                authority_status=getattr(result, "authority_status", "NOT_REACHED"),
+                authority_status=authority_status,
+                authority_rules_evaluated={
+                    "AUTHORIZED": ("authorization_granted",), "REJECTED": (result.reason,),
+                }.get(authority_status, ()),
+                receipt_fingerprint=getattr(proof, "proposal_fingerprint", None),
                 ai_decision=diagnostics.get("agent_decision"),
                 ai_rationale=diagnostics.get("agent_rationale"),
                 regime=regime,
