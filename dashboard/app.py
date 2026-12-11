@@ -1043,8 +1043,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     blocked = not connected or needs_openai or st.session_state.get("paper_reconciliation_required", False)
     cycle_disabled = blocked or st.session_state.get("active_auto_session") is not None
     st.caption(
-        "Runs one complete autonomous loop: Live SPY Market Data → Signal Proposal → "
-        "Lockean Authority & Risk Check → Alpaca Paper Order Submission (if approved)."
+        "Runs one complete autonomous loop: Live SPY market data (note: SH is an inverse ETF) → Signal proposal → Lockean authority & risk check → Alpaca Paper order submission if approved."
     )
     execute, flatten, cancel = st.columns(3)
     if execute.button("Execute 1 Automated SPY Cycle (Paper)", type="primary", disabled=cycle_disabled):
