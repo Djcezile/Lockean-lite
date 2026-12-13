@@ -30,7 +30,7 @@ import json
 import os
 import re
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -202,6 +202,103 @@ def order_rows(client) -> list[dict[str, str]]:
     return rows
 
 
+def advanced_mode() -> bool:
+    return st.session_state.get("experience_mode") == "Advanced Mode"
+
+
+def value_hero() -> None:
+    st.markdown(
+        """
+        <div class="hero">
+          <h1>Lockean Lite</h1>
+          <p>Paper trading with fixed risk guardrails for retail traders who use algorithms or AI.</p>
+          <p><strong>AI proposes the trade. Independent Lockean Authority checks the hard loss cap.
+          Only proposals with a cryptographically signed approval can reach Alpaca Paper.</strong></p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+PLAIN_DECISIONS = {
+    "inverse_etf_exposure_conflict": "An existing position or open order conflicts with this trade.",
+    "pyramid_breakeven_not_confirmed": "The first position’s monitored exit threshold has not moved above its entry price.",
+    "pyramid_first_tranche_unverified": "The broker records did not verify the first entry.",
+    "pyramid_tranche_limit": "The session has already used its permitted add-on.",
+    "pyramid_share_cap_exceeded": "The combined position would exceed the share limit.",
+    "stale_order_canceled": "An entry order sat unfilled and was canceled.",
+    "paper_entry_cancellation_requested": "Paper order cancellation requested. Check the broker’s order status.",
+    "paper_order_submitted": "The paper broker accepted the order. A fill is still separate.",
+    "paper_share_close_submitted": "The paper broker accepted an exit request. Check the order for a fill.",
+    "authorization_granted": "Lockean Authority approved the proposal.",
+    "autonomous_contract_quantity_must_be_one": "The proposal exceeded the allowed contract count.",
+    "entry_conflicts_with_pending_exit_order": "The system blocked a new entry while an exit order was open.",
+    "agent_declined_trade": "The strategy found no trade worth proposing.",
+    "baseline_no_trade": "The strategy found no eligible entry.",
+    "risk_management_only": "New entries were disabled while the system monitored risk.",
+    "profit_first_trend_not_confirmed": "The strategy did not find a clear enough trend to enter.",
+    "max_loss_exceeds_limit": "The proposal exceeded the loss cap.",
+    "daily_loss_limit_reached": "The account reached its daily loss limit.",
+    "session_stop_loss_limit_reached": "A stop-loss fill halted further entries for this session.",
+    "beta_share_stop_entry_halt": "A loss-protection exit paused new entries.",
+    "post_exit_cooldown": "New entries are temporarily paused after a recent exit.",
+    "new_entry_cutoff": "The entry window has closed. Exit monitoring can continue.",
+    "end_of_day_entry_cutoff": "The market is too close to its scheduled close for a new entry.",
+    "paper_submission_unconfirmed": "The broker did not confirm the order. Check broker orders before retrying.",
+    "cycle_interrupted": "The cycle was interrupted. Check broker orders before retrying.",
+    "ai_request_failed": "The AI service could not complete this request.",
+    "provider_timeout": "A provider took too long to respond.",
+    "market_closed": "The market is closed.",
+}
+
+
+def plain_decision(reason: str, fallback: str = "See Advanced Mode for the recorded reason.") -> str:
+    return PLAIN_DECISIONS.get(reason, fallback)
+
+
+def plain_report(report: BetaCycleReport) -> str:
+    actions = {
+        "RISK_STOP_EXIT": "The broker accepted a loss-protection exit. Check the order for its fill.",
+        "TAKE_PROFIT_EXIT": "The broker accepted an exit after the position reached its profit target.",
+        "TRAILING_PROFIT_EXIT": "The broker accepted an exit after the price fell back to the monitored threshold.",
+        "EOD_FLATTENED": "The broker accepted a close request before the end of the session.",
+        "MANUAL_FLATTENED": "The broker accepted your request to close the position.",
+        "SIGNAL_FLIP_EXIT": "The broker accepted an exit before a later trade can enter in the other direction.",
+        "STALE_ORDER_CANCELED": "An entry order sat unfilled. Check the broker for its cancellation status.",
+    }
+    return actions.get(report.status) or plain_decision(report.reason)
+
+
+def authority_summary() -> None:
+    with st.container(border=True):
+        st.subheader("Recent Authority Approvals & Rejections")
+        records = [
+            (at, report) for at, report in st.session_state.get("live_decisions", ())
+            if report.authority_status in {"AUTHORIZED", "REJECTED"}
+        ]
+        if records:
+            for at, report in reversed(records[-3:]):
+                outcome = "Authority approved" if report.authority_status == "AUTHORIZED" else "Authority rejected"
+                principal = getattr(report, "worst_case_principal", None)
+                detail = f" Combined principal recorded at ${principal}." if principal is not None else ""
+                st.text(f"{at:%H:%M %Z} · {outcome}. {plain_report(report)}{detail}")
+            return
+        st.caption("No Authority decisions recorded in this browser session yet.")
+        try:
+            days = load_ledger()["days"]
+        except (OSError, ValueError):
+            return
+        submitted = sum(day["approved_submissions"] for day in days)
+        rejected = sum(day["rejected"] for day in days)
+        losing_days = sum(
+            Decimal(day["broker_day_pnl_usd"]) < 0 for day in days if day["broker_day_pnl_usd"] is not None
+        )
+        st.write(f"Historical paper logs record {submitted} entry submissions, {rejected} rejected cycles, "
+                 f"and {losing_days} days with a recorded loss.")
+        st.caption("Historical rejection codes do not always identify which check blocked the proposal. "
+                   "See the Decision & Authority Log for details.")
+
+
 def live_control_room(config: BetaSessionConfig) -> None:
     telemetry = st.session_state.get("paper_telemetry")
     snapshot, clock = telemetry[:2] if telemetry else (demo_snapshot(), None)
@@ -298,10 +395,10 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
     render_market_news(config)
     protection = st.session_state.get("share_profit_state", {})
     open_symbols = {position.symbol for position in snapshot.positions}
-    if protection.keys() & open_symbols:
+    if advanced_mode() and protection.keys() & open_symbols:
         st.markdown("**Intraday Profit Protection**")
         current_prices = {position.symbol: position.current_price for position in snapshot.positions}
-        rows = []
+        protection_rows = []
         for symbol, state in protection.items():
             if symbol not in open_symbols:
                 continue
@@ -311,9 +408,16 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
                 row["Active Tranches"] = f"{getattr(state, 'active_tranches', 1)}/{getattr(config, 'max_tranches', 2)}"
                 estimate = state.quantity * max(current_prices[symbol], state.entry)
                 row["Remaining Risk Budget ($)"] = money(max(Decimal(0), config.maximum_allowed_loss - estimate))
-            rows.append(row)
-        st.dataframe(rows, hide_index=True, width="stretch")
+            protection_rows.append(row)
+        st.dataframe(protection_rows, hide_index=True, width="stretch")
         st.caption("SH budget uses the last observed price. Authority checks the combined position at the order limit.")
+
+    if not advanced_mode() and protection.keys() & open_symbols:
+        for symbol, state in protection.items():
+            if symbol in open_symbols:
+                name = "Fund that targets market declines" if symbol == "SH" else symbol
+                st.caption(f"{name} · Monitored exit threshold {money(state.stop_floor)} · "
+                           f"Profit target {money(state.target_price)}. Orders can fill beyond these levels.")
 
     cols = st.columns(4)
     cards = [
@@ -373,7 +477,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
         for position in snapshot.positions:
             position_rows.append(
                 {
-                    "Symbol": position.symbol,
+                    "Symbol": position.symbol if advanced_mode() or position.symbol != "SH" else "Fund for market declines",
                     "Qty": str(position.qty),
                     "Market Value": money(position.market_value),
                     "Cost Basis": money(position.cost_basis),
@@ -532,10 +636,6 @@ def sidebar_controls() -> BetaSessionConfig:
         if not st.session_state.get("daily_loss_slider_v2"):
             reset_cycle_scheduling()
             st.session_state.daily_loss_slider_v2 = True
-        position_cap = st.slider(
-            "Position Cap", 1, 5, 5, on_change=reset_cycle_scheduling, help="Maximum managed option spreads.",
-        )
-        share_cap = st.slider("SH Share Position Cap", 1, 1000, 250, on_change=reset_cycle_scheduling)
         proposal_loss = st.slider(
             "Per-Proposal Max Loss", 25, 5000, 150, step=5, format="$%d", on_change=reset_cycle_scheduling,
             help="Caps the full cost of an SH entry. Option spreads retain their $150 ceiling.",
@@ -545,16 +645,6 @@ def sidebar_controls() -> BetaSessionConfig:
             reset_cycle_scheduling()
             st.session_state.share_profit_controls_v1 = True
         take_profit = st.slider("Take-Profit (%)", 0.5, 5.0, 1.5, step=0.1, on_change=reset_cycle_scheduling)
-        trailing_stop = st.slider(
-            "Trailing Stop (%)", 0.2, 2.0, 0.4, step=0.1, on_change=reset_cycle_scheduling,
-            help="Activates at a 0.5% observed gain. The stop floor then follows the highest observed price.",
-        )
-        require_trend = st.toggle(
-            "Require Profit-First Trend Pre-Filter",
-            value=False,
-            help="Restrict paper entries to confirmed trend regimes using the full Profit-First market check.",
-            on_change=reset_cycle_scheduling,
-        )
         allow_short = st.toggle(
             "Allow Short Selling (Long + Short)",
             value=True, on_change=reset_cycle_scheduling,
@@ -566,6 +656,22 @@ def sidebar_controls() -> BetaSessionConfig:
             help="SH targets the inverse of one day’s market move. Its results can differ over multiple days. "
                  "This requests an exit five minutes before the scheduled close when Auto-Session is active.",
         )
+        risk_panel = nullcontext() if advanced_mode() else st.expander("Customize Risk & Strategy Parameters")
+        with risk_panel:
+            position_cap = st.slider(
+                "Position Cap", 1, 5, 5, on_change=reset_cycle_scheduling, help="Maximum managed option spreads.",
+            )
+            share_cap = st.slider("SH Share Position Cap", 1, 1000, 250, on_change=reset_cycle_scheduling)
+            trailing_stop = st.slider(
+                "Trailing Stop (%)", 0.2, 2.0, 0.4, step=0.1, on_change=reset_cycle_scheduling,
+                help="Activates at a 0.5% observed gain. The stop floor then follows the highest observed price.",
+            )
+            require_trend = st.toggle(
+                "Require Profit-First Trend Pre-Filter",
+                value=False,
+                help="Restrict paper entries to confirmed trend regimes using the full Profit-First market check.",
+                on_change=reset_cycle_scheduling,
+            )
         config = BetaSessionConfig(
             alpaca_key=key.strip(),
             alpaca_secret=secret.strip(),
@@ -751,15 +857,37 @@ STRATEGY_PLAYBOOK = {
 }
 
 
+PLAIN_STRATEGIES = {
+    "auto_regime": "Adapt to market conditions",
+    "baseline_rule": "Follow the trend",
+    "rsi_mean_reversion": "Watch for a rebound or reversal",
+    "momentum_breakout": "Follow a breakout",
+    "ai_provider": "Use an AI recommendation",
+}
+
+PLAIN_ADAPTIVE_GUIDE = (
+    "Checks whether prices are trending, moving sideways, or moving more sharply than usual. "
+    "It then chooses a rule suited to those conditions.",
+    "Changing conditions where no single rule fits every market.",
+    "Uses completed price bars. Live news can inform a second opinion when an AI key is connected.",
+)
+
+
 def render_strategy_guide(config: BetaSessionConfig) -> None:
     strategy = getattr(config, "strategy", None)
     mode = strategy.base_rule_type if strategy else getattr(config, "signal_mode", "baseline_rule")
-    summary, market, caution = STRATEGY_PLAYBOOK[mode]
+    summary, market, caution = (
+        PLAIN_ADAPTIVE_GUIDE if mode == "auto_regime" and not advanced_mode() else STRATEGY_PLAYBOOK[mode]
+    )
+    title = STRATEGY_LABELS[mode] if advanced_mode() else PLAIN_STRATEGIES[mode]
     with st.container(border=True):
-        st.markdown(f"**What This Strategy Does · {STRATEGY_LABELS[mode]}**")
+        st.markdown(f"**What This Strategy Does · {title}**")
         st.markdown(f"{summary}\n\n**Best Market:** {market}  \n**Watch Out For:** {caution}")
         short_enabled = getattr(config, "allow_short", False) and (strategy is None or strategy.allow_short)
-        if short_enabled:
+        if short_enabled and not advanced_mode():
+            st.caption("The strategy can respond to rising or falling prices. In paper trading, a downward "
+                       "signal uses a fund designed to rise when the market falls. It can still lose value.")
+        elif short_enabled:
             st.caption("Historical replay can go long on upward signals and short on downward signals. "
                        "In live paper mode, bearish signals route to bounded-risk inverse ETF SH "
                        "(ProShares Short S&P 500) to preserve capped-loss safety.")
@@ -767,6 +895,7 @@ def render_strategy_guide(config: BetaSessionConfig) -> None:
             st.caption("Long-only mode. The strategy can enter longs or stay flat.")
         if strategy:
             st.text(f"Custom strategy: {strategy.strategy_name}")
+        if strategy and advanced_mode():
             if mode == "baseline_rule":
                 st.caption(f"Fast SMA: {strategy.param_1} bars · Slow SMA: {strategy.param_2} bars")
             elif mode == "rsi_mean_reversion":
@@ -945,7 +1074,7 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
             stop_auto_session(reason)
             st.rerun()
         if report.status in {"TRAILING_PROFIT_EXIT", "TAKE_PROFIT_EXIT"}:
-            st.success(f"{report.status} · {report.message}")
+            st.success(f"{report.status} · {report.message}" if advanced_mode() else plain_report(report))
     if report is None or report.status == "HOLD":
         refresh_paper_connection(config, clock=clock)
     if st.session_state.get("paper_connection") != "verified":
@@ -1006,6 +1135,13 @@ def open_decision_log() -> None:
 
 def position_lifecycle_guide() -> None:
     with st.expander("How Positions Open, Flip & Close (Overnight Protection)"):
+        if not advanced_mode():
+            st.write(
+                "The app checks loss and profit thresholds while Auto-Session runs. It stops new entries "
+                "30 minutes before the scheduled close and can request an exit five minutes before close. "
+                "An open order can delay a close. Prices can move beyond a monitored threshold before an order fills."
+            )
+            return
         st.markdown(
             "1. **Bullish signal → SPY upside exposure.** The beta uses a defined-risk SPY call spread "
             "for eligible bullish signals.\n"
@@ -1077,7 +1213,14 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     if st.session_state.get("live_decisions"):
         _, last = st.session_state.live_decisions[-1]
         text = f"{last.message} ({last.reason})"
-        if last.status == "SUBMITTED":
+        if not advanced_mode():
+            if last.status == "SUBMISSION_UNCONFIRMED":
+                st.warning(plain_decision(last.reason, "The order result is unclear. Check broker orders."))
+            elif last.authority_status == "REJECTED":
+                st.warning("Authority rejected this proposal. " + plain_decision(last.reason))
+            else:
+                st.info(plain_report(last))
+        elif last.status == "SUBMITTED":
             st.success(f"EXECUTED · {text} Fill status is in Recent Broker Orders.")
         elif last.status in ("EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED",
                          "STALE_ORDER_CANCELED", "OPEN_ORDERS_CANCELED", "RISK_STOP_EXIT", "TAKE_PROFIT_EXIT", "TRAILING_PROFIT_EXIT"):
@@ -1271,10 +1414,14 @@ def render_forward_ledger() -> None:
         "but do not identify LockeanAuthority as the source of each rejection."
     )
     for event in ledger["events"]:
-        with st.expander(f'{event["date"]} · {event["status"]} · {event["rule"]}'):
-            st.text(f'Logged rule: {event["rule"]}')
-            st.text(f'Source log SHA-256: {event["source_log_sha256"]}')
-            st.caption(f'Log line {event["source_line"]}')
+        reason = event["rule"] if advanced_mode() else plain_decision(event["rule"])
+        with st.expander(f'{event["date"]} · {event["status"].title()} · {reason}'):
+            if advanced_mode():
+                st.text(f'Logged rule: {event["rule"]}')
+                st.text(f'Source log SHA-256: {event["source_log_sha256"]}')
+                st.caption(f'Log line {event["source_line"]}')
+            else:
+                st.write(reason)
 
     st.subheader("Verified Pre-R&D Forward-Test Paper Ledger (Sep 4–Oct 19, 2026)")
     st.caption(
@@ -1304,11 +1451,20 @@ def decision_log() -> None:
     st.subheader("Paper Decisions")
     recent = st.session_state.get("live_decisions", ())
     if recent:
-        st.dataframe(
-            [{"time": at.isoformat(), **asdict(report)} for at, report in reversed(recent)],
-            hide_index=True,
-        )
-        st.caption("Receipt fingerprints identify the signed proposal when available. Rule details reflect recorded Authority outcomes.")
+        if advanced_mode():
+            st.dataframe(
+                [{"time": at.isoformat(), **asdict(report)} for at, report in reversed(recent)],
+                hide_index=True,
+            )
+            st.caption("Receipt fingerprints identify the signed proposal when available. Rule details reflect recorded Authority outcomes.")
+        else:
+            st.dataframe([{
+                "Time": at.isoformat(),
+                "Decision": plain_report(report),
+                "Authority": {"AUTHORIZED": "Approved", "REJECTED": "Rejected"}.get(
+                    report.authority_status, "No Authority decision",
+                ),
+            } for at, report in reversed(recent)], hide_index=True)
         jsonl, csv_content = paper_audit_exports(recent)
         st.download_button(
             "Download Forensic Audit Log (JSONL)", jsonl, "paper-audit.jsonl", "application/x-ndjson",
@@ -1328,12 +1484,20 @@ def decision_log() -> None:
                 ("AUTHORIZED" if row["status"] == "FILLED" else "REJECTED")
                 if row.pop("authority_reached") else "NOT_REACHED"
             )
+        if not advanced_mode():
+            rows = [{"Time": row["as_of"], "Action": row["signal"].title(), "Outcome": row["status"].replace("_", " ").title(),
+                     "Authority": row["authority"].replace("_", " ").title(),
+                     "Explanation": plain_decision(row["reason"])} for row in rows]
         st.dataframe(list(reversed(rows)), hide_index=True)
     else:
         st.caption("Run a backtest to inspect the signals and simulated authority outcomes.")
 
 
+value_hero()
+st.radio("Experience Mode", ("Simple Mode", "Advanced Mode"), horizontal=True, key="experience_mode")
 config = sidebar_controls()
+if not advanced_mode():
+    authority_summary()
 welcome()
 config = select_strategy(config)
 live, sandbox, log = st.tabs(

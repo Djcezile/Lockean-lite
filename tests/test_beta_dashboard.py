@@ -177,7 +177,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     control(app.button, "Execute 1 Automated SPY Cycle (Paper)").click().run()
     assert not app.exception
     assert control(app.button, "Execute 1 Automated SPY Cycle (Paper)").disabled
-    assert any("SUBMISSION_UNCONFIRMED" in warning.value for warning in app.warning)
+    assert any("The broker did not confirm the order" in warning.value for warning in app.warning)
     config, = cycle.call_args.args
     assert (config.signal_mode, config.openai_key) == ("ai_provider", "tester-openai")
 
@@ -347,6 +347,7 @@ def test_auto_session_stops_on_fresh_closed_clock_before_submission(monkeypatch)
 ])
 def test_strategy_guide_renders_in_live_and_sandbox(mode, title, excerpt):
     app = AppTest.from_file(str(APP)).run()
+    app.radio(key="experience_mode").set_value("Advanced Mode").run()
     control(app.selectbox, "Strategy Selector").select(mode).run()
     assert not app.exception
     assert sum(f"What This Strategy Does · {title}" in item.value for item in app.markdown) == 2
@@ -520,7 +521,7 @@ def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeyp
                          ("Unrealized P&L", "+$1.25")]:
         assert any(escape(label) in item.value and value in item.value for item in app.markdown)
     assert any("LOCKEAN SESSION CONTROLS" in item.value for item in app.markdown)
-    assert any("Symbol" in table.value and "SH" in table.value["Symbol"].tolist() for table in app.dataframe)
+    assert any("Symbol" in table.value and "Fund for market declines" in table.value["Symbol"].tolist() for table in app.dataframe)
     assert any("Status" in table.value and "filled" in table.value["Status"].tolist() for table in app.dataframe)
 
 
@@ -558,7 +559,7 @@ def test_zero_key_audit_center_shows_historical_paper_ledger():
     assert not app.exception
     assert any("Real Sanitized Paper Decisions & Rejections" in heading.value for heading in app.subheader)
     assert any("Verified Pre-R&D Forward-Test Paper Ledger" in heading.value for heading in app.subheader)
-    assert any("entry_conflicts_with_pending_exit_order" in panel.label for panel in app.expander)
+    assert any("blocked a new entry while an exit order was open" in panel.label for panel in app.expander)
     ledger, = [table.value for table in app.dataframe if "Approved submissions" in table.value]
     assert len(ledger) == 28
     assert ledger["Date"].iloc[-1] == "2026-10-19"
