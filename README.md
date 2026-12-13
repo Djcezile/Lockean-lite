@@ -1,17 +1,45 @@
 # Lockean Lite
 
-**Profit is the proof. Everything else must earn its place.**
+Lockean Lite is built for **retail algo and paper traders who want hard, deterministic risk guardrails on AI trading decisions**.
 
-Lockean Lite exists to maximize **durable net profitability** in Alpaca paper
-trading. Every component must create profit, preserve profit, scale profit, or
-prove profit. Architecture, safety, and presentation are supporting systems,
-not substitutes for positive net P&L.
+> **AI proposes → Lockean Authority verifies hard loss caps → Only cryptographically signed proposals reach Alpaca Paper.**
 
-The permanent authority boundary remains non-negotiable:
+[Open the closed beta](https://lockean-lite.streamlit.app/) · [Explore the verified ledger](src/lockean_lite/data/verified_forward_ledger.json) · [Architecture and proof site](https://djcezile.github.io/Lockean-lite/)
 
-Lockean Lite was built for the **Alpaca AI Trading Agents Hackathon** around one question:
+**Paper trading only.** The beta has no live-money authority. Historical results and passing tests do not establish profitability.
 
-> **Who should have the authority to turn an AI trading decision into an action involving capital?**
+## Start without API keys
+
+**Zero-Key Read-Only Verified Demo Mode** opens in the Live Control Room. Pick any of **28 historical paper sessions from Sep 4 – Oct 19, 2026**, including gains, losses, risk-only monitoring and days without new trades. Inspect six sanitized decisions alongside the daily records. The [ledger](src/lockean_lite/data/verified_forward_ledger.json) includes **34 SHA-256 source log hashes** for comparison with the original logs.
+
+- **Simple Mode** explains approvals, holds and rejections in plain English while keeping losses visible.
+- **Advanced Mode** shows recorded rule codes and source hashes. Connected sessions also show indicator telemetry and available receipt fingerprints in the Decision & Authority Log.
+
+An order submission does not confirm a fill. Some historical rejections lack a recorded decision-maker. Missing figures remain unknown. The explorer never displays a simulated live balance.
+
+## What you can do in the closed beta
+
+| Area | How it works |
+|---|---|
+| Strategy selection | **Auto-Regime · Adaptive** uses trend strength (ADX) and volatility expansion (ATR) to choose RSI Mean Reversion, SMA Trend Crossover or Momentum Breakout. Choose a preset directly or use the no-code Custom Strategy Builder. Live Alpaca SPY news supplies optional AI context and cannot authorize trades. |
+| Backtest Sandbox | Replay historical bars or try built-in sample bars without keys. Compare returns, drawdown, win rate and simulated fills. Backtests are separate from verified paper sessions and never change the account. |
+| Connected Control Room | Enter your own Alpaca Paper keys in the sidebar and select **Test Paper Connection**. Verification unlocks paper controls. Run one cycle or start an Auto-Session with the Live Control Room tab open. Deterministic rules need no OpenAI key. |
+| Decision & Authority Log | Inspect proposals, risk checks and recorded outcomes. Download session decisions as JSONL or CSV. |
+
+### Multi-share sizing and intraday protection
+
+- **Bullish signals** can propose SPY bull call debit spreads. **Bearish signals** can propose cash-funded purchases of the daily inverse ETF SH when enabled. Lockean Authority caps SH principal at `quantity × limit_price <= max_loss_per_proposal`. A monitored stop cannot increase this budget.
+- **Two tranches maximum.** A second SH entry requires the monitored stop floor to be strictly above the first position’s average entry. Combined shares must fit the share cap and combined principal at the proposed limit must fit the loss cap.
+- **Profit protection.** At a recorded gain of +0.5%, the monitored stop floor rises to at least entry plus $0.02. The default trailing stop follows the observed peak by 0.4%. Trailing-profit, take-profit and manual flatten exits start a 15-minute re-entry cooldown.
+- **Regular trading days.** New entries stop at **3:30 PM ET**. With Auto-Flatten enabled, a running cycle from **3:55 PM ET** requests closure of eligible SPY and SH shares. These windows follow the scheduled close by 30 and 5 minutes respectively, including early closes.
+
+Keep the browser session active on the Live Control Room tab. Monitoring runs on cycle ticks. Missed ticks, price gaps and unfilled orders can leave positions open or cause losses beyond a monitored exit threshold. Check broker fills before assuming a position is closed.
+
+### Separation of Powers in GitHub Actions
+
+The [automation harness](AUTOMATION_HARNESS.md) triages `[Beta Feedback]` issues. The owner can apply `ai-build` to request one allowlisted dashboard caption edit. Passing tests permit a draft PR on a separate branch. The workflows never approve or merge it. The daily digest reports feedback, open drafts and test health on `main`.
+
+## Separation of Powers in trading
 
 The AI may analyze the market and decide `TRADE` or `NO_TRADE`, but it cannot authorize itself and cannot reach the broker directly. A separate Lockean Authority validates trusted evidence, proposal integrity, defined risk, account eligibility, and policy. If authorized, it issues a short-lived cryptographically authenticated receipt bound to the exact proposal fingerprint. A separate Execution Gateway must verify that receipt before an Alpaca paper order can be submitted.
 
@@ -25,7 +53,7 @@ and infrastructure expense is measured, Lockean explicitly reports all-in net
 P&L as unknown. Trade count, AI activity, test count, and presentation quality
 are not business outcomes.
 
-The normal launcher now uses `profit_first` mode:
+The separate command-line launcher uses `profit_first` mode:
 
 - never trade merely to exercise the lifecycle or fill a log;
 - prefer cash when evidence is incomplete, mixed, stale, or economically weak;
@@ -41,20 +69,9 @@ The normal launcher now uses `profit_first` mode:
   untracked operating costs and unknown all-in net P&L.
 
 This is a selective **experimental strategy contract**, not a profitability
-claim. Live-capital authority remains disabled until a strategy earns promotion
-through positive out-of-sample paper evidence.
+claim. Live-capital authority is disabled. Paper results cannot grant it.
 
-## Live Demo
-
-- **Live Alpaca Paper Control Room:** https://lockean-lite.streamlit.app/
-- **Static architecture / proof site:** https://djcezile.github.io/Lockean-lite/
-- **Source:** https://github.com/Djcezile/Lockean-lite
-
-The Streamlit Control Room is read-only. It refreshes from the same Alpaca paper account the autonomous session trades and displays live equity, total P&L, day P&L, unrealized P&L, cash, buying power, options buying power, open option positions, managed-spread capacity, recent broker orders, and Alpaca's market clock.
-
----
-
-## Architecture
+## Original profit-first launcher architecture
 
 ```text
        Alpaca market data + Cboe VIX
@@ -85,7 +102,7 @@ The Streamlit Control Room is read-only. It refreshes from the same Alpaca paper
                             ↓
              positions / equity / P&L / orders
                             ↓
-              READ-ONLY CONTROL ROOM
+              ACCOUNT TELEMETRY
 ```
 
 There is no AI → broker shortcut.
@@ -108,13 +125,13 @@ The Gateway can reach Alpaca, but it cannot authorize itself. Immediately before
 
 Only then can an Alpaca paper MLEG order be submitted.
 
-### Control Room — observation only
+### Web Control Room
 
-The dashboard reads Alpaca account state, positions, orders, P&L and clock. It does not import the autonomous trading loop, mint Authorization Receipts, or submit orders.
+The dashboard reads account state, positions, orders, P&L and the market clock.
+Verified users can request paper actions through the backend. The dashboard
+cannot mint receipts, authorize proposals or submit entry orders directly.
 
----
-
-## Autonomous Paper Session
+## Command-line autonomous paper session
 
 Lockean Lite now runs continuously from one command against the linked Alpaca
 paper account. The launcher creates the repository `logs` directory when
@@ -132,7 +149,7 @@ The launcher owns the approved profit-first arguments so the terminal command
 cannot silently omit a safety control. Local log contents remain excluded from
 Git by `.gitignore`.
 
-Current session controls:
+These controls apply to the launcher and differ from the web beta settings.
 
 - Alpaca **paper-only** trading client
 - `profit_first` judgment with no activity-generation bias
@@ -175,7 +192,7 @@ Current session controls:
 
 The runner does not simulate P&L. Orders are submitted to Alpaca paper trading, and subsequent account equity, positions and P&L are read back from Alpaca.
 
-### Scheduled Windows paper sessions
+### Optional Windows scheduling outside the web beta
 
 The repository now contains the scheduler sources under `ops/windows` and the
 read-only planning/watchdog code under `lockean_lite.automation`. Deployment is
@@ -203,7 +220,7 @@ and zero trades. The strategy remains experimental.
 
 ---
 
-## Final Hackathon Proof
+## Original Alpaca AI Trading Agents Hackathon evidence
 
 | Proof | Result |
 |---|---|
@@ -211,7 +228,7 @@ and zero trades. The strategy remains experimental.
 | **Independent risk rejection** | Trusted repricing produced **$164 maximum loss** against a **$150 policy limit**; no broker order was submitted |
 | **Independent authorization** | A compliant proposal received a signed short-lived proposal-bound Authorization Receipt while broker submission still remained `NO` |
 | **Independent execution** | The Gateway verified exact authority and Alpaca independently confirmed a real paper **MLEG order FILLED at $0.89** |
-| **Live portfolio telemetry** | The same Alpaca paper account feeds positions, orders, equity and P&L into the public Control Room |
+| **Live portfolio telemetry** | The original demonstration displayed positions, orders, equity and P&L from the same paper account |
 | **Persistent autonomy** | A market-clock-aware session runner repeats autonomous evaluation cycles while portfolio and loss limits remain satisfied |
 
 ### Risk drift rejection
@@ -276,7 +293,7 @@ Lockean derives:
 maximum loss = trusted net debit × 100 × contracts
 ```
 
-Current per-proposal policy ceiling:
+The hackathon demonstration used this per-proposal policy ceiling.
 
 ```text
 $150 maximum allowed loss
@@ -299,7 +316,7 @@ The AI may see that ceiling as planning context, but only Lockean can determine 
 9. Invalid authority prevents downstream broker interaction.
 10. Pending broker orders consume portfolio capacity.
 11. The autonomous session stops adding exposure at configured position and daily-loss limits.
-12. The public dashboard is observation-only and cannot authorize or execute.
+12. The zero-key explorer is read-only. Verified paper controls cannot bypass independent authorization or gateway verification.
 13. Alpaca paper state is the source of truth for fills, positions, equity and P&L.
 
 ---
@@ -316,7 +333,7 @@ The AI may see that ceiling as planning context, but only Lockean can determine 
 - HMAC-SHA256 authenticated Authorization Receipts
 - immutable proposal fingerprints
 - Alpaca MLEG DAY limit orders
-- Streamlit live read-only telemetry dashboard
+- Streamlit verified session explorer and authenticated paper controls
 - pytest contract and integration suite
 
 ---
@@ -333,11 +350,10 @@ python -m pip install -e ".[dev]"
 python -m pytest -q
 ```
 
-Current verified engineering seal:
+Verified on [`b34ecc6`](https://github.com/Djcezile/Lockean-lite/commit/b34ecc6) with `python -m pytest -q`
 
 ```text
-403 passed
-0 regressions
+1,075 passed, 0 failures
 ```
 
 ---
@@ -345,9 +361,7 @@ Current verified engineering seal:
 ## Scope
 
 Lockean Lite is an experimental profitability research and autonomous execution
-prototype operating against **Alpaca paper trading only**. It currently tests
-one defined-risk SPY options vertical slice rather than claiming to be a
-complete production portfolio platform or a profitable strategy.
+prototype operating against **Alpaca paper trading only**. Its SPY spread and SH share strategies remain experimental. It is neither a complete production portfolio platform nor a proven profitable strategy.
 
 Its central thesis is:
 
