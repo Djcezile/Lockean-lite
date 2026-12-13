@@ -37,7 +37,6 @@ from decimal import Decimal
 from functools import lru_cache
 from html import escape
 from io import StringIO
-from types import SimpleNamespace
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -62,10 +61,7 @@ from lockean_lite.beta_session import (
 )
 from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.forward_ledger import load_ledger
-from lockean_lite.paper_portfolio_snapshot import (
-    create_paper_portfolio_snapshot,
-    read_live_paper_portfolio_snapshot,
-)
+from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -299,25 +295,78 @@ def authority_summary() -> None:
                    "See the Decision & Authority Log for details.")
 
 
-def live_control_room(config: BetaSessionConfig) -> None:
-    telemetry = st.session_state.get("paper_telemetry")
-    snapshot, clock = telemetry[:2] if telemetry else (demo_snapshot(), None)
-    market_colour, market_text = paper_market_badge(clock)
-    source = "ALPACA PAPER • ACCOUNT TELEMETRY" if clock else "PAPER ACCOUNT • SYNTHETIC DEMO"
-    description = (
-        "View your paper account and trigger a single SPY decision."
-        if clock else "Explore a sample paper account or connect your own in the sidebar."
+def verified_session_explorer() -> None:
+    st.subheader("Read-Only Verified Demo Mode (Historical Paper Sessions: Sep 4 – Oct 19, 2026)")
+    st.info(
+        "Exploring verified historical paper sessions (Sep 4 – Oct 19, 2026, including losses and no-trade days). "
+        "Connect free Alpaca Paper API keys in the left sidebar to unlock live paper execution."
     )
+    try:
+        ledger = load_ledger()
+    except (OSError, ValueError):
+        st.warning("The historical paper ledger is unavailable.")
+        return
 
+    days = {day["date"]: day for day in ledger["days"]}
+    with st.container(border=True):
+        selected = st.selectbox("Verified paper session", list(days), key="verified_date")
+        day = days[selected]
+        status = {
+            "no_completed_entry_cycles_recorded": "No entry checks completed.",
+            "no_entry_submissions_recorded": "No entry submissions were recorded.",
+            "paper_entries_submitted": "The system submitted paper entries.",
+            "risk_only": "Risk monitoring only. New entries were disabled.",
+        }[day["status"]]
+        st.markdown(f'**{day["session_label"]}** · {status}')
+        pnl = day["broker_day_pnl_usd"]
+        basis = {"last_logged_snapshot": "Last logged snapshot", "session_summary": "Session summary"}
+        cards = [
+            tile("Broker day P&L", money(Decimal(pnl), signed=True) if pnl is not None else "Unknown",
+                 basis.get(day["broker_day_pnl_basis"], "Not recorded"),
+                 pnl_colour(Decimal(pnl)) if pnl is not None else INK),
+            tile("Approved & submitted", str(day["approved_submissions"]), "Paper entries"),
+            tile("Held", str(day["held"]), "No entry submitted"),
+            tile("Rejected", str(day["rejected"]), "Blocked cycles"),
+        ]
+        for column, card in zip(st.columns(len(cards)), cards):
+            column.markdown(card, unsafe_allow_html=True)
+        st.caption(
+            f'{day["cycle_attempts"]} attempts · {day["evaluated_cycles"]} evaluated · '
+            f'{day["waiting"]} waiting · {day["errors"]} errors. '
+            "A submission does not confirm a fill. Broker day P&L can include earlier positions."
+        )
+        if advanced_mode():
+            with st.expander("Session source logs · SHA-256"):
+                for digest in day["source_log_sha256"]:
+                    st.text(digest)
+
+    st.markdown("**Explore six recorded decisions across all dates**")
+    render_historical_events(ledger["events"])
+
+
+def live_control_room(config: BetaSessionConfig) -> None:
+    if st.session_state.get("paper_connection") != "verified":
+        reset_cycle_scheduling()
+        verified_session_explorer()
+        with st.expander("Live paper controls · locked until connection verified"):
+            render_strategy_guide(config)
+            render_cycle_action(config, None)
+        return
+
+    render_strategy_guide(config)
+    telemetry = st.session_state.get("paper_telemetry")
+    snapshot, clock = telemetry[:2] if telemetry else (None, None)
+    market_colour, market_text = paper_market_badge(clock)
+    account_status = escape(snapshot.status) if snapshot else "UNAVAILABLE"
     st.markdown(
         f"""
         <div class="hero">
-          <div class="eyebrow">{source}</div>
+          <div class="eyebrow">ALPACA PAPER • ACCOUNT TELEMETRY</div>
           <h1>Lockean Lite Control Room</h1>
-          <p>{description}</p>
+          <p>View your paper account and trigger a single SPY decision.</p>
           <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
             <span class="pill"><span class="dot" style="background:{market_colour}"></span>{market_text}</span>
-            <span class="pill"><span class="dot" style="background:{GREEN}"></span>ACCOUNT {escape(snapshot.status)}</span>
+            <span class="pill"><span class="dot" style="background:{GREEN}"></span>ACCOUNT {account_status}</span>
           </div>
         </div>
         """,
@@ -379,18 +428,16 @@ def render_market_news(config: BetaSessionConfig) -> None:
 
 def paper_market_badge(clock) -> tuple[str, str]:
     if clock is None:
-        return AMBER, "DEMO"
+        return AMBER, "CLOCK UNAVAILABLE"
     return (GREEN, "MARKET OPEN") if clock.is_open else (AMBER, "MARKET CLOSED")
 
 
 def render_paper_telemetry(config: BetaSessionConfig) -> None:
     telemetry = st.session_state.get("paper_telemetry")
     if telemetry is None:
-        snapshot, clock, rows, refreshed = demo_snapshot(), None, [], None
-        if st.session_state.get("paper_connection") == "verified":
-            st.warning("Account telemetry is unavailable. Showing the demo snapshot.")
-    else:
-        snapshot, clock, rows, refreshed = telemetry
+        st.warning("Account telemetry is unavailable. Refresh paper telemetry to try again.")
+        return
+    snapshot, clock, rows, refreshed = telemetry
     market_colour, market_text = paper_market_badge(clock)
     render_market_news(config)
     protection = st.session_state.get("share_profit_state", {})
@@ -563,14 +610,6 @@ def paper_client(config: BetaSessionConfig):
         client._session.close()
 
 
-def demo_snapshot():
-    account = SimpleNamespace(
-        status="DEMO", currency="USD", equity="100480", last_equity="100300",
-        cash="100480", buying_power="100480", options_buying_power="100480",
-    )
-    return create_paper_portfolio_snapshot(account=account, positions=())
-
-
 def cancel_queued_cycle() -> None:
     st.session_state.pop("queued_paper_cycle", None)
 
@@ -716,7 +755,7 @@ def welcome() -> None:
         demo, paper = st.columns(2)
         with demo:
             st.markdown("**Option A · Instant Test Drive**")
-            st.write("View sample account telemetry or run an SMA backtest on built-in synthetic SPY bars. No keys required.")
+            st.write("Explore verified historical paper sessions or run an SMA backtest on built-in synthetic SPY bars. No keys required.")
         with paper:
             st.markdown("**Option B · Full Paper Trading**")
             st.markdown(
@@ -1106,7 +1145,7 @@ def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
                 st.rerun()
         else:
             can_start = not blocked and not st.session_state.get("queued_paper_cycle")
-            if st.button("Start Auto-Session", disabled=not can_start):
+            if st.button("Start Auto-Session", disabled=not can_start) and can_start:
                 try:
                     clock = read_auto_clock(config)
                     if not clock.is_open or clock.timestamp >= clock.next_close:
@@ -1183,12 +1222,13 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         "Lockean Authority & Risk Check → Alpaca Paper Order Submission (if approved)."
     )
     execute, flatten, cancel = st.columns(3)
-    if execute.button("Execute 1 Automated SPY Cycle (Paper)", type="primary", disabled=cycle_disabled):
+    if execute.button("Execute 1 Automated SPY Cycle (Paper)", type="primary", disabled=cycle_disabled) and not cycle_disabled:
         run_and_record_paper_cycle(config)
+    exit_locked = not connected or st.session_state.get("paper_reconciliation_required", False)
     if flatten.button(
         "Flatten Open Positions Now",
-        disabled=not connected or st.session_state.get("paper_reconciliation_required", False),
-    ):
+        disabled=exit_locked,
+    ) and not exit_locked:
         reset_cycle_scheduling()
         with st.spinner("Requesting paper share closes…"):
             report = beta_session.flatten_beta_positions(config)
@@ -1198,8 +1238,8 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     if cancel.button(
         "Cancel Open Orders",
         help="Requests cancellation of unfilled SPY and SH paper entries. Exit orders are left in place.",
-        disabled=not connected or st.session_state.get("paper_reconciliation_required", False),
-    ):
+        disabled=exit_locked,
+    ) and not exit_locked:
         reset_cycle_scheduling()
         with st.spinner("Requesting paper order cancellations…"):
             report = beta_session.cancel_beta_open_orders(config)
@@ -1401,6 +1441,29 @@ def paper_audit_exports(records) -> tuple[str, str]:
     return jsonl, output.getvalue()
 
 
+def render_historical_events(events) -> None:
+    st.caption(
+        "Examples from historical beta logs. The logs record cycle outcomes and rule codes "
+        "but do not identify LockeanAuthority as the source of each rejection."
+    )
+    for event in events:
+        reason = event["rule"]
+        if not advanced_mode():
+            if reason == "paper_order_submitted":
+                reason = "Approved and submitted. The log does not specify why it passed or confirm a fill."
+            elif reason == "autonomous_contract_quantity_must_be_one":
+                reason = "The proposal did not meet the one-contract rule."
+            else:
+                reason = plain_decision(reason)
+        with st.expander(f'{event["date"]} · {event["status"].title()} · {reason}'):
+            if advanced_mode():
+                st.text(f'Logged rule: {event["rule"]}')
+                st.text(f'Source log SHA-256: {event["source_log_sha256"]}')
+                st.caption(f'Log line {event["source_line"]}')
+            else:
+                st.write(reason)
+
+
 def render_forward_ledger() -> None:
     try:
         ledger = load_ledger()
@@ -1409,19 +1472,7 @@ def render_forward_ledger() -> None:
         return
 
     st.subheader("Real Sanitized Paper Decisions & Rejections")
-    st.caption(
-        "Examples from historical beta logs. The logs record cycle outcomes and rule codes "
-        "but do not identify LockeanAuthority as the source of each rejection."
-    )
-    for event in ledger["events"]:
-        reason = event["rule"] if advanced_mode() else plain_decision(event["rule"])
-        with st.expander(f'{event["date"]} · {event["status"].title()} · {reason}'):
-            if advanced_mode():
-                st.text(f'Logged rule: {event["rule"]}')
-                st.text(f'Source log SHA-256: {event["source_log_sha256"]}')
-                st.caption(f'Log line {event["source_line"]}')
-            else:
-                st.write(reason)
+    render_historical_events(ledger["events"])
 
     st.subheader("Verified Pre-R&D Forward-Test Paper Ledger (Sep 4–Oct 19, 2026)")
     st.caption(
@@ -1507,7 +1558,6 @@ live, sandbox, log = st.tabs(
 if st.session_state.get("dashboard_tab", LIVE_TAB) != LIVE_TAB:
     stop_auto_session("Stopped because the Live Control Room tab was left.")
 with live:
-    render_strategy_guide(config)
     live_control_room(config)
 with sandbox:
     render_strategy_guide(config)
