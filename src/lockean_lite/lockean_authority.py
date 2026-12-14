@@ -9,7 +9,7 @@ from lockean_lite.risk_calculation import (
 )
 from lockean_lite.trade_proposal import (
     INVERSE_ETF_ADD_STRATEGY, INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP,
-    PAPER_SHARE_SYMBOLS, TradeProposal,
+    PAPER_SHARE_SYMBOLS, TradeProposal, SPY_SHARE_ENTRY, VERTICALS, VERTICAL_CLOSE, vertical_symbols,
 )
 from lockean_lite.paper_account_snapshot import PaperAccountSnapshot
 
@@ -86,7 +86,12 @@ class LockeanAuthority:
        maximum_allowed_loss: Decimal | None = None,
        authorization_signing_key: bytes | None = None,
        *, allow_beta_inverse_etf: bool = False, allow_beta_share_close: bool = False,
+       beta_contract_cap: int | None = None, allow_beta_spy: bool = False,
+       allow_vertical_close: bool = False,
    ):
+       self.beta_contract_cap = beta_contract_cap
+       self.allow_beta_spy = allow_beta_spy
+       self.allow_vertical_close = allow_vertical_close
        self.maximum_allowed_loss = maximum_allowed_loss
        self.allow_beta_inverse_etf = allow_beta_inverse_etf
        self.allow_beta_share_close = allow_beta_share_close
@@ -126,6 +131,7 @@ class LockeanAuthority:
         share_holding: PaperShareHolding | None = None,
         inverse_etf_tranche: InverseEtfTranche | None = None,
         inverse_etf_share_cap: int = 1000,
+        spread_holding=None, close_credit: Decimal | None = None,
     ) -> AuthorityDecision:
         if proposal.strategy in {PAPER_SHARE_CLOSE, PAPER_SHARE_RISK_STOP} and self.allow_beta_share_close:
             return self._evaluate_share_close(proposal, account_snapshot, share_holding)
@@ -135,14 +141,32 @@ class LockeanAuthority:
             return self._evaluate_inverse_etf(
                 proposal, account_snapshot, inverse_etf_quote, inverse_etf_tranche, inverse_etf_share_cap,
             )
-        if proposal.strategy not in SUPPORTED_STRATEGIES:
+        if proposal.strategy == SPY_SHARE_ENTRY and self.allow_beta_spy:
+            return self._evaluate_inverse_etf(
+                proposal, account_snapshot, inverse_etf_quote, inverse_etf_tranche, inverse_etf_share_cap,
+            )
+        if proposal.strategy in VERTICAL_CLOSE and self.allow_vertical_close:
+            return self._evaluate_vertical_close(proposal, account_snapshot, spread_holding, close_credit)
+        if proposal.strategy in VERTICALS and self.beta_contract_cap is not None:
+            try:
+                vertical_symbols(proposal)
+            except (ValueError, ArithmeticError):
+                return AuthorityDecision("REJECTED", "invalid_spy_vertical", proposal.proposal_id)
+            price = proposal.net_debit
+            if (type(self.beta_contract_cap) is not int or not 1 <= proposal.contracts <= self.beta_contract_cap
+                    or not self.authorization_signing_key or self.maximum_allowed_loss is None
+                    or not self.maximum_allowed_loss.is_finite() or not 0 < self.maximum_allowed_loss <= 5000
+                    or price is None or not price.is_finite() or price != price.quantize(Decimal(".01"))
+                    or price >= abs(proposal.legs[0].strike - proposal.legs[1].strike)):
+                return AuthorityDecision("REJECTED", "invalid_beta_spread_limits", proposal.proposal_id)
+        elif proposal.strategy not in SUPPORTED_STRATEGIES or self.beta_contract_cap is not None:
             return AuthorityDecision(
                 status="REJECTED",
                 reason="unsupported_strategy",
                 proposal_id=proposal.proposal_id,
             )
 
-        if proposal.contracts <= 0:
+        if type(proposal.contracts) is not int or proposal.contracts <= 0:
             return AuthorityDecision(
                 status="REJECTED",
                 reason="invalid_contract_quantity",
@@ -325,10 +349,26 @@ class LockeanAuthority:
 
         return self._authorize(proposal)
 
+   def _evaluate_vertical_close(self, proposal, account, holding, credit):
+       try:
+           symbols = vertical_symbols(proposal)
+       except (ValueError, ArithmeticError):
+           return AuthorityDecision("REJECTED", "invalid_spy_vertical", proposal.proposal_id)
+       if (holding is None or holding.underlying != "SPY"
+               or (holding.long_symbol, holding.short_symbol) != symbols
+               or holding.contracts != proposal.contracts
+               or not self.authorization_signing_key
+               or not isinstance(account, PaperCashAccount) or account.status != "ACTIVE" or account.trading_blocked
+               or credit is None or not credit.is_finite() or credit <= 0
+               or credit != credit.quantize(Decimal(".01")) or proposal.net_debit != -credit):
+           return AuthorityDecision("REJECTED", "invalid_spread_close", proposal.proposal_id)
+       return self._authorize(proposal)
+
    def _evaluate_inverse_etf(self, proposal, account, quote, tranche, share_cap) -> AuthorityDecision:
        price = proposal.net_debit
        if (
-           proposal.symbol != INVERSE_ETF_SYMBOL or type(proposal.contracts) is not int
+           proposal.symbol != ("SPY" if proposal.strategy == SPY_SHARE_ENTRY else INVERSE_ETF_SYMBOL)
+           or type(proposal.contracts) is not int
            or not 1 <= proposal.contracts <= 1000 or proposal.legs or price is None
            or not price.is_finite() or price <= 0
        ):
@@ -342,7 +382,7 @@ class LockeanAuthority:
            or tranche.quantity <= 0 or not 0 < tranche.average_entry < tranche.stop_floor < price
        ):
            reason = "pyramid_breakeven_not_confirmed"
-       elif proposal.strategy == INVERSE_ETF_STRATEGY and tranche is not None:
+       elif proposal.strategy != INVERSE_ETF_ADD_STRATEGY and tranche is not None:
            reason = "unexpected_existing_tranche"
        elif type(share_cap) is not int or not 1 <= share_cap <= 1000 or (
            proposal.contracts + (tranche.quantity if tranche else 0) > share_cap
@@ -353,7 +393,7 @@ class LockeanAuthority:
        ):
            reason = "max_loss_exceeds_limit"
        elif (
-           quote is None or quote.symbol != INVERSE_ETF_SYMBOL
+           quote is None or quote.symbol != proposal.symbol
            or not quote.fresh_at(datetime.now(timezone.utc))
            or not quote.bid.is_finite() or not quote.ask.is_finite()
            or not 0 < quote.bid <= price <= quote.ask

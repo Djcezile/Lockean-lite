@@ -3,6 +3,10 @@ from decimal import Decimal
 from html import unescape
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import streamlit as st
 
 from streamlit.testing.v1 import AppTest
 
@@ -19,12 +23,18 @@ def widget(elements, label):
     return next(element for element in elements if element.label == label)
 
 
+def demo():
+    app = AppTest.from_file(str(APP), default_timeout=15).run()
+    return widget(app.button, "Explore Verified Demo (No Keys)").click().run()
+
+
 def test_value_hero_and_simple_default_render_before_tabs():
-    app = AppTest.from_file(str(APP), default_timeout=10).run()
+    app = AppTest.from_file(str(APP), default_timeout=15).run()
     assert not app.exception
     main = list(app.main)
     hero = next(element for element in app.markdown if "<h1>Lockean Lite</h1>" in element.value)
-    assert main.index(hero) < main.index(app.tabs[0])
+    assert not app.tabs and main.index(hero) < main.index(app.button[0])
+    widget(app.button, "Explore Verified Demo (No Keys)").click().run()
     assert "hard loss cap" in hero.value and "cryptographically signed" in hero.value
     assert app.radio(key="experience_mode").value == "Simple Mode"
     assert any("Recent Authority Approvals & Rejections" in heading.value for heading in app.subheader)
@@ -52,7 +62,7 @@ def test_switch_to_advanced_preserves_controls_and_reveals_recorded_details():
         "SUBMITTED", "paper_order_submitted", "Paper submission", authority_status="AUTHORIZED",
         worst_case_principal="69.00",
     )
-    app = AppTest.from_file(str(APP), default_timeout=10).run()
+    app = demo()
     app.session_state["paper_connection"] = "verified"
     app.session_state["paper_telemetry"] = (snapshot, clock, [{"Status": "filled"}], instant)
     app.session_state["share_profit_state"] = {"SH": ShareProfitState(
@@ -88,7 +98,7 @@ def test_switch_to_advanced_preserves_controls_and_reveals_recorded_details():
 
 def test_demo_explores_verified_dates_and_decisions_in_both_modes():
     ledger = load_ledger()
-    app = AppTest.from_file(str(APP), default_timeout=10).run()
+    app = demo()
     assert not app.exception
     live = app.tabs[0]
     assert any("Read-Only Verified Demo Mode" in item.value for item in live.subheader)
@@ -128,7 +138,7 @@ def test_demo_explores_verified_dates_and_decisions_in_both_modes():
 
 
 def test_unverified_demo_locks_all_paper_actions_even_with_keys_typed():
-    app = AppTest.from_file(str(APP), default_timeout=10).run()
+    app = demo()
     for state in ("empty", "typed", "failed"):
         if state == "typed":
             app.text_input(key="paper_key").set_value("test-key")
@@ -146,3 +156,109 @@ def test_unverified_demo_locks_all_paper_actions_even_with_keys_typed():
     assert not app.exception
     assert not any(item.key == "verified_date" for item in app.selectbox)
     assert not any("100,480" in row.value for row in app.markdown)
+
+
+def test_landing_requires_explicit_demo_launch(monkeypatch):
+    chart = Mock(wraps=st.altair_chart)
+    monkeypatch.setattr(st, "altair_chart", chart)
+    app = AppTest.from_file(str(APP), default_timeout=10).run()
+    assert not app.exception
+    assert not app.tabs and not app.expander
+    assert widget(app.button, "Verify & Launch Workspace").disabled
+    widget(app.button, "Explore Verified Demo (No Keys)").click().run()
+    assert not app.exception and len(app.tabs) == 3
+    spec = chart.call_args.args[0].to_dict()
+    points = spec["data"]["values"]
+    assert len(points) == 28
+    assert points[-1]["cumulative"] == float(sum(Decimal(d["broker_day_pnl_usd"]) for d in load_ledger()["days"]))
+    assert widget(app.selectbox, "Cadence").value == 5
+
+
+@pytest.mark.parametrize("history_available", [True, False])
+def test_inline_verification_launches_intraday_chart_in_both_modes(monkeypatch, history_available):
+    from lockean_lite import beta_session
+    now = datetime(2024, 1, 3, 15, tzinfo=timezone.utc)
+    client = Mock()
+    client.get_account.return_value = SimpleNamespace(id="paper", status="ACTIVE", equity="99999", last_equity="100000")
+    client.get_clock.return_value = SimpleNamespace(is_open=True, timestamp=now, next_close=now + timedelta(hours=6))
+    client.get_all_positions.return_value = []
+    client.get_orders.return_value = []
+    if history_available:
+        client.get_portfolio_history.return_value = SimpleNamespace(timestamp=[now.timestamp()-60], equity=[100010])
+    else:
+        client.get_portfolio_history.side_effect = TimeoutError()
+    factory = Mock(return_value=client)
+    monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
+    monkeypatch.setattr(beta_session, "fetch_spy_market_news", Mock(return_value=beta_session.MarketNews()))
+    chart = Mock(wraps=st.altair_chart)
+    monkeypatch.setattr(st, "altair_chart", chart)
+    app = AppTest.from_file(str(APP), default_timeout=15).run()
+    for key in ("paper_key", "paper_secret", "ai_key"):
+        app.text_input(key=key).set_value("fake-" + key)
+    app.run()
+    app.session_state["paper_connection"] = "failed"
+    app.session_state["active_auto_session"] = SimpleNamespace()
+    app.session_state["queued_paper_cycle"] = now
+    app.run()
+    assert "active_auto_session" not in app.session_state
+    assert "queued_paper_cycle" not in app.session_state
+    widget(app.button, "Verify & Launch Workspace").click().run()
+    assert not widget(app.button, "Start Auto-Session").disabled
+    assert not app.exception
+    request = client.get_portfolio_history.call_args.kwargs["history_filter"]
+    assert (request.period, request.timeframe) == ("1D", "1Min")
+    for mode in ("Simple Mode", "Advanced Mode"):
+        app.radio(key="experience_mode").set_value(mode).run()
+        assert not app.exception
+        for key in ("paper_key", "paper_secret", "ai_key"):
+            assert app.text_input(key=key).value == "fake-" + key
+        assert not any("<h1>Lockean Lite" in row.value for row in app.markdown)
+        assert widget(app.expander, "? Guide & Safety Rules")
+        assert widget(app.selectbox, "Instrument Mode").value == "options_with_sh"
+        assert all(len(row.value.split()) <= 8 for row in app.caption)
+        spec = chart.call_args.args[0].to_dict()
+        assert spec["layer"][2]["mark"]["strokeDash"] == [5, 4]
+        assert spec["layer"][2]["data"]["values"] == [{"baseline": 100000.0}]
+        assert spec["layer"][3]["encoding"]["y"]["scale"]["zero"] is False
+        assert [layer["mark"]["color"] for layer in spec["layer"][:2]] == ["#10B981", "#EF4444"]
+        assert len(app.session_state["equity_ticks"]) == (2 if history_available else 1)
+    client.get_account.return_value.equity = "100011"
+    client.get_clock.return_value.timestamp += timedelta(seconds=10)
+    widget(app.button, "Refresh Paper Telemetry").click().run()
+    assert len(app.session_state["equity_ticks"]) == (3 if history_available else 2)
+    client.get_portfolio_history.assert_called_once()
+    widget(app.button, "Return to landing").click().run()
+    assert not app.exception and "equity_ticks" not in app.session_state
+    assert app.text_input(key="paper_key").value == ""
+
+
+def test_slate_navy_palette():
+    import tomllib
+    theme = tomllib.loads((APP.parents[1] / ".streamlit/config.toml").read_text())["theme"]
+    assert theme["backgroundColor"] == "#0B1220"
+    assert theme["secondaryBackgroundColor"] == "#131C2E"
+    assert theme["primaryColor"] == "#3B82F6" and theme["textColor"] == "#F1F5F9"
+
+
+def test_upgrade_does_not_inherit_pre_options_auto_consent(monkeypatch):
+    run_cycle = Mock(side_effect=AssertionError("Old session cannot start a new cycle"))
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", run_cycle)
+    factory = Mock(side_effect=AssertionError("No broker call during migration"))
+    monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
+    app = demo()
+    for marker in ("share_pyramid_v1", "daily_loss_slider_v2", "share_profit_controls_v1",
+                   "adaptive_strategy_selector_v1"):
+        assert app.session_state[marker]
+    if "options_workspace_v1" in app.session_state:
+        del app.session_state["options_workspace_v1"]
+    app.session_state["active_auto_session"] = SimpleNamespace(cycles_completed=1, max_cycles=25)
+    app.session_state["queued_paper_cycle"] = datetime(2024, 1, 3, 15, tzinfo=timezone.utc)
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    assert not app.exception
+    assert any("Review Instrument Mode" in row.value for row in app.warning)
+    assert "active_auto_session" not in app.session_state
+    assert "queued_paper_cycle" not in app.session_state
+    assert not widget(app.button, "Start Auto-Session").disabled
+    run_cycle.assert_not_called()
+    factory.assert_not_called()

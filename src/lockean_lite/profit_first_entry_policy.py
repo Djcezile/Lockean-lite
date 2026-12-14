@@ -88,6 +88,10 @@ def _bull_call_legs(proposal: TradeProposal):
     buy_leg = buy_legs[0]
     sell_leg = sell_legs[0]
 
+    if (proposal.strategy == "bear_put_spread"
+            and buy_leg.option_type == sell_leg.option_type == "put"
+            and buy_leg.expiration == sell_leg.expiration and buy_leg.strike > sell_leg.strike):
+        return buy_leg, sell_leg
     if (
         buy_leg.option_type != "call"
         or sell_leg.option_type != "call"
@@ -108,7 +112,7 @@ def _reward_to_risk(
     if proposal.net_debit is None or proposal.net_debit <= 0:
         return None
 
-    width = sell_strike - buy_strike
+    width = abs(sell_strike - buy_strike)
     if width <= proposal.net_debit:
         return Decimal("0")
 
@@ -151,8 +155,8 @@ def evaluate_profit_first_entry(
     directions are all up; and trusted quote economics retain at least the
     configured reward-to-risk ratio after estimated round-trip costs.
 
-    With require_market_context disabled, the quote-economics and bull-call
-    spread checks still apply.
+    The beta also applies the same economics to explicitly typed bear puts.
+    Disabling market context never disables those checks.
 
     This gate does not assert profitability and cannot authorize execution. A
     passing proposal must still clear portfolio policy, Lockean Authority, and
@@ -172,6 +176,8 @@ def evaluate_profit_first_entry(
             reason="profit_first_contract_quantity_invalid",
         )
 
+    if require_market_context and proposal.strategy == "bear_put_spread":
+        return _decision(allowed=False, reason="profit_first_strategy_not_validated")
     legs = _bull_call_legs(proposal)
     if legs is None:
         return _decision(

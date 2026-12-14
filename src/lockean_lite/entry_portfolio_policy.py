@@ -136,7 +136,7 @@ def evaluate_entry_proposal_policy(
         )
     )
 
-    if same_structure_units >= maximum_same_structure_units:
+    if same_structure_units + proposal.contracts > maximum_same_structure_units:
         return EntryProposalPolicyDecision(
             allowed=False,
             reason="same_structure_concentration_limit_reached",

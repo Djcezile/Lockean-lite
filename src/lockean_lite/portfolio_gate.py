@@ -80,6 +80,7 @@ def evaluate_portfolio_entry(
     maximum_open_spreads: int = 5,
     maximum_daily_loss: Decimal = Decimal("750.00"),
     remaining_session_stop_loss_capacity: int | None = None,
+    require_options_power: bool = True,
 ) -> PortfolioEntryDecision:
     if maximum_open_spreads <= 0:
         raise ValueError(
@@ -103,7 +104,7 @@ def evaluate_portfolio_entry(
             reason="account_trading_blocked",
         )
 
-    if snapshot.options_buying_power <= 0:
+    if require_options_power and snapshot.options_buying_power <= 0:
         return PortfolioEntryDecision(
             allowed=False,
             reason="options_buying_power_exhausted",

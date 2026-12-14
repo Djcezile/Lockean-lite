@@ -91,6 +91,7 @@ def run_autonomous_trade_cycle(
     authority,
     execution_gateway,
     proposal_policy_checker=None,
+    beta_sizer=None,
     market_context_policy_checker=None,
     intraday_context: dict[str, str] | None = None,
 ) -> AutonomousTradeCycleResult:
@@ -170,6 +171,8 @@ def run_autonomous_trade_cycle(
                 candidate_quotes=candidate_quotes,
             )
         )
+        if beta_sizer is not None:
+            proposal = beta_sizer(proposal)
     except ValueError as error:
         return AutonomousTradeCycleResult(
             status="REJECTED",

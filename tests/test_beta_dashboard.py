@@ -33,6 +33,11 @@ def stub_live_news(monkeypatch):
     monkeypatch.setattr(beta_session, "fetch_spy_market_news", Mock(return_value=beta_session.MarketNews()))
 
 
+def open_demo():
+    app = AppTest.from_file(str(APP), default_timeout=15).run()
+    return control(app.button, "Explore Verified Demo (No Keys)").click().run()
+
+
 def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatch):
     factory = Mock(side_effect=AssertionError("Demo must never use a shared account"))
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
@@ -43,7 +48,7 @@ def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatc
     monkeypatch.setattr(st, "altair_chart", chart)
     feedback = Mock(wraps=st.link_button)
     monkeypatch.setattr(st, "link_button", feedback)
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     assert not app.exception
     label, url = feedback.call_args.args
     assert label == "Give Beta Feedback"
@@ -69,9 +74,9 @@ def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatc
     assert not app.exception
     assert {metric.label for metric in app.metric} == {"Total Return", "Max Drawdown", "Win Rate"}
     assert app.session_state["backtest_result"][2].trade_log
-    chart.assert_called_once()
-    assert chart.call_args.kwargs["width"] == "stretch"
-    equity, reference = chart.call_args.args[0].to_dict()["layer"]
+    sandbox, = [call for call in chart.call_args_list if "layer" in call.args[0].to_dict()]
+    assert sandbox.kwargs["width"] == "stretch"
+    equity, reference = sandbox.args[0].to_dict()["layer"]
     assert equity["encoding"]["y"]["scale"]["zero"] is False
     assert equity["encoding"]["y"]["axis"]["format"] == "$,.2f"
     assert equity["encoding"]["tooltip"][1]["format"] == "$,.2f"
@@ -109,7 +114,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     status = Mock(wraps=st.status)
     monkeypatch.setattr(st, "status", status)
 
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.text_input(key="paper_key").set_value("tester-key")
     app.text_input(key="paper_secret").set_value("tester-secret")
     control(app.slider, "Position Cap").set_value(2)
@@ -181,7 +186,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     config, = cycle.call_args.args
     assert (config.signal_mode, config.openai_key) == ("ai_provider", "tester-openai")
 
-    other_session = AppTest.from_file(str(APP)).run()
+    other_session = open_demo()
     assert other_session.text_input(key="paper_key").value == ""
     assert control(other_session.button, "Execute 1 Automated SPY Cycle (Paper)").disabled
 
@@ -237,7 +242,7 @@ def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monke
         "lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock(return_value=client)
     )
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.session_state["paper_connection"] = "verified"
     app.session_state["paper_telemetry"] = (snapshot, clock, [], now)
     app.run()
@@ -267,7 +272,7 @@ def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
     monkeypatch.setattr("lockean_lite.beta_session.BetaSessionConfig", legacy_config)
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
 
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
 
     assert not app.exception
     assert any("backend is updating" in notice.value for notice in app.warning)
@@ -295,7 +300,7 @@ def test_auto_session_stops_on_circuit_breaker(monkeypatch, reason, status, mess
     )
     cycle = Mock(return_value=BetaCycleReport(status, reason, "Test report"))
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.session_state["paper_connection"] = "verified"
     app.run()
     control(app.number_input, "Max Cycles").set_value(1 if reason == "agent_declined_trade" else 25).run()
@@ -308,7 +313,7 @@ def test_auto_session_stops_on_circuit_breaker(monkeypatch, reason, status, mess
 
 
 def test_guided_builder_saves_strategy_for_shared_selector():
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     control(app.text_input, "Strategy name").set_value("My momentum")
     control(app.selectbox, "Base rule").select("momentum_breakout").run()
     control(app.slider, "Breakout lookback bars").set_value(7)
@@ -329,7 +334,7 @@ def test_auto_session_stops_on_fresh_closed_clock_before_submission(monkeypatch)
     )
     cycle = Mock()
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.session_state["paper_connection"] = "verified"
     app.run()
     control(app.button, "Start Auto-Session").click().run()
@@ -346,7 +351,7 @@ def test_auto_session_stops_on_fresh_closed_clock_before_submission(monkeypatch)
     ("ai_provider", "AI Provider · OpenAI", "Uses AI to weigh recent price action"),
 ])
 def test_strategy_guide_renders_in_live_and_sandbox(mode, title, excerpt):
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.radio(key="experience_mode").set_value("Advanced Mode").run()
     control(app.selectbox, "Strategy Selector").select(mode).run()
     assert not app.exception
@@ -355,7 +360,7 @@ def test_strategy_guide_renders_in_live_and_sandbox(mode, title, excerpt):
                and "Watch Out For" in item.value for item in app.markdown) == 2
 
 def test_auto_session_max_cycles_accepts_500_and_defaults_to_390():
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     cap = control(app.number_input, "Max Cycles")
     assert cap.value == 390
     assert cap.max == 500
@@ -369,9 +374,9 @@ def test_manual_flatten_and_overnight_guide(monkeypatch):
     ))
     monkeypatch.setattr("lockean_lite.beta_session.flatten_beta_positions", flatten)
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock())
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     assert not app.exception
-    assert control(app.expander, "How Positions Open, Flip & Close (Overnight Protection)")
+    assert any("Overnight Protection" in item.value for item in app.markdown)
     assert control(app.toggle, "Auto-Flatten Before Market Close (3:55 PM ET)").value is True
     assert control(app.button, "Flatten Open Positions Now").disabled
     app.session_state["paper_connection"] = "verified"
@@ -393,7 +398,7 @@ def test_auto_session_runs_eod_close_before_next_scheduled_cycle(monkeypatch):
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client",
                         Mock(return_value=client))
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.session_state["paper_connection"] = "verified"
     app.run()
     control(app.selectbox, "Cadence").select(15).run()
@@ -413,7 +418,7 @@ def test_auto_session_runs_eod_close_before_next_scheduled_cycle(monkeypatch):
     assert not app.exception
     assert cycle.call_count == 2
     assert cycle.call_args.kwargs == {"eod_only": True}
-    assert "active_auto_session" not in app.session_state
+    assert "active_auto_session" in app.session_state  # Submission is not a fill.
     assert app.session_state["live_decisions"][-1][1].status == "EOD_FLATTENED"
 
 
@@ -423,7 +428,7 @@ def test_cancel_open_orders_button_records_result(monkeypatch):
     ))
     monkeypatch.setattr("lockean_lite.beta_session.cancel_beta_open_orders", cancel)
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock())
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     assert control(app.button, "Cancel Open Orders").disabled
     app.session_state["paper_connection"] = "verified"
     app.run()
@@ -467,7 +472,7 @@ def test_paper_action_refreshes_telemetry_even_on_hold(monkeypatch, paper_teleme
 
     perform = Mock(side_effect=action)
     monkeypatch.setattr(f"lockean_lite.beta_session.{backend}", perform)
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.session_state["paper_connection"] = "verified"
     app.run()
     control(app.button, "Refresh Paper Telemetry").click().run()
@@ -492,7 +497,7 @@ def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeyp
 
     cycle = Mock(side_effect=decide)
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.session_state["paper_connection"] = "verified"
     app.run()
     control(app.button, "Start Auto-Session").click().run()
@@ -535,7 +540,7 @@ def test_profit_poll_crossing_eod_cutoff_still_flattens(monkeypatch, paper_telem
     poll = Mock(return_value=None)
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
     monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", poll)
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.session_state["paper_connection"] = "verified"
     app.run()
     control(app.selectbox, "Cadence").select(15).run()
@@ -547,12 +552,12 @@ def test_profit_poll_crossing_eod_cutoff_still_flattens(monkeypatch, paper_telem
     assert not app.exception
     cycle.assert_called_once()
     assert cycle.call_args.kwargs == {"eod_only": True}
-    assert "active_auto_session" not in app.session_state
+    assert "active_auto_session" in app.session_state  # Submission is not a fill.
     assert app.session_state["live_decisions"][-1][1].status == "EOD_FLATTENED"
 
 
 def test_zero_key_audit_center_shows_historical_paper_ledger():
-    app = AppTest.from_file(str(APP)).run()
+    app = open_demo()
     app.session_state["dashboard_tab"] = "Decision & Authority Log"
     app.run()
 
@@ -564,3 +569,37 @@ def test_zero_key_audit_center_shows_historical_paper_ledger():
     assert len(ledger) == 28
     assert ledger["Date"].iloc[-1] == "2026-10-19"
     assert "DAY15_RISK_ONLY" in ledger["Session"].tolist()
+
+
+@pytest.mark.parametrize("reason", ["daily_loss_limit_reached", "option_stop_loss_submitted", "cap"])
+def test_breaker_preserves_exit_only_ticks_for_remaining_positions(monkeypatch, paper_telemetry_broker, reason):
+    client = paper_telemetry_broker
+    clock = client.get_clock.return_value
+    client.get_all_positions.return_value = [
+        SimpleNamespace(symbol="SPY240105P00475000", qty=2, asset_class="us_option"),
+        SimpleNamespace(symbol="SPY240105P00470000", qty=-2, asset_class="us_option"),
+    ]
+    status = "RISK_STOP_EXIT" if reason == "option_stop_loss_submitted" else "HOLD"
+    cycle = Mock(side_effect=[BetaCycleReport(status, reason, "entry halted"),
+                              BetaCycleReport("EOD_FLATTENED", "option_eod_submitted", "verify fills")])
+    poll = Mock(return_value=None)
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", poll)
+    app = open_demo()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    if reason == "cap":
+        control(app.number_input, "Max Cycles").set_value(1).run()
+    control(app.button, "Start Auto-Session").click().run()
+    assert not app.exception
+    assert app.session_state["active_auto_session"].exit_only
+    clock.timestamp += timedelta(minutes=6)
+    app.run()
+    poll.assert_called()
+    cycle.assert_called_once()
+    clock.timestamp = clock.next_close - timedelta(minutes=5)
+    app.run()
+    assert not app.exception
+    assert cycle.call_count == 2
+    assert cycle.call_args.kwargs == {"eod_only": True}
+    assert app.session_state["active_auto_session"].exit_only

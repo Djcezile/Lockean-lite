@@ -2,6 +2,7 @@
 
 import json
 import re
+from copy import deepcopy
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -9,12 +10,13 @@ from decimal import Decimal
 from functools import partial
 from itertools import combinations
 from threading import Lock
+from time import sleep
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from alpaca.data.historical import OptionHistoricalDataClient, StockHistoricalDataClient
 from alpaca.data.enums import DataFeed
-from alpaca.data.requests import StockBarsRequest, StockLatestQuoteRequest
+from alpaca.data.requests import OptionLatestQuoteRequest, StockBarsRequest, StockLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.enums import OrderSide, QueryOrderStatus
 from alpaca.trading.requests import GetCalendarRequest, GetOrdersRequest
@@ -22,6 +24,7 @@ from openai import APITimeoutError
 from requests import get as get_news_response
 from requests.exceptions import RequestException, Timeout
 
+from lockean_lite.ai_recommendation_provider import STOCK_EXPOSURE_SCHEMA
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
 from lockean_lite.alpaca_credentials import PAPER_ALPACA_URL, PaperEndpointError
 from lockean_lite.alpaca_option_quote_adapter import read_spy_directional_candidate_quotes
@@ -37,6 +40,9 @@ from lockean_lite.lockean_authority import (
     InverseEtfQuote, InverseEtfTranche, LockeanAuthority, PaperCashAccount, PaperShareHolding,
 )
 from lockean_lite.market_evidence import MarketBar
+from lockean_lite.filled_spread_basis import recover_open_spread_entry_basis
+from lockean_lite.option_leg import OptionLeg
+from lockean_lite.position_exit_manager import identify_history_reconciled_debit_spreads
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 from lockean_lite.portfolio_gate import PortfolioEntryDecision, evaluate_portfolio_entry
@@ -51,7 +57,7 @@ from lockean_lite.session_loss_loop_policy import read_session_loss_loop_state
 from lockean_lite.trade_proposal import (
     INVERSE_ETF_ADD_STRATEGY, INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE,
     PAPER_SHARE_RISK_STOP, SH_ADD_ORDER_PREFIX, SH_INITIAL_ORDER_PREFIX,
-    PAPER_SHARE_SYMBOLS, TradeProposal,
+    PAPER_SHARE_SYMBOLS, TradeProposal, SPY_SHARE_ENTRY,
 )
 from lockean_lite.vix_history_source import ResilientVixHistorySource, fetch_official_vix_history
 
@@ -134,11 +140,13 @@ _HOLD_MESSAGES = {
     "pyramid_first_tranche_unverified": "The broker history could not verify a first SH tranche.",
     "pyramid_tranche_limit": "A second SH tranche has already filled this market day.",
     "pyramid_share_cap_exceeded": "The combined shares would exceed the SH position cap.",
-    "inverse_etf_quote_invalid": "A fresh executable SH quote is unavailable.",
-    "inverse_etf_insufficient_cash": "The paper account lacks sufficient USD cash for one SH share.",
+    "inverse_etf_quote_invalid": "A fresh executable share quote is unavailable.",
+    "inverse_etf_insufficient_cash": "The paper account lacks sufficient USD cash for one share.",
     "share_close_pending_order": "An existing paper order conflicts with the share close.",
     "share_close_inventory_unavailable": "Alpaca could not verify the full available long share quantity.",
-    "no_shares_to_flatten": "There are no open long SPY or SH share positions to close.",
+    "no_shares_to_flatten": "No managed shares or spreads to close.",
+    "pending_open_order": "An open order blocks entry. No AI request was sent.",
+    "spread_close_pending": "A pending order needs reconciliation. Check open positions.",
     "market_closed": "Alpaca reports that the market is closed.",
     "post_exit_cooldown": "New entries are paused after a recent paper share exit.",
     "new_entry_cutoff": "The new-entry window has closed. Auto-Session can still manage exits.",
@@ -171,6 +179,30 @@ class BetaSessionConfig:
     post_exit_cooldown_seconds: int = 900
     new_entry_cutoff_minutes: int = 30
     max_tranches: int = 2
+    instrument_mode: str = "options_with_sh"
+    option_take_profit_pct: Decimal = Decimal("35")
+    option_stop_loss_pct: Decimal = Decimal("25")
+
+
+def retry_clock(read):
+    """Retry only transient reads. Never replay a submission or a full cycle."""
+    for attempt in range(3):
+        try:
+            return read()
+        except (Timeout, ConnectionError, TimeoutError, OSError) as error:
+            if attempt == 2 or getattr(error, "response", None) is not None:
+                raise
+            sleep(1.5)
+
+
+def size_vertical(proposal, budget, remaining):
+    unit = calculate_bull_call_spread_maximum_loss(proposal.net_debit, 1)
+    if not unit.is_finite() or unit <= 0 or unit > budget:
+        raise ValueError("max_loss_exceeds_limit")
+    if remaining < 1:
+        raise ValueError("portfolio_spread_limit_reached")
+    kind = "bull_call_spread" if proposal.legs[0].option_type == "call" else "bear_put_spread"
+    return replace(proposal, strategy=kind, contracts=min(remaining, int(budget // unit)))
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -186,9 +218,9 @@ def _close_client(close) -> None:
 
 
 def _market_entry_check(
-    client, *, new_entry_cutoff_minutes: int | None = None,
+    client, *, new_entry_cutoff_minutes: int | None = None, monitor_until_close: bool = False,
 ) -> tuple[PortfolioEntryDecision, datetime | None]:
-    clock = client.get_clock()
+    clock = retry_clock(client.get_clock)
     if not clock.is_open:
         return PortfolioEntryDecision(False, "market_closed"), None
     if clock.timestamp.utcoffset() is None or clock.next_close.utcoffset() is None:
@@ -196,7 +228,7 @@ def _market_entry_check(
     remaining = clock.next_close - clock.timestamp
     if remaining <= timedelta(0):
         return PortfolioEntryDecision(False, "market_closed"), None
-    if remaining <= timedelta(minutes=DEFAULT_EOD_ENTRY_CUTOFF_MINUTES):
+    if not monitor_until_close and remaining <= timedelta(minutes=DEFAULT_EOD_ENTRY_CUTOFF_MINUTES):
         return PortfolioEntryDecision(False, "end_of_day_entry_cutoff"), None
     now = clock.timestamp.astimezone(NEW_YORK)
     if new_entry_cutoff_minutes is not None and remaining <= timedelta(minutes=new_entry_cutoff_minutes):
@@ -248,6 +280,10 @@ def _error_report(error: Exception) -> BetaCycleReport:
     if isinstance(error, ValueError) and str(error) == "ai_model_request_failed":
         return _hold("ai_request_failed", "OpenAI could not complete the request. Check the session key and try again.")
     return _hold("cycle_unavailable", "The paper cycle could not complete. Check the provider connection and session configuration.")
+
+
+class _BuySpyShares(Exception):
+    pass
 
 
 class _BearishSignal(Exception):
@@ -319,7 +355,7 @@ def _open_locked_paper_client(config: BetaSessionConfig, resources: ExitStack):
 
 
 def _share_close_market(trading, *, eod_only: bool) -> PortfolioEntryDecision:
-    clock = trading.get_clock()
+    clock = retry_clock(trading.get_clock)
     if not clock.is_open:
         return PortfolioEntryDecision(False, "market_closed")
     if clock.timestamp.utcoffset() is None or clock.next_close.utcoffset() is None:
@@ -445,14 +481,166 @@ def _flatten_shares(trading, *, symbols=PAPER_SHARE_SYMBOLS, action: str) -> Bet
     )
 
 
+def managed_spy_spreads(trading, snapshot):
+    if not any(p.symbol != "SPY" and _has_symbol(p, "SPY") for p in getattr(snapshot, "positions", ())):
+        return ()
+    history = recover_open_spread_entry_basis(trading_client=trading)
+    state = identify_history_reconciled_debit_spreads(snapshot=snapshot, recovery_result=history)
+    # Never close netted-away legs of overlapping structures.
+    quantities = {p.symbol: p.qty for p in snapshot.positions}
+    return tuple(spread for spread in state.spreads if spread.underlying == "SPY"
+                 and quantities.get(spread.long_symbol, 0) >= spread.contracts
+                 and quantities.get(spread.short_symbol, 0) <= -spread.contracts)
+
+
+def _spread_clear(trading, spread):
+    orders = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True))
+    if len(orders) >= 500:
+        return False
+    for order in orders:
+        legs = getattr(order, "legs", None) or ()
+        if not legs and not getattr(order, "symbol", None):
+            return False
+        if any(getattr(item, "symbol", None) in (spread.long_symbol, spread.short_symbol) for item in (order, *legs)):
+            return False
+    return True
+
+
+def _fresh_option(timestamp, now):
+    return (isinstance(timestamp, datetime) and timestamp.utcoffset() is not None
+            and timedelta(0) <= now - timestamp <= timedelta(seconds=60))
+
+
+def _close_quote(trading, options, spread):
+    symbols = [spread.long_symbol, spread.short_symbol]
+    quotes = options.get_option_latest_quote(OptionLatestQuoteRequest(symbol_or_symbols=symbols))
+    now = retry_clock(trading.get_clock).timestamp
+    prices = []
+    for symbol in symbols:
+        quote = quotes.get(symbol)
+        if (getattr(quote, "symbol", None) != symbol
+                or not _fresh_option(getattr(quote, "timestamp", None), now)):
+            raise ValueError("spread_exit_quote_invalid")
+        bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
+        if not bid.is_finite() or not ask.is_finite() or not 0 < bid <= ask:
+            raise ValueError("spread_exit_quote_invalid")
+        prices.append((bid, ask, quote.timestamp))
+    credit = prices[0][0] - prices[1][1]
+    if not 0 < credit <= abs(spread.long_strike - spread.short_strike) or credit != credit.quantize(Decimal(".01")):
+        raise ValueError("spread_exit_quote_invalid")
+    return credit, min(row[2] for row in prices)
+
+
+def _submit_vertical_close(trading, spread, credit, action, oldest):
+    strategy = {"EOD_FLATTENED": "option_eod", "MANUAL_FLATTENED": "option_manual",
+                "RISK_STOP_EXIT": "option_stop_loss", "TAKE_PROFIT_EXIT": "option_take_profit"}[action]
+    expiration = datetime.strptime(spread.expiration_code, "%y%m%d").date()
+    proposal = TradeProposal(str(uuid4()), "SPY", strategy, spread.contracts, (
+        OptionLeg(spread.option_type, spread.long_strike, expiration, "sell"),
+        OptionLeg(spread.option_type, spread.short_strike, expiration, "buy"),
+    ), -credit)
+    key = uuid4().bytes
+    decision = LockeanAuthority(authorization_signing_key=key, allow_vertical_close=True).evaluate(
+        proposal, account_snapshot=_cash_snapshot(trading.get_account()), spread_holding=spread, close_credit=credit,
+    )
+    receipt = decision.authorization_receipt
+    if receipt is None:
+        return replace(_hold(decision.reason), authority_status="REJECTED")
+
+    def recheck():
+        if not _spread_clear(trading, spread):
+            return PortfolioEntryDecision(False, "spread_close_pending")
+        fresh = read_live_paper_portfolio_snapshot(trading_client=trading)
+        if fresh.trading_blocked or fresh.status != "ACTIVE" or spread not in managed_spy_spreads(trading, fresh):
+            return PortfolioEntryDecision(False, "spread_inventory_changed")
+        if not _fresh_option(oldest, retry_clock(trading.get_clock).timestamp):
+            return PortfolioEntryDecision(False, "spread_quote_unavailable")
+        return _share_close_market(trading, eod_only=action == "EOD_FLATTENED")
+
+    result = PaperExecutionGateway(client=trading, signing_key=key, before_submit=recheck).execute(proposal, receipt)
+    if not result.submitted:
+        return _hold(result.reason)
+    return BetaCycleReport(
+        action, strategy + "_submitted",
+        f"Submitted close for {spread.contracts} SPY {spread.option_type} spread(s). Verify fills in broker orders.",
+        result.execution_proof.broker_order_id if result.execution_proof else None,
+        authority_status="AUTHORIZED", receipt_fingerprint=receipt.proposal_fingerprint,
+        authority_rules_evaluated=(decision.reason,),
+    )
+
+
+def _monitor_options(trading, config, resources, action=None):
+    snapshot = read_live_paper_portfolio_snapshot(trading_client=trading)
+    if not any(p.symbol != "SPY" and _has_symbol(p, "SPY") for p in getattr(snapshot, "positions", ())):
+        return None
+    spreads = managed_spy_spreads(trading, snapshot)
+    if not spreads:
+        return _hold("spread_inventory_unreconciled", "Check unmatched SPY option legs in Alpaca Paper.")
+    options = OptionHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
+    resources.callback(_close_client, options._session.close)
+    configure_beta_alpaca_timeouts(options)
+    candidates = []
+    issue = None
+    for spread in spreads:
+        if not _spread_clear(trading, spread):
+            issue = _hold("spread_close_pending", "Open order on a spread leg. Verify fills in Alpaca.")
+            continue
+        try:
+            credit, oldest = _close_quote(trading, options, spread)
+        except (ValueError, ArithmeticError, RequestException):
+            issue = _hold("spread_quote_unavailable", "No executable spread credit. Check open legs in Alpaca.")
+            continue
+        basis = spread.entry_debit_per_contract
+        change = (credit - basis) * 100 / basis
+        trigger = action
+        if trigger is None:
+            if change <= -config.option_stop_loss_pct:
+                trigger = "RISK_STOP_EXIT"
+            elif change >= config.option_take_profit_pct:
+                trigger = "TAKE_PROFIT_EXIT"
+        if trigger:
+            candidates.append((change, spread, credit, trigger, oldest))
+    if not candidates:
+        return issue
+    # Reconcile broker inventory on each tick before closing another structure.
+    _, spread, credit, trigger, oldest = min(candidates, key=lambda item: item[0])
+    return _submit_vertical_close(trading, spread, credit, trigger, oldest)
+
+
+def _flatten_portfolio(trading, config, resources, action):
+    shares = _flatten_shares(trading, action=action)
+    if shares.status == "SUBMISSION_UNCONFIRMED" or shares.reason in {
+        "market_closed", "market_clock_invalid", "outside_eod_flatten_window",
+    }:
+        return shares
+    if shares.status == action:
+        return shares
+    if action == "EOD_FLATTENED":
+        cancellation = _cancel_paper_entries(
+            trading, stale_before=datetime.now(timezone.utc) - timedelta(seconds=config.stale_entry_cancel_seconds),
+        )
+        if cancellation:
+            return cancellation
+    option_report = _monitor_options(trading, config, resources, action)
+    if option_report or shares.reason != "no_shares_to_flatten":
+        return option_report or shares
+    pending = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True))
+    if len(pending) >= 500 or any(
+        _has_symbol(item, symbol) for order in pending for item in (order, *(getattr(order, "legs", None) or ()))
+        for symbol in PAPER_SHARE_SYMBOLS
+    ):
+        return _hold("spread_close_pending")
+    return shares
+
+
 def flatten_beta_positions(config: BetaSessionConfig) -> BetaCycleReport:
-    """Manually request risk-reducing paper closes for owned SPY and SH shares."""
+    """Manually request risk-reducing paper closes for owned shares and managed SPY spreads."""
     if not config.alpaca_key.strip() or not config.alpaca_secret.strip():
         return _hold("missing_alpaca_credentials")
     try:
         with ExitStack() as resources:
             trading = _open_locked_paper_client(config, resources)
-            return _flatten_shares(trading, action="MANUAL_FLATTENED")
+            return _flatten_portfolio(trading, config, resources, "MANUAL_FLATTENED")
     except Exception as error:
         return _error_report(error)
 
@@ -489,17 +677,18 @@ def _unfilled_entry_order(order) -> bool:
 
 
 def _entry_cooldown_active(trading, now: datetime, cooldown_seconds: int) -> bool:
-    # Close-position orders have no exit-reason tag. Treat qualifying share sells
+    # Include tagged option exits and qualifying share sells
     # as exits so the cooldown survives browser changes and server restarts.
     orders = trading.get_orders(filter=GetOrdersRequest(
-        status=QueryOrderStatus.ALL, symbols=list(PAPER_SHARE_SYMBOLS), side=OrderSide.SELL,
+        status=QueryOrderStatus.ALL, nested=True,
         after=now - timedelta(days=1), limit=500,
     ))
     if len(orders) >= 500:
         raise ValueError("share_exit_order_snapshot_incomplete")
     earliest = now - timedelta(seconds=cooldown_seconds)
     for order in orders:
-        if (
+        option_exit = str(getattr(order, "client_order_id", "")).startswith(("lockean-tp-", "ll-beta-out-"))
+        if not option_exit and (
             getattr(order, "symbol", None) not in PAPER_SHARE_SYMBOLS
             or _broker_field(order, "side") != "sell"
             or _broker_field(order, "position_intent") == "sell_to_open"
@@ -729,7 +918,7 @@ def _monitor_share_exits(
 def monitor_beta_share_exits(
     config: BetaSessionConfig, profit_state: dict[str, ShareProfitState],
 ) -> BetaCycleReport | None:
-    """Evaluate paper exits between scheduled strategy cycles, with no entry path."""
+    """Evaluate share and option exits between decisions, with no entry path."""
     if not config.alpaca_key.strip() or not config.alpaca_secret.strip():
         return _hold("missing_alpaca_credentials")
     try:
@@ -737,6 +926,7 @@ def monitor_beta_share_exits(
             trading = _open_locked_paper_client(config, resources)
             market, now = _market_entry_check(
                 trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes,
+                monitor_until_close=not config.auto_flatten_eod,
             )
             if now is None:
                 return _hold(market.reason)
@@ -744,8 +934,10 @@ def monitor_beta_share_exits(
             resources.callback(_close_client, stock._session.close)
             configure_beta_alpaca_timeouts(stock)
             report = _monitor_share_exits(trading, stock, now, config, profit_state)
+            if report is None or report.status == "HOLD":
+                report = _monitor_options(trading, config, resources) or report
             if market.reason == "new_entry_cutoff" and (
-                report is None or report.reason == "share_close_pending_order"
+                report is None or report.reason in {"share_close_pending_order", "spread_close_pending"}
             ):
                 # Entry cycles no longer run here, so continue their stale-order
                 # maintenance without resuming signal evaluation.
@@ -817,23 +1009,29 @@ def _sh_entry_tranche(
 
 
 def _run_inverse_etf_entry(
-    *, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str,
+    *, symbol=INVERSE_ETF_SYMBOL, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str,
     as_of: datetime | None = None, share_cap: int = 250, take_profit_rate: Decimal = Decimal("0.015"),
     max_tranches: int = 2, profit_state: dict[str, ShareProfitState] | None = None,
 ):
-    exit_report = _flatten_shares(trading, symbols=("SPY",), action="SIGNAL_FLIP_EXIT")
+    exit_report = _flatten_shares(trading, symbols=("SH" if symbol == "SPY" else "SPY",), action="SIGNAL_FLIP_EXIT")
     if exit_report.reason != "no_shares_to_flatten":
         return exit_report
-    state = profit_state.get(INVERSE_ETF_SYMBOL) if profit_state is not None else None
-    reason, tranche = _sh_entry_tranche(trading, state, as_of, max_tranches)
+    state = profit_state.get(symbol) if profit_state is not None else None
+    def inventory():
+        if symbol == "SPY":
+            check = _check_inverse_exposure(trading, entering_sh=True)
+            return (None if check.allowed else check.reason), None
+        return _sh_entry_tranche(trading, state, as_of, max_tranches)
+
+    reason, tranche = inventory()
     if reason:
         return _hold(reason)
 
     data = stock.get_stock_latest_quote(StockLatestQuoteRequest(
-        symbol_or_symbols=INVERSE_ETF_SYMBOL, feed=DataFeed.IEX,
+        symbol_or_symbols=symbol, feed=DataFeed.IEX,
     ))
-    raw = data.get(INVERSE_ETF_SYMBOL)
-    if raw is None or raw.symbol != INVERSE_ETF_SYMBOL:
+    raw = data.get(symbol)
+    if raw is None or raw.symbol != symbol:
         return _hold("inverse_etf_quote_invalid")
     quote = InverseEtfQuote(
         raw.symbol, Decimal(str(raw.bid_price)), Decimal(str(raw.ask_price)), raw.timestamp,
@@ -850,7 +1048,7 @@ def _run_inverse_etf_entry(
     account = _cash_snapshot(trading.get_account())
     if not account.cash.is_finite() or account.cash <= 0:
         return _hold("inverse_etf_insufficient_cash")
-    distance = _share_stop_distance(stock, INVERSE_ETF_SYMBOL, price, as_of or quote.timestamp)
+    distance = _share_stop_distance(stock, symbol, price, as_of or quote.timestamp)
     existing = tranche.quantity if tranche else Decimal(0)
     room = risk_limit - existing * price
     shares_left = int(share_cap - existing)
@@ -858,7 +1056,7 @@ def _run_inverse_etf_entry(
         return _hold("max_loss_exceeds_limit")
     if shares_left < 1:
         return _hold("pyramid_share_cap_exceeded")
-    if tranche is None and max_tranches == 2 and profit_state is not None and shares_left > 1:
+    if symbol == "SH" and tranche is None and max_tranches == 2 and profit_state is not None and shares_left > 1:
         # Reserve buying capacity for an add-on while still allowing an affordable first share.
         room = max(price, room / 2)
         shares_left = max(1, shares_left // 2)
@@ -868,9 +1066,11 @@ def _run_inverse_etf_entry(
         return _hold(reason)
     principal = quantity * price
     strategy = INVERSE_ETF_ADD_STRATEGY if tranche else INVERSE_ETF_STRATEGY
-    proposal = TradeProposal(str(uuid4()), INVERSE_ETF_SYMBOL, strategy, quantity, net_debit=price)
+    if symbol == "SPY":
+        strategy = SPY_SHARE_ENTRY
+    proposal = TradeProposal(str(uuid4()), symbol, strategy, quantity, net_debit=price)
     signing_key = uuid4().bytes
-    authority = LockeanAuthority(risk_limit, signing_key, allow_beta_inverse_etf=True)
+    authority = LockeanAuthority(risk_limit, signing_key, allow_beta_inverse_etf=symbol == "SH", allow_beta_spy=symbol == "SPY")
     decision = authority.evaluate(
         proposal, account_snapshot=account, inverse_etf_quote=quote,
         inverse_etf_tranche=tranche, inverse_etf_share_cap=share_cap,
@@ -882,14 +1082,14 @@ def _run_inverse_etf_entry(
         receipt_fingerprint=receipt.proposal_fingerprint if receipt else None,
         worst_case_principal=f"{principal + existing * price:.2f}",
         **_share_report_fields(
-            INVERSE_ETF_SYMBOL, Decimal(quantity), price, distance, price * (1 + take_profit_rate),
+            symbol, Decimal(quantity), price, distance, price * (1 + take_profit_rate),
         ),
     )
     if decision.authorization_receipt is None:
         return replace(_hold(decision.reason), **fields)
 
     def before_submit():
-        reason, current = _sh_entry_tranche(trading, state, as_of, max_tranches)
+        reason, current = inventory()
         if reason or current != tranche:
             return PortfolioEntryDecision(False, reason or "pyramid_inventory_changed")
         account = _cash_snapshot(trading.get_account())
@@ -909,10 +1109,10 @@ def _run_inverse_etf_entry(
         return replace(_hold(result.reason), **fields)
     order_id = result.execution_proof.broker_order_id if result.execution_proof else None
     if tranche is not None and profit_state is not None:
-        profit_state[INVERSE_ETF_SYMBOL] = replace(state, expected_add_quantity=existing + quantity)
+        profit_state[symbol] = replace(state, expected_add_quantity=existing + quantity)
     tranche_label = "Tranche 2" if tranche else "Tranche 1"
     return BetaCycleReport(
-        "SUBMITTED", result.reason, f"{tranche_label}: Alpaca accepted a paper limit buy for {quantity} SH share(s).",
+        "SUBMITTED", result.reason, f"{tranche_label}: Alpaca accepted a paper limit buy for {quantity} {symbol} share(s).",
         order_id, **fields,
     )
 
@@ -921,6 +1121,7 @@ def _baseline_recommendation(
     *, trading, stock, options, completed_through: date, expiration: date,
     maximum_allowed_loss: Decimal, strategy: StrategyConfig,
     ai_advisor=None, allow_short: bool = True, on_regime=None,
+    instrument_mode="options_with_sh", quotes=None, force_sh=False,
 ) -> str:
     """Emit a local recommendation through the existing structured-provider contract."""
     evidence = read_spy_daily_evidence(
@@ -931,34 +1132,40 @@ def _baseline_recommendation(
     signal, rationale, regime = evaluate_strategy_signal(strategy, evidence.bars)
     if regime and on_regime is not None:
         on_regime(regime)
-    if signal == "SHORT":
-        if strategy.base_rule_type == AUTO_REGIME and ai_advisor is not None:
-            return ai_advisor(rationale, "put")
-        _route_bearish_signal(rationale, allow_short=allow_short)
+    bearish = signal == "SHORT"
+    kind = "put" if bearish else "call"
+    if bearish and not allow_short:
+        raise ValueError("short_selling_disabled")
+    if signal in ("SHORT", "LONG") and ai_advisor is not None:
+        return ai_advisor(rationale, kind)
+    if bearish and (instrument_mode == "shares_only" or force_sh):
+        raise _BearishSignal(rationale)
+    if signal == "LONG" and instrument_mode == "shares_only":
+        raise _BuySpyShares(rationale)
     response = dict.fromkeys((
         "symbol", "expiration", "buy_strike", "sell_strike", "contracts", "option_type",
     ))
     response["decision"] = "NO_TRADE"
-    if signal != "LONG":
+    if signal not in ("SHORT", "LONG"):
         response["rationale"] = rationale
         return json.dumps(response)
-    if ai_advisor is not None:
-        return ai_advisor(rationale, "call")
 
     spot = evidence.bars[-1].close
-    candidates = read_spy_directional_candidate_quotes(
+    candidates = quotes if quotes is not None else read_spy_directional_candidate_quotes(
         trading_client=trading, option_data_client=options, expiration=expiration,
         minimum_strike=(spot - DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
         maximum_strike=(spot + DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
     )
-    calls = sorted(
-        (q for q in candidates if q.option_type == "call"
+    contracts = sorted(
+        (q for q in candidates if q.option_type == kind
          and q.underlying_symbol == "SPY" and q.expiration == expiration),
-        key=lambda quote: quote.strike,
+        key=lambda quote: quote.strike, reverse=bearish,
     )
     best = None
-    for buy, sell in combinations(calls, 2):
-        width = sell.strike - buy.strike
+    for buy, sell in combinations(contracts, 2):
+        if not (0 < buy.bid_price <= buy.ask_price and 0 < sell.bid_price <= sell.ask_price):
+            continue
+        width = abs(sell.strike - buy.strike)
         debit = buy.ask_price - sell.bid_price
         if not 0 < debit < width:
             continue
@@ -968,15 +1175,17 @@ def _baseline_recommendation(
         if best is None or rank < best:
             best = rank
     if best is None:
-        response["rationale"] = rationale + " No call spread fit the loss cap."
+        if bearish and instrument_mode == "options_with_sh":
+            raise _BearishSignal(rationale)
+        response["rationale"] = rationale + f" No {kind} spread fit the loss cap."
         return json.dumps(response)
 
     _, _, buy_strike, sell_strike = best
     return json.dumps({
         "decision": "TRADE", "symbol": "SPY", "expiration": expiration.isoformat(),
         "buy_strike": str(buy_strike), "sell_strike": str(sell_strike),
-        "contracts": 1, "option_type": "call",
-        "rationale": rationale + " A call spread is available for evaluation.",
+        "contracts": 1, "option_type": kind,
+        "rationale": rationale + f" A {kind} spread is available for evaluation.",
     })
 
 
@@ -994,7 +1203,9 @@ def run_single_beta_cycle(
         strategy = config.strategy or resolve_strategy(config.signal_mode)
     except ValueError:
         return _hold("unsupported_signal_mode", "Select a supported strategy.")
-    allow_short = config.allow_short and (strategy is None or strategy.allow_short)
+    # The optional legacy trend policy requires bullish alignment on all horizons.
+    allow_short = (config.allow_short and not config.require_profit_first_trend
+                   and (strategy is None or strategy.allow_short))
     thesis = strategy.custom_ai_instructions.strip() if strategy else ""
     adaptive = strategy is not None and strategy.base_rule_type == AUTO_REGIME
     has_openai = isinstance(config.openai_key, str) and bool(config.openai_key.strip())
@@ -1018,11 +1229,16 @@ def run_single_beta_cycle(
         or not 1 <= config.share_position_cap <= 1000
     ):
         return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $5,000 or less.")
-    option_limit = min(proposal_limit, Decimal("150"))
+    if config.instrument_mode not in ("options_with_sh", "options_only", "shares_only"):
+        return _hold("invalid_instrument_mode")
+    option_limit = proposal_limit
     try:
         take_profit_rate, _ = _share_profit_levels(config)
     except (ArithmeticError, ValueError):
         return _hold("invalid_profit_protection", "Select a valid take-profit and trailing stop percentage.")
+    if not all(isinstance(rate, (int, Decimal)) and type(rate) is not bool and Decimal(rate).is_finite() and 0 < rate <= 100
+               for rate in (config.option_take_profit_pct, config.option_stop_loss_pct)):
+        return _hold("invalid_profit_protection")
     if type(config.stale_entry_cancel_seconds) is not int or config.stale_entry_cancel_seconds <= 0:
         return _hold("invalid_stale_entry_timeout", "The stale entry cutoff must be a positive number of seconds.")
     if (
@@ -1041,7 +1257,7 @@ def run_single_beta_cycle(
             if eod_only:
                 if not config.auto_flatten_eod:
                     return _hold("auto_flatten_disabled")
-                return _flatten_shares(trading, action="EOD_FLATTENED")
+                return _flatten_portfolio(trading, config, resources, "EOD_FLATTENED")
 
             market, clock_time = _market_entry_check(
                 trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes,
@@ -1056,6 +1272,8 @@ def run_single_beta_cycle(
                 exit_report = _monitor_share_exits(
                     trading, stock, clock_time, config, profit_state if profit_state is not None else {},
                 )
+                if exit_report is None or exit_report.status == "HOLD":
+                    exit_report = _monitor_options(trading, config, resources) or exit_report
                 if exit_report is not None:
                     return exit_report
             if not market.allowed:
@@ -1091,11 +1309,18 @@ def run_single_beta_cycle(
             if expiration < today:
                 return _hold("expiration_in_past")
 
+            snapshot = None
+            shares_only = config.instrument_mode == "shares_only"
+            fallback = config.instrument_mode == "options_with_sh"
+
             def portfolio_check():
+                nonlocal snapshot
+                snapshot = read_live_paper_portfolio_snapshot(trading_client=trading)
                 return evaluate_portfolio_entry(
-                    snapshot=read_live_paper_portfolio_snapshot(trading_client=trading),
+                    snapshot=snapshot,
                     maximum_open_spreads=config.max_position_cap,
                     maximum_daily_loss=daily_loss,
+                    require_options_power=not (shares_only or (fallback and allow_short)),
                 )
 
             def recheck_entry():
@@ -1120,6 +1345,54 @@ def run_single_beta_cycle(
             if not gate.allowed:
                 return _hold(gate.reason)
 
+            wants_ai = strategy is None or ((adaptive or thesis) and has_openai)
+            held = {pos.symbol for pos in getattr(snapshot, "positions", ())}
+            level = getattr(trading.get_account(), "options_trading_level", None)
+            no_options = snapshot.options_buying_power <= 0 or (level is not None and int(level) < 3)
+            force_sh = fallback and (no_options or bool(held & {"SPY", "SH"}))
+            remaining = config.max_position_cap - snapshot.managed_spreads
+
+            def inference_block():
+                held = {pos.symbol for pos in getattr(snapshot, "positions", ())}
+                if trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True)):
+                    return "pending_open_order"
+                if "SH" in held:
+                    if not allow_short or config.instrument_mode == "options_only":
+                        return "inverse_etf_exposure_conflict"
+                    reason, tranche = _sh_entry_tranche(
+                        trading, (profit_state or {}).get("SH"), clock_time, config.max_tranches,
+                    )
+                    if reason or not tranche:
+                        return reason or "inverse_etf_exposure_conflict"
+                    if tranche.quantity >= config.share_position_cap:
+                        return "pyramid_share_cap_exceeded"
+                    if (tranche.quantity + 1) * tranche.stop_floor >= proposal_limit:
+                        return "max_loss_exceeds_limit"
+                if "SPY" in held or ((shares_only or no_options) and snapshot.managed_spreads):
+                    return "inverse_etf_exposure_conflict"
+                return None
+
+            if wants_ai:
+                if no_options and (config.instrument_mode == "options_only" or (fallback and not allow_short)):
+                    return _hold("options_level_insufficient")
+                blocked = inference_block()
+                if blocked:
+                    # Run deterministic diagnostics locally. An unavailable advisor
+                    # must never silently turn a vetoable trade into an entry.
+                    if strategy is not None:
+                        evidence_client = stock
+                        if evidence_client is None:
+                            evidence_client = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
+                            resources.callback(_close_client, evidence_client._session.close)
+                            configure_beta_alpaca_timeouts(evidence_client)
+                        with suppress(Exception):
+                            evidence = read_spy_daily_evidence(
+                                client=evidence_client, completed_through=completed_through, start=DEFAULT_HISTORY_START,
+                            )
+                            signal, rationale, regime = evaluate_strategy_signal(strategy, evidence.bars)
+                            return replace(_hold(blocked), regime=regime, ai_rationale=rationale)
+                    return _hold(blocked)
+
             if stock is None:
                 stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
                 resources.callback(_close_client, stock._session.close)
@@ -1128,12 +1401,79 @@ def run_single_beta_cycle(
             resources.callback(_close_client, options._session.close)
             configure_beta_alpaca_timeouts(options)
             ai_model = None
-            if strategy is None or ((adaptive or thesis) and has_openai):
+            if wants_ai:
                 ai_model = create_openai_recommendation_model(api_key=config.openai_key)
                 resources.callback(_close_client, ai_model.client.close)
 
-            def route_bearish():
-                _route_bearish_signal("The AI proposed a bearish SPY entry.", allow_short=allow_short)
+            quotes = None
+            sized = None
+
+            def remember_quotes(chain):
+                nonlocal quotes
+                quotes = chain
+
+            def quote_check(proposal):
+                now = retry_clock(trading.get_clock).timestamp
+                for leg in proposal.legs:
+                    matches = [q for q in quotes if (q.underlying_symbol, q.option_type, q.expiration, q.strike)
+                               == ("SPY", leg.option_type, leg.expiration, leg.strike)]
+                    if len(matches) != 1:
+                        return False
+                    q = matches[0]
+                    if (not _fresh_option(q.quote_timestamp, now) or not q.ask_price.is_finite()
+                            or not q.bid_price.is_finite() or not 0 < q.bid_price <= q.ask_price):
+                        return False
+                return True
+
+            def size(proposal):
+                nonlocal sized
+                if not quote_check(proposal):
+                    raise ValueError("option_quote_invalid")
+                if proposal.legs[0].option_type == "put":
+                    if not allow_short:
+                        raise ValueError("short_selling_disabled")
+                    if fallback and (force_sh or proposal.net_debit * 100 > min(proposal_limit, snapshot.options_buying_power)):
+                        raise _BearishSignal("Bearish SPY signal, no eligible put size.")
+                if no_options:
+                    raise ValueError("options_level_insufficient")
+                sized = size_vertical(proposal, option_limit, remaining)
+                return sized
+
+            def check_inference():
+                decision = recheck_entry()
+                blocked = inference_block() if decision.allowed else decision.reason
+                if blocked:
+                    raise _ShareExitReport(_hold(blocked))
+
+            def share_advice(direction=None):
+                bars = read_spy_daily_evidence(
+                    client=stock, completed_through=completed_through, start=DEFAULT_HISTORY_START,
+                ).bars
+                schema = deepcopy(STOCK_EXPOSURE_SCHEMA)
+                if allow_short:
+                    schema["properties"]["exposure"]["enum"].append("SHORT")
+                ai_model.schema = schema
+                ai_model.schema_name = "paper_share_direction"
+                prompt = ("Choose SPY paper exposure LONG, FLAT or SHORT (inverse ETF) from recent closes: "
+                          + json.dumps([str(bar.close) for bar in bars[-60:]]))
+                if thesis:
+                    prompt = strategy_context(prompt, thesis)
+                try:
+                    payload = json.loads(model_with_news(prompt))
+                    if (not isinstance(payload, dict) or set(payload) != {"exposure", "rationale"}
+                            or not isinstance(payload["rationale"], str)
+                            or payload["exposure"] not in ("LONG", "SHORT", "FLAT")):
+                        raise ValueError("ai_recommendation_schema_invalid")
+                except (TypeError, json.JSONDecodeError) as error:
+                    raise ValueError("ai_recommendation_invalid_json") from error
+                signal = payload["exposure"]
+                if signal == "FLAT" or (direction and direction != signal):
+                    raise _ShareExitReport(_hold("agent_declined_trade"))
+                if signal == "SHORT":
+                    _route_bearish_signal(payload["rationale"], allow_short=allow_short)
+                if shares_only:
+                    raise _BuySpyShares(payload["rationale"])
+                raise _ShareExitReport(_hold("no_call_spread_available"))
 
             regime = None
 
@@ -1142,21 +1482,35 @@ def run_single_beta_cycle(
                 regime = summary
 
             def model_with_news(prompt):
-                return ai_model(_news_context(prompt, fetch_spy_market_news(config)))
+                news = fetch_spy_market_news(config)
+                check_inference()
+                return ai_model(_news_context(prompt, news))
 
-            model = model_with_news if strategy is None else None
+            def model(prompt):
+                if shares_only or (fallback and quotes == ()):
+                    return share_advice()
+                if quotes == ():
+                    raise _ShareExitReport(_hold("no_option_candidates"))
+                return model_with_news(prompt)
+
             if strategy is not None:
                 def model(prompt):
                     def advise(rationale, option_type):
+                        if shares_only or (fallback and (quotes == () or (force_sh and option_type == "put"))):
+                            return share_advice("SHORT" if option_type == "put" else "LONG")
+                        if quotes == ():
+                            raise _ShareExitReport(_hold("no_option_candidates"))
                         context = prompt + "\nThe deterministic entry condition passed. " + rationale
                         if thesis:
                             context = strategy_context(context, thesis)
                         if not adaptive:
-                            return ai_model(context)
-                        response = model_with_news(
-                            context + f"\n{regime}. Only evaluate the routed {option_type} direction "
-                            "or return NO_TRADE.",
-                        )
+                            check_inference()
+                            response = ai_model(context)
+                        else:
+                            response = model_with_news(
+                                context + f"\n{regime}. Only evaluate the routed {option_type} direction "
+                                "or return NO_TRADE.",
+                            )
                         # The optional advisor can veto the route, but cannot reverse it.
                         try:
                             decision = json.loads(response)
@@ -1182,11 +1536,27 @@ def run_single_beta_cycle(
                         maximum_allowed_loss=option_limit, strategy=strategy,
                         ai_advisor=advise if ai_model is not None else None,
                         allow_short=allow_short, on_regime=record_regime,
+                        instrument_mode=config.instrument_mode, quotes=() if no_options else quotes, force_sh=force_sh,
                     )
             def recheck_spy_entry():
                 gate = recheck_entry()
                 if not gate.allowed:
                     return gate
+                if sized is not None:
+                    if not quote_check(sized):
+                        return PortfolioEntryDecision(False, "option_quote_invalid")
+                    if snapshot.managed_spreads + sized.contracts > config.max_position_cap:
+                        return PortfolioEntryDecision(False, "portfolio_spread_limit_reached")
+                    if trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True)):
+                        return PortfolioEntryDecision(False, "pending_open_order")
+                    if any(pos.symbol == "SPY" for pos in snapshot.positions):
+                        if sized.strategy == "bear_put_spread":
+                            raise _ShareExitReport(_flatten_shares(trading, symbols=("SPY",), action="SIGNAL_FLIP_EXIT"))
+                        return PortfolioEntryDecision(False, "inverse_etf_exposure_conflict")
+                    if sized.strategy == "bear_put_spread" and any(pos.symbol == "SH" for pos in snapshot.positions):
+                        return PortfolioEntryDecision(False, "inverse_etf_exposure_conflict")
+                    if snapshot.options_buying_power < sized.contracts * sized.net_debit * 100:
+                        return PortfolioEntryDecision(False, "insufficient_options_buying_power")
                 exposure = _check_inverse_exposure(trading, entering_sh=False)
                 if exposure.reason == "inverse_etf_exposure_conflict":
                     report = _flatten_shares(trading, symbols=(INVERSE_ETF_SYMBOL,), action="SIGNAL_FLIP_EXIT")
@@ -1200,18 +1570,23 @@ def run_single_beta_cycle(
                     expiration=expiration,
                     maximum_allowed_loss=option_limit,
                     authorization_signing_key=uuid4().bytes,
-                    agent_activity_mode="profit_first",
+                    agent_activity_mode="profit_first", maximum_same_structure_units=config.max_position_cap,
                     require_profit_first_trend=config.require_profit_first_trend,
                     session_clients=SessionCycleClients(
                         trading, stock, options, model, recheck_spy_entry,
-                        route_bearish=route_bearish if strategy is None or adaptive else None,
+                        beta_sizer=size, beta_cap=config.max_position_cap,
+                        shares_only=shares_only or (fallback and no_options and strategy is not None and not wants_ai),
+                        observe_quotes=remember_quotes, allow_empty_chain=fallback,
                     ),
                     vix_history_source=ResilientVixHistorySource(fetcher=fetch_official_vix_history),
                 )
             except _ShareExitReport as exit_result:
                 return replace(exit_result.report, regime=regime)
-            except _BearishSignal as signal:
+            except (_BearishSignal, _BuySpyShares) as signal:
+                if config.instrument_mode == "options_only" or (isinstance(signal, _BuySpyShares) and not shares_only):
+                    return _hold("instrument_mode_blocked")
                 report = _run_inverse_etf_entry(
+                    symbol="SPY" if isinstance(signal, _BuySpyShares) else "SH",
                     trading=trading, stock=stock, risk_limit=proposal_limit,
                     recheck_entry=recheck_entry, rationale=str(signal),
                     as_of=clock_time, share_cap=config.share_position_cap, take_profit_rate=take_profit_rate,
@@ -1221,7 +1596,10 @@ def run_single_beta_cycle(
             if result.status == "SUBMITTED":
                 order_id = result.execution_proof.broker_order_id if result.execution_proof else None
                 report = BetaCycleReport(
-                    "SUBMITTED", result.reason, "Alpaca accepted a paper order.", order_id,
+                    "SUBMITTED", result.reason,
+                    (f"Submitted {sized.contracts} {sized.strategy.replace('_', ' ')} units at {sized.net_debit}."
+                     if sized else "Alpaca accepted a paper order."), order_id,
+                    worst_case_principal=f"{sized.contracts * sized.net_debit * 100:.2f}" if sized else None,
                 )
             elif strategy is not None and result.reason == "agent_declined_trade":
                 report = _hold("baseline_no_trade", f"{strategy.strategy_name} found no eligible paper trade.")

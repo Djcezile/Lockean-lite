@@ -27,6 +27,7 @@ for module_name, module in tuple(sys.modules.copy().items()):
 
 import csv
 import json
+import math
 import os
 import re
 import subprocess
@@ -45,7 +46,7 @@ import streamlit as st
 
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.trading.enums import QueryOrderStatus
-from alpaca.trading.requests import GetOrdersRequest
+from alpaca.trading.requests import GetOrdersRequest, GetPortfolioHistoryRequest
 from requests.exceptions import Timeout
 
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
@@ -81,22 +82,30 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-INK = "#f4f8fb"
-MUTED = "#91a6b8"
-PANEL = "#0f1b27"
-PANEL_2 = "#122434"
-LINE = "#23445b"
-BLUE = "#78b9ff"
-CYAN = "#69e1dc"
-GREEN = "#74e0a4"
-RED = "#ff7b7b"
-AMBER = "#ffd36f"
-BG = "#071018"
+INK = "#F1F5F9"
+MUTED = "#94A3B8"
+PANEL = "#131C2E"
+PANEL_2 = "#172641"
+LINE = "#24324D"
+BLUE = "#3B82F6"
+CYAN = "#3B82F6"
+GREEN = "#10B981"
+RED = "#EF4444"
+AMBER = "#F59E0B"
+BG = "#0B1220"
 
 st.markdown(
     f"""
     <style>
-      .stApp {{ background: {BG}; color: {INK}; }}
+      :root {{ --canvas:{BG}; --card:{PANEL}; --border:{LINE}; --accent:{BLUE};
+              --positive:{GREEN}; --caution:{AMBER}; --negative:{RED};
+              --ink:{INK}; --muted:{MUTED}; --loss-tint:rgba(239,68,68,0.12); }}
+      .stApp {{ background:var(--canvas); color:var(--ink); }}
+      div[data-testid="stVerticalBlockBorderWrapper"] {{ border-color:var(--border); }}
+      .card.loss {{ background:var(--loss-tint); }}
+      .flow {{ display:flex; flex-wrap:wrap; gap:12px; margin-top:16px; font-weight:600; }}
+      .flow span {{ padding:8px 12px; background:var(--canvas); border-radius:8px; }}
+      .flow b {{ color:var(--accent); }}
       .block-container {{ max-width: 1280px; padding-top: 2.5rem; padding-bottom: 3rem; }}
       #MainMenu, footer {{ visibility: hidden; }}
       .hero {{
@@ -110,14 +119,14 @@ st.markdown(
       .pill {{ display:inline-flex; align-items:center; gap:7px; border:1px solid {LINE};
         border-radius:999px; padding:5px 11px; font-size:.78rem; font-weight:700; }}
       .dot {{ width:8px; height:8px; border-radius:50%; display:inline-block; }}
-      .card {{ background:{PANEL}; border:1px solid {LINE}; border-radius:12px;
+      .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px;
         padding:14px 16px; min-height:102px; }}
       .label {{ color:{MUTED}; font-size:.7rem; letter-spacing:.08em; text-transform:uppercase; }}
       .value {{ color:{INK}; font-size:1.7rem; font-weight:700; margin-top:5px; line-height:1.1; }}
       .sub {{ color:{MUTED}; font-size:.76rem; margin-top:6px; }}
       .section {{ color:{MUTED}; font-size:.72rem; letter-spacing:.12em; text-transform:uppercase;
         font-weight:700; margin:22px 0 8px; }}
-      .proof {{ background:{PANEL}; border:1px solid {LINE}; border-radius:12px; padding:13px 15px; }}
+      .proof {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:13px 15px; }}
       .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
       div[data-testid="stDataFrame"] {{ border:1px solid {LINE}; border-radius:10px; overflow:hidden; }}
     </style>
@@ -148,7 +157,7 @@ def pnl_colour(value: Decimal) -> str:
 
 def tile(label: str, value: str, sub: str = "", colour: str = INK) -> str:
     return (
-        '<div class="card">'
+        f'<div class="card{" loss" if colour == RED else ""}">'
         f'<div class="label">{escape(label)}</div>'
         f'<div class="value" style="color:{colour}">{escape(value)}</div>'
         f'<div class="sub">{escape(sub)}</div>'
@@ -207,9 +216,11 @@ def value_hero() -> None:
         """
         <div class="hero">
           <h1>Lockean Lite</h1>
-          <p>Paper trading with fixed risk guardrails for retail traders who use algorithms or AI.</p>
-          <p><strong>AI proposes the trade. Independent Lockean Authority checks the hard loss cap.
-          Only proposals with a cryptographically signed approval can reach Alpaca Paper.</strong></p>
+          <p>Test AI trading ideas with a hard loss cap on every proposed entry.
+          Only cryptographically signed approvals can reach Alpaca Paper.</p>
+          <div class="flow"><span><b>1.</b> AI Proposes</span>
+          <span><b>2.</b> Lockean Authority Verifies</span>
+          <span><b>3.</b> Alpaca Paper Executes</span></div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -245,6 +256,12 @@ PLAIN_DECISIONS = {
     "ai_request_failed": "The AI service could not complete this request.",
     "provider_timeout": "A provider took too long to respond.",
     "market_closed": "The market is closed.",
+    "option_quote_invalid": "Fresh two-sided option quotes are required.",
+    "spread_quote_unavailable": "No executable close credit. Check outstanding options in Alpaca.",
+    "spread_close_pending": "An order is already open on a spread leg. Check broker fills.",
+    "spread_inventory_unreconciled": "Open options could not be matched to fills. Check Alpaca.",
+    "pending_open_order": "An order is still open. Further entries are paused.",
+    "no_shares_to_flatten": "No managed positions were found.",
 }
 
 
@@ -279,7 +296,9 @@ def authority_summary() -> None:
                 detail = f" Combined principal recorded at ${principal}." if principal is not None else ""
                 st.text(f"{at:%H:%M %Z} · {outcome}. {plain_report(report)}{detail}")
             return
-        st.caption("No Authority decisions recorded in this browser session yet.")
+        st.caption("No Authority decisions this session.")
+        if st.session_state.get("paper_connection") == "verified":
+            return
         try:
             days = load_ledger()["days"]
         except (OSError, ValueError):
@@ -307,6 +326,20 @@ def verified_session_explorer() -> None:
         st.warning("The historical paper ledger is unavailable.")
         return
 
+    total = Decimal(0)
+    points = []
+    for day in ledger["days"]:
+        if day["broker_day_pnl_usd"] is not None:
+            total += Decimal(day["broker_day_pnl_usd"])
+            points.append({"date": day["date"], "cumulative": float(total)})
+    st.markdown("**Cumulative forward P&L · historical paper sessions**")
+    st.caption("Sum of recorded broker days, before operating costs.")
+    curve = alt.Chart(alt.Data(values=points)).mark_line(color=BLUE, point=True).encode(
+        x=alt.X("date:O", title=None, axis=alt.Axis(labelAngle=-45, labelOverlap=True)),
+        y=alt.Y("cumulative:Q", title=None, axis=alt.Axis(format="$,.2f")),
+        tooltip=["date:O", alt.Tooltip("cumulative:Q", format="$,.2f", title="Recorded sum")],
+    )
+    st.altair_chart(curve.properties(height=190), width="stretch")
     days = {day["date"]: day for day in ledger["days"]}
     with st.container(border=True):
         selected = st.selectbox("Verified paper session", list(days), key="verified_date")
@@ -350,29 +383,18 @@ def live_control_room(config: BetaSessionConfig) -> None:
         verified_session_explorer()
         with st.expander("Live paper controls · locked until connection verified"):
             render_strategy_guide(config)
+            position_lifecycle_guide()
             render_cycle_action(config, None)
         return
 
-    render_strategy_guide(config)
     telemetry = st.session_state.get("paper_telemetry")
-    snapshot, clock = telemetry[:2] if telemetry else (None, None)
-    market_colour, market_text = paper_market_badge(clock)
-    account_status = escape(snapshot.status) if snapshot else "UNAVAILABLE"
-    st.markdown(
-        f"""
-        <div class="hero">
-          <div class="eyebrow">ALPACA PAPER • ACCOUNT TELEMETRY</div>
-          <h1>Lockean Lite Control Room</h1>
-          <p>View your paper account and trigger a single SPY decision.</p>
-          <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
-            <span class="pill"><span class="dot" style="background:{market_colour}"></span>{market_text}</span>
-            <span class="pill"><span class="dot" style="background:{GREEN}"></span>ACCOUNT {account_status}</span>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
+    clock = telemetry[1] if telemetry else None
+    with st.expander("? Guide & Safety Rules"):
+        render_strategy_guide(config)
+        position_lifecycle_guide()
+        st.write(f"Option targets are +{getattr(config, 'option_take_profit_pct', 35)}% and −{getattr(config, 'option_stop_loss_pct', 25)}%. "
+                 "Auto-Session can manage reconciled SPY debit spreads in this paper account. "
+                 "A submitted exit can remain unfilled. Verify positions before leaving.")
     if clock and not clock.is_open:
         st.info(
             "Market is currently closed—you can still run historical backtests anytime, "
@@ -383,22 +405,6 @@ def live_control_room(config: BetaSessionConfig) -> None:
         monitor_auto_session(config)
     else:
         render_paper_telemetry(config)
-
-    st.markdown('<div class="section">SEPARATION OF POWERS</div>', unsafe_allow_html=True)
-    st.markdown(
-        f"""
-        <div class="proof">
-          <span style="color:{BLUE};font-weight:700;">AI Agent</span> — judgment only &nbsp;→&nbsp;
-          <span style="color:{GREEN};font-weight:700;">Lockean Authority</span> — authorization only &nbsp;→&nbsp;
-          <span style="color:{CYAN};font-weight:700;">Execution Gateway</span> — broker access only &nbsp;→&nbsp;
-          <span style="color:#c79cff;font-weight:700;">Alpaca Paper</span>
-          <div style="color:{MUTED};font-size:.78rem;margin-top:8px;">
-            The dashboard starts a cycle. Authority approves eligible proposals and the gateway submits paper orders.
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
 
 def render_market_news(config: BetaSessionConfig) -> None:
@@ -421,7 +427,7 @@ def render_market_news(config: BetaSessionConfig) -> None:
         if news.macro_catalyst:
             st.warning("Potential high-impact macro catalyst detected in recent headlines.")
         else:
-            st.caption("No macro catalyst keywords detected in recent headlines.")
+            st.caption("No macro catalysts detected.")
         for headline in news.headlines[:3]:
             st.text(headline)
 
@@ -430,6 +436,68 @@ def paper_market_badge(clock) -> tuple[str, str]:
     if clock is None:
         return AMBER, "CLOCK UNAVAILABLE"
     return (GREEN, "MARKET OPEN") if clock.is_open else (AMBER, "MARKET CLOSED")
+
+
+def record_equity(client, snapshot, instant):
+    day = instant.astimezone(NEW_YORK).date()
+    state = st.session_state
+    if state.get("equity_day") != day:
+        state.equity_day = day
+        state.equity_ticks = {}
+        state.pop("history_checked", None)
+    checked = state.get("history_checked")
+    if checked is None or instant - checked >= timedelta(minutes=1):
+        state.history_checked = instant
+        try:
+            history = client.get_portfolio_history(
+                history_filter=GetPortfolioHistoryRequest(period="1D", timeframe="1Min")
+            )
+            for stamp, value in zip(history.timestamp, history.equity):
+                at = datetime.fromtimestamp(stamp, NEW_YORK)
+                if at.date() == day and at <= instant and value is not None and math.isfinite(float(value)):
+                    state.equity_ticks.setdefault(at, float(value))
+        except Exception:
+            # Optional history must never invalidate the current broker snapshot.
+            pass
+    state.equity_ticks[instant] = float(snapshot.equity)
+
+
+def intraday_chart(snapshot, refreshed):
+    ticks = st.session_state.get("equity_ticks", {})
+    if not ticks and refreshed:
+        ticks = {refreshed: float(snapshot.equity)}
+    if not ticks:
+        return
+    baseline = float(snapshot.last_equity)
+    rows = [{"at": at.strftime("%H:%M:%S"), "equity": value, "day": value - baseline,
+             "gain": max(value, baseline), "loss": min(value, baseline), "baseline": baseline}
+            for at, value in sorted(ticks.items())]
+    data = alt.Data(values=rows)
+    axis = alt.Axis(format="$,.2f")
+    base = alt.Chart(data).encode(x=alt.X("at:O", title="Time (ET)", sort=None,
+                                         axis=alt.Axis(labelOverlap=True, labelAngle=0, ticks=False)))
+
+    def price(field):
+        return alt.Y(field + ":Q", title=None, scale=alt.Scale(zero=False), axis=axis)
+
+    def area(field, color):
+        return base.mark_area(opacity=0.24, color=color).encode(y=price(field), y2="baseline:Q")
+
+    reference = alt.Chart(alt.Data(values=[{"baseline": baseline}])).mark_rule(
+        color=MUTED, strokeDash=[5, 4],
+    ).encode(y=price("baseline"))
+    line = base.mark_line(color=BLUE).encode(y=price("equity"))
+    hover = alt.selection_point(fields=["at"], nearest=True, on="pointerover", empty=False)
+    dots = base.mark_point(filled=True).encode(
+        y=price("equity"), color=alt.condition("datum.day >= 0", alt.value(GREEN), alt.value(RED)),
+        opacity=alt.condition(hover, alt.value(1), alt.value(1 if len(rows) == 1 else 0.02)),
+        tooltip=[alt.Tooltip("at:O", title="ET"), alt.Tooltip("equity:Q", title="Equity", format="$,.2f"),
+                 alt.Tooltip("day:Q", title="Day P&L", format="$,.2f")],
+    ).add_params(hover)
+    st.markdown("**Intraday Equity & Day P&L**")
+    st.caption("Dashed line marks prior equity (last_equity).")
+    st.altair_chart((area("gain", GREEN) + area("loss", RED) + reference + line + dots).properties(
+        height=220), width="stretch")
 
 
 def render_paper_telemetry(config: BetaSessionConfig) -> None:
@@ -457,14 +525,12 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
                 row["Remaining Risk Budget ($)"] = money(max(Decimal(0), config.maximum_allowed_loss - estimate))
             protection_rows.append(row)
         st.dataframe(protection_rows, hide_index=True, width="stretch")
-        st.caption("SH budget uses the last observed price. Authority checks the combined position at the order limit.")
+        st.caption("Authority checks combined principal at the limit.")
 
     if not advanced_mode() and protection.keys() & open_symbols:
         for symbol, state in protection.items():
             if symbol in open_symbols:
-                name = "Fund that targets market declines" if symbol == "SH" else symbol
-                st.caption(f"{name} · Monitored exit threshold {money(state.stop_floor)} · "
-                           f"Profit target {money(state.target_price)}. Orders can fill beyond these levels.")
+                st.caption(f"{symbol} floor {money(state.stop_floor)} · Target {money(state.target_price)}")
 
     cols = st.columns(4)
     cards = [
@@ -497,6 +563,8 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
         with col:
             st.markdown(tile(*card), unsafe_allow_html=True)
 
+    shares = [f"{pos.qty} {pos.symbol}" for pos in snapshot.positions if pos.symbol in ("SPY", "SH")]
+    units = st.session_state.get("managed_units", 0 if not snapshot.managed_spreads else None)
     cols = st.columns(4)
     cards = [
         ("Cash", money(snapshot.cash), "Paper account cash", INK),
@@ -509,8 +577,8 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
         ),
         (
             "Managed Spreads",
-            f"{snapshot.managed_spreads} / {config.max_position_cap}",
-            f"{len(snapshot.positions)} open option legs",
+            f"{units} / {config.max_position_cap}" if units is not None else "Unverified",
+            "SPY spread units" + (" · Shares: " + ", ".join(shares) if shares else ""),
             BLUE,
         ),
     ]
@@ -518,6 +586,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
         with col:
             st.markdown(tile(*card), unsafe_allow_html=True)
 
+    intraday_chart(snapshot, refreshed)
     st.markdown('<div class="section">OPEN ALPACA POSITIONS</div>', unsafe_allow_html=True)
     if snapshot.positions:
         position_rows = []
@@ -554,7 +623,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
             tile(
                 "Position Cap",
                 f"{config.max_position_cap} spreads",
-                f"Up to {getattr(config, 'share_position_cap', 250)} SH shares",
+                f"Up to {getattr(config, 'share_position_cap', 250)} ETF shares",
                 BLUE,
             ),
             unsafe_allow_html=True,
@@ -626,7 +695,7 @@ def reset_cycle_scheduling() -> None:
 
 def clear_paper_session() -> None:
     reset_cycle_scheduling()
-    for name in ("paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "live_decisions", "backtest_result"):
+    for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "live_decisions", "backtest_result"):
         st.session_state.pop(name, None)
 
 
@@ -647,27 +716,35 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
                 if quantity is None or (quantity != state.quantity and not getattr(state, 'accepts_add_fill', lambda _: False)(quantity)):
                     del protection[symbol]
             if clock is None:
-                clock = client.get_clock()
+                clock = beta_session.retry_clock(client.get_clock)
+            instant = getattr(clock, "timestamp", None)
+            if not isinstance(instant, datetime) or instant.utcoffset() is None:
+                instant = datetime.now(NEW_YORK)
+            instant = instant.astimezone(NEW_YORK)
+            record_equity(client, snapshot, instant)
+            try:
+                spreads = beta_session.managed_spy_spreads(client, snapshot)
+                units = sum(item.contracts for item in spreads)
+                st.session_state.managed_units = units if units or not snapshot.managed_spreads else None
+            except Exception:
+                st.session_state.managed_units = None
             st.session_state.paper_telemetry = (
-                snapshot, clock, order_rows(client), datetime.now(NEW_YORK),
+                snapshot, clock, order_rows(client), instant,
             )
     except Exception:
         if st.session_state.get("paper_connection") != "verified":
             st.session_state.paper_connection = "failed"
+            reset_cycle_scheduling()
 
 
 def sidebar_controls() -> BetaSessionConfig:
     with st.sidebar:
         st.header("Paper Account")
-        key = st.text_input(
-            "Alpaca Paper API Key", type="password", key="paper_key",
-            on_change=clear_paper_session,
-        )
-        secret = st.text_input(
-            "Alpaca Paper Secret Key", type="password", key="paper_secret",
-            on_change=clear_paper_session,
-        )
-        openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key", on_change=reset_cycle_scheduling)
+        key, secret, openai_key = credential_inputs()
+        labels = {"options_with_sh": "Options Spreads (with SH ETF Fallback)",
+                  "options_only": "Options Spreads Only", "shares_only": "ETF Shares Only (SPY / SH)"}
+        instrument = st.selectbox("Instrument Mode", tuple(labels), format_func=labels.__getitem__,
+                                  on_change=reset_cycle_scheduling)
         st.subheader("Risk Limits")
         if not st.session_state.get("share_pyramid_v1"):
             reset_cycle_scheduling()
@@ -677,7 +754,7 @@ def sidebar_controls() -> BetaSessionConfig:
             st.session_state.daily_loss_slider_v2 = True
         proposal_loss = st.slider(
             "Per-Proposal Max Loss", 25, 5000, 150, step=5, format="$%d", on_change=reset_cycle_scheduling,
-            help="Caps the full cost of an SH entry. Option spreads retain their $150 ceiling.",
+            help="Caps total debit for a spread or principal for a share entry.",
         )
         daily_loss = st.slider("Daily Loss Halt", 50, 10000, 750, step=50, format="$%d", on_change=reset_cycle_scheduling)
         if not st.session_state.get("share_profit_controls_v1"):
@@ -687,7 +764,7 @@ def sidebar_controls() -> BetaSessionConfig:
         allow_short = st.toggle(
             "Allow Short Selling (Long + Short)",
             value=True, on_change=reset_cycle_scheduling,
-            help="In live paper mode, bearish signals route to bounded-risk inverse ETF SH (ProShares Short S&P 500) to preserve capped-loss safety.",
+            help="Bearish signals use a SPY bear put spread or cash-funded SH shares, depending on Instrument Mode.",
         )
         auto_flatten = st.toggle(
             "Auto-Flatten Before Market Close (3:55 PM ET)",
@@ -697,6 +774,8 @@ def sidebar_controls() -> BetaSessionConfig:
         )
         risk_panel = nullcontext() if advanced_mode() else st.expander("Customize Risk & Strategy Parameters")
         with risk_panel:
+            option_take = st.slider("Option Take-Profit (%)", 1, 100, 35, on_change=reset_cycle_scheduling)
+            option_stop = st.slider("Option Stop-Loss (%)", 1, 100, 25, on_change=reset_cycle_scheduling)
             position_cap = st.slider(
                 "Position Cap", 1, 5, 5, on_change=reset_cycle_scheduling, help="Maximum managed option spreads.",
             )
@@ -708,7 +787,7 @@ def sidebar_controls() -> BetaSessionConfig:
             require_trend = st.toggle(
                 "Require Profit-First Trend Pre-Filter",
                 value=False,
-                help="Restrict paper entries to confirmed trend regimes using the full Profit-First market check.",
+                help="Bullish alignment only. Enabling this excludes bear puts and SH entries.",
                 on_change=reset_cycle_scheduling,
             )
         config = BetaSessionConfig(
@@ -719,6 +798,9 @@ def sidebar_controls() -> BetaSessionConfig:
             maximum_allowed_loss=Decimal(proposal_loss),
             daily_loss_halt=Decimal(daily_loss),
         )
+        if hasattr(config, "instrument_mode"):
+            config = replace(config, instrument_mode=instrument, option_take_profit_pct=Decimal(option_take),
+                             option_stop_loss_pct=Decimal(option_stop))
         if hasattr(config, "take_profit_pct") and hasattr(config, "trailing_stop_pct"):
             config = replace(
                 config, take_profit_pct=Decimal(str(take_profit)), trailing_stop_pct=Decimal(str(trailing_stop)),
@@ -747,28 +829,46 @@ def sidebar_controls() -> BetaSessionConfig:
     return config
 
 
-def welcome() -> None:
-    with st.expander(
-        "Welcome & 2-Minute Setup Guide",
-        expanded=st.session_state.get("paper_connection") != "verified",
-    ):
-        demo, paper = st.columns(2)
-        with demo:
-            st.markdown("**Option A · Instant Test Drive**")
-            st.write("Explore verified historical paper sessions or run an SMA backtest on built-in synthetic SPY bars. No keys required.")
-        with paper:
-            st.markdown("**Option B · Full Paper Trading**")
-            st.markdown(
-                "1. [Create a free Alpaca account](https://app.alpaca.markets/signup) "
-                "and switch to **Paper Trading**. Your paper account uses free virtual money.\n"
-                "2. Open **API Keys**, choose **Generate New Key**, and copy the Key ID and Secret. "
-                "(Note: Alpaca only shows your Secret Key once at creation—click Regenerate "
-                "if you only see a Key ID).\n"
-                "3. Paste both into the sidebar and select **Test Paper Connection**. "
-                "[Add an OpenAI key](https://platform.openai.com/api-keys) for AI backtests "
-                "or AI paper decisions. The SMA paper mode works with Alpaca keys alone. "
-                "OpenAI usage may incur charges."
-            )
+def credential_inputs():
+    key = st.text_input(
+        "Alpaca Paper API Key", type="password", key="paper_key",
+        on_change=clear_paper_session,
+    )
+    secret = st.text_input(
+        "Alpaca Paper Secret Key", type="password", key="paper_secret",
+        on_change=clear_paper_session,
+    )
+    openai_key = st.text_input("OpenAI API Key (optional)", type="password", key="ai_key", on_change=reset_cycle_scheduling)
+    return key, secret, openai_key
+
+
+def landing():
+    value_hero()
+    connect, explore = st.columns(2)
+    with connect.container(border=True):
+        st.subheader("Connect Alpaca Paper")
+        key, secret, ai = credential_inputs()
+        if st.button("Verify & Launch Workspace", type="primary", width="stretch",
+                     disabled=not (key.strip() and secret.strip())):
+            config = BetaSessionConfig(alpaca_key=key.strip(), alpaca_secret=secret.strip(), openai_key=ai.strip())
+            refresh_paper_connection(config)
+            if st.session_state.get("paper_connection") == "verified":
+                st.rerun()
+        if st.session_state.get("paper_connection") == "failed":
+            st.error("Verification failed. Check your paper keys.")
+        st.markdown("[Create paper keys](https://app.alpaca.markets/signup) · "
+                    "[Optional OpenAI key](https://platform.openai.com/api-keys)")
+    with explore.container(border=True):
+        st.subheader("Explore Verified Demo")
+        st.write("28 historical paper sessions · Sep 4 – Oct 19, 2026")
+        st.write("Inspect decisions, losses and days without trades. Try a historical strategy without connecting an account.")
+        if st.button("Explore Verified Demo (No Keys)", width="stretch"):
+            st.session_state.demo_open = True
+            st.rerun()
+        st.caption("Read-only records. No live orders.")
+
+
+def feedback_link():
     feedback_query = urlencode({
         "title": "[Beta Feedback] ",
         "body": (
@@ -788,7 +888,7 @@ def welcome() -> None:
 def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True, eod_only: bool = False) -> BetaCycleReport:
     cancel_queued_cycle()
     with st.status("Executing automated SPY decision cycle...", expanded=True):
-        st.caption("The cycle follows these stages in order and can stop early at a safety check.")
+        st.caption("Safety checks can stop the cycle early.")
         st.text("1. Fetching live market evidence & paper account state")
         st.text("2. Generating signal proposal")
         st.text("3. Verifying Lockean Authority & risk caps")
@@ -922,25 +1022,18 @@ def render_strategy_guide(config: BetaSessionConfig) -> None:
     with st.container(border=True):
         st.markdown(f"**What This Strategy Does · {title}**")
         st.markdown(f"{summary}\n\n**Best Market:** {market}  \n**Watch Out For:** {caution}")
-        short_enabled = getattr(config, "allow_short", False) and (strategy is None or strategy.allow_short)
-        if short_enabled and not advanced_mode():
-            st.caption("The strategy can respond to rising or falling prices. In paper trading, a downward "
-                       "signal uses a fund designed to rise when the market falls. It can still lose value.")
-        elif short_enabled:
-            st.caption("Historical replay can go long on upward signals and short on downward signals. "
-                       "In live paper mode, bearish signals route to bounded-risk inverse ETF SH "
-                       "(ProShares Short S&P 500) to preserve capped-loss safety.")
-        else:
-            st.caption("Long-only mode. The strategy can enter longs or stay flat.")
+        short_enabled = (getattr(config, "allow_short", False) and (strategy is None or strategy.allow_short)
+                         and not getattr(config, "require_profit_first_trend", False))
+        st.caption("Bearish signals use put spreads or SH." if short_enabled else "Long-only signals enabled.")
         if strategy:
             st.text(f"Custom strategy: {strategy.strategy_name}")
         if strategy and advanced_mode():
             if mode == "baseline_rule":
-                st.caption(f"Fast SMA: {strategy.param_1} bars · Slow SMA: {strategy.param_2} bars")
+                st.caption(f"Fast SMA {strategy.param_1} · Slow SMA {strategy.param_2}")
             elif mode == "rsi_mean_reversion":
                 st.caption(
-                    f"RSI period: {strategy.param_1} bars · Entry threshold: {strategy.param_2} "
-                    f"· Exit threshold: {strategy.exit_threshold}"
+                    f"RSI {strategy.param_1} · Entry {strategy.param_2} "
+                    f"· Exit {strategy.exit_threshold}"
                 )
             else:
                 st.caption(f"Breakout lookback: {strategy.param_1} bars")
@@ -974,23 +1067,23 @@ def select_strategy(config: BetaSessionConfig) -> BetaSessionConfig:
         second = None
         exit_rsi = 55
         if rule == "baseline_rule":
-            st.caption("A short average reacts faster. Enter when it is above the long average and exit when it falls back.")
+            st.caption("A shorter average reacts faster to changes.")
             first = st.slider("Fast SMA bars", 1, 199, 5)
-            st.caption("Left reacts faster to recent moves. Right smooths more of the noise.")
+            st.caption("Left reacts faster. Right smooths more noise.")
             second = st.slider("Slow SMA bars", 2, 200, 20)
-            st.caption("Left makes the comparison follow price more closely. Right uses a longer, steadier trend.")
+            st.caption("Left tracks price. Right follows longer trends.")
         elif rule == "rsi_mean_reversion":
-            st.caption("RSI compares recent gains with losses on a 0–100 scale. A low reading can trigger entry and a higher reading can trigger exit.")
+            st.caption("RSI compares recent gains with losses.")
             first = st.slider("RSI period", 1, 200, 14)
-            st.caption("Left makes RSI react faster. Right averages more price moves and changes more slowly.")
+            st.caption("Left responds faster. Right averages more moves.")
             second = st.slider("Oversold entry threshold", 1, 49, 30)
-            st.caption("Left waits for a deeper drop. Right can signal entry sooner.")
+            st.caption("Left requires deeper drops. Right enters sooner.")
             exit_rsi = st.slider("Exit threshold", 51, 99, 55)
-            st.caption("Left takes a smaller bounce as an exit signal. Right waits for a stronger bounce in replay.")
+            st.caption("Left exits earlier. Right requires stronger rebounds.")
         else:
-            st.caption("Enter above the highest price of the prior bars. The historical rule exits below their lowest price.")
+            st.caption("Breakouts cross a recent high or low.")
             first = st.slider("Breakout lookback bars", 1, 200, 10)
-            st.caption("Left compares price with a shorter, easier-to-break range. Right requires a break beyond more history.")
+            st.caption("Left tracks shorter ranges. Right looks further.")
         thesis = st.text_area(
             "Optional AI thesis", max_chars=600,
             help="With an OpenAI key, the AI reviews eligible entry signals using this thesis. Risk gates still apply. Keep credentials out of this field.",
@@ -1003,7 +1096,7 @@ def select_strategy(config: BetaSessionConfig) -> BetaSessionConfig:
                 st.rerun()
             except ValueError as error:
                 st.error(str(error))
-    if not {"signal_mode", "strategy"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"instrument_mode", "option_take_profit_pct", "option_stop_loss_pct", "signal_mode", "strategy"}.issubset(item.name for item in fields(config) if item.init):
         return config
     selected = saved.get(mode)
     return replace(config, signal_mode=selected.base_rule_type if selected else mode, strategy=selected)
@@ -1016,6 +1109,8 @@ class AutoSession:
     market_date: date
     cycles_completed: int = 0
     last_run: datetime | None = None
+    eod_poll: datetime | None = None
+    exit_only: str = ""
 
 
 def auto_session_breaker(
@@ -1025,7 +1120,7 @@ def auto_session_breaker(
         if report.status == "SUBMISSION_UNCONFIRMED":
             return "Submission unconfirmed. Review paper orders before continuing."
         if report.status == "RISK_STOP_EXIT":
-            return "Paper share risk-stop order submitted. Check broker orders for fills."
+            return "Paper risk-stop order submitted. Check broker orders for fills."
         alerts = {
             "beta_share_stop_entry_halt": "Session entry halted after a paper share stop.",
             "session_stop_loss_limit_reached": "Session entry halted after confirmed stop-loss.",
@@ -1040,14 +1135,31 @@ def auto_session_breaker(
             return alerts[report.reason]
     if not market_open:
         return "Alpaca reports the market is closed."
-    if session.cycles_completed >= session.max_cycles:
+    if not session.exit_only and session.cycles_completed >= session.max_cycles:
         return "Maximum cycles reached."
     return None
 
 
+def apply_breaker(session, report, reason):
+    # Keep risk-reducing checks armed for existing inventory, never for unknown submissions.
+    telemetry = st.session_state.get("paper_telemetry")
+    snapshot = telemetry[0] if telemetry else None
+    exposed = snapshot and (snapshot.managed_spreads or snapshot.pending_spread_units or
+                            any(position.symbol in ("SPY", "SH") for position in snapshot.positions))
+    if (st.session_state.get("paper_connection") == "verified"
+            and report.status != "SUBMISSION_UNCONFIRMED" and report.reason != "market_closed"
+            and (exposed or report.status == "SUBMITTED")):
+        st.session_state.active_auto_session = replace(session, exit_only=reason)
+    else:
+        stop_auto_session(reason)
+
+
 def read_auto_clock(config: BetaSessionConfig):
-    with paper_client(config) as client:
-        clock = client.get_clock()
+    def fetch():
+        with paper_client(config) as client:
+            return client.get_clock()
+
+    clock = beta_session.retry_clock(fetch)
     if clock.timestamp.utcoffset() is None or clock.next_close.utcoffset() is None:
         raise ValueError("Invalid Alpaca clock.")
     return clock
@@ -1078,40 +1190,52 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
         stop_auto_session(reason or "The current market session ended.")
         st.rerun()
 
-    cutoff = clock.next_close - now <= timedelta(minutes=DEFAULT_EOD_ENTRY_CUTOFF_MINUTES)
-    if cutoff and not config.auto_flatten_eod:
-        stop_auto_session("The end-of-day entry cutoff was reached.")
-        st.rerun()
+    cutoff = session.eod_poll is not None or clock.next_close - now <= timedelta(minutes=DEFAULT_EOD_ENTRY_CUTOFF_MINUTES)
+    cutoff = cutoff and config.auto_flatten_eod
 
-    entries_closed = clock.next_close - now <= timedelta(minutes=config.new_entry_cutoff_minutes)
+    entries_closed = bool(session.exit_only) or clock.next_close - now <= timedelta(minutes=config.new_entry_cutoff_minutes)
     due = session.last_run is None or now >= session.last_run + timedelta(seconds=session.cadence_seconds)
-    if cutoff or (due and not entries_closed):
+    # Re-read the broker after close requests until flat. Polls are not new decisions.
+    if cutoff and (session.eod_poll is None or now >= session.eod_poll + timedelta(seconds=10)):
+        session = replace(session, eod_poll=now)
+        st.session_state.active_auto_session = session
+        report = run_and_record_paper_cycle(config, rerun=False, eod_only=True)
+        reason = auto_session_breaker(session, market_open=True, report=report)
+        if reason or report.reason == "no_shares_to_flatten":
+            stop_auto_session(reason or "No remaining managed positions detected.")
+        st.rerun()
+    if due and not entries_closed and not cutoff:
         session = replace(session, cycles_completed=session.cycles_completed + 1, last_run=now)
         st.session_state.active_auto_session = session
         st.session_state.auto_session_progress = session
-        report = run_and_record_paper_cycle(config, rerun=False, eod_only=cutoff)
-        if not cutoff and config.auto_flatten_eod and report.reason == "end_of_day_entry_cutoff":
-            cutoff = True
+        report = run_and_record_paper_cycle(config, rerun=False)
+        if config.auto_flatten_eod and report.reason == "end_of_day_entry_cutoff":
+            st.session_state.active_auto_session = replace(session, eod_poll=now)
             report = run_and_record_paper_cycle(config, rerun=False, eod_only=True)
         reason = auto_session_breaker(session, market_open=True, report=report)
-        if reason or cutoff:
-            stop_auto_session(reason or report.message)
+        if reason:
+            apply_breaker(session, report, reason)
         st.rerun()
 
     protection = st.session_state.setdefault("share_profit_state", {})
     # Poll exits on the fragment's 10-second cadence, independently of entry cycles.
-    report = beta_session.monitor_beta_share_exits(config, protection)
+    report = None if cutoff else beta_session.monitor_beta_share_exits(config, protection)
     if report is not None:
         if config.auto_flatten_eod and report.reason == "end_of_day_entry_cutoff":
+            st.session_state.active_auto_session = replace(session, eod_poll=now)
             report = run_and_record_paper_cycle(config, rerun=False, eod_only=True)
-            stop_auto_session(report.message)
+            if report.status == "SUBMISSION_UNCONFIRMED" or report.reason == "no_shares_to_flatten":
+                stop_auto_session(report.message)
             st.rerun()
         reason = auto_session_breaker(session, market_open=True, report=report)
+        if report.reason.startswith("spread_"):
+            st.warning(report.message)
         if report.status != "HOLD" or reason:
             record_paper_report(config, report)
         if reason:
-            stop_auto_session(reason)
-            st.rerun()
+            apply_breaker(session, report, reason)
+            if not session.exit_only or "active_auto_session" not in st.session_state:
+                st.rerun()
         if report.status in {"TRAILING_PROFIT_EXIT", "TAKE_PROFIT_EXIT"}:
             st.success(f"{report.status} · {report.message}" if advanced_mode() else plain_report(report))
     if report is None or report.status == "HOLD":
@@ -1119,9 +1243,12 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
     if st.session_state.get("paper_connection") != "verified":
         stop_auto_session("Could not verify the paper connection while refreshing telemetry.")
         st.rerun()
-    st.success(f"RUNNING · Cycle {session.cycles_completed}/{session.max_cycles}")
+    if session.exit_only:
+        st.warning(f"EXIT ONLY · {session.exit_only}")
+    else:
+        st.success(f"RUNNING · Cycle {session.cycles_completed}/{session.max_cycles}")
     if entries_closed:
-        st.caption("New entries are closed. Auto-Session is monitoring exits.")
+        st.caption("Entries closed. Monitoring exits.")
     if session.last_run:
         st.caption(f"Last run {session.last_run:%b %d %H:%M:%S %Z}")
     render_paper_telemetry(config)
@@ -1130,12 +1257,10 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
 def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
     with st.container(border=True):
         st.subheader("Continuous Auto-Session (Active Tab)")
-        st.caption(
-            "Keep this browser tab open and remain on Live Control Room—switching tabs stops the active loop."
-            " This means tabs within the dashboard. A connected browser tab can still run in the background."
-        )
+        st.caption("Keep Live Control Room open. Switching tabs stops.")
+        st.caption("Managed options and shares can close automatically.")
         running = st.session_state.get("active_auto_session") is not None
-        cadence = st.selectbox("Cadence", (1, 5, 15), format_func=lambda value: (
+        cadence = st.selectbox("Cadence", (1, 5, 15), index=1, format_func=lambda value: (
             "Every 1 min" if value == 1 else f"Every {value} mins"
         ), disabled=running)
         cap = st.number_input("Max Cycles", min_value=1, max_value=500, value=390, disabled=running)
@@ -1161,7 +1286,7 @@ def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
                 except Exception:
                     st.error("Could not verify the Alpaca market clock.")
             reason = st.session_state.get("auto_session_stop")
-            if reason:
+            if reason and "auto_session_progress" in st.session_state:
                 session = st.session_state.auto_session_progress
                 st.info(f"STOPPED · Cycle {session.cycles_completed}/{session.max_cycles} · {reason}")
                 if session.last_run:
@@ -1173,7 +1298,8 @@ def open_decision_log() -> None:
 
 
 def position_lifecycle_guide() -> None:
-    with st.expander("How Positions Open, Flip & Close (Overnight Protection)"):
+    with st.container():
+        st.markdown("**How Positions Open, Flip & Close (Overnight Protection)**")
         if not advanced_mode():
             st.write(
                 "The app checks loss and profit thresholds while Auto-Session runs. It stops new entries "
@@ -1183,8 +1309,8 @@ def position_lifecycle_guide() -> None:
             return
         st.markdown(
             "1. **Bullish signal → SPY upside exposure.** The beta uses a defined-risk SPY call spread "
-            "for eligible bullish signals.\n"
-            "2. **Bearish signal → Buy SH shares.** SH targets the inverse of the S&P 500’s daily move. "
+            "or cash-funded SPY shares in shares-only mode.\n"
+            "2. **Bearish signal → Bear put spread or SH.** SH targets the inverse of the S&P 500’s daily move. "
             "A cash-funded buy caps the investment loss at its purchase cost. Auto-Session can add one "
             "SH tranche when the original stop floor is above its entry and the combined buy fits the "
             "share and principal caps. Its initial order reserves part of that capacity.\n"
@@ -1195,7 +1321,7 @@ def position_lifecycle_guide() -> None:
             "the observed peak. Prices can move past these levels before a tick or fill.\n"
             "5. **End-of-day or manual exit.** New entries stop 30 minutes before the scheduled close, "
             "usually 3:30 PM ET. With Auto-Session active, the app checks for SPY and SH "
-            "shares five minutes before the scheduled close, usually 3:55 PM ET. You can also click "
+            "shares and managed debit spreads five minutes before the scheduled close, usually 3:55 PM ET. You can also click "
             "**Flatten Open Positions Now** during market hours. Conflicting pending orders can block "
             "a close. Check Recent Broker Orders for fills before assuming you’re flat."
         )
@@ -1203,7 +1329,7 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"instrument_mode", "option_take_profit_pct", "option_stop_loss_pct", "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -1217,10 +1343,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     needs_openai = config.signal_mode == "ai_provider" and not config.openai_key
     blocked = not connected or needs_openai or st.session_state.get("paper_reconciliation_required", False)
     cycle_disabled = blocked or st.session_state.get("active_auto_session") is not None
-    st.caption(
-        "Runs one complete autonomous loop: Live SPY Market Data → Signal Proposal → "
-        "Lockean Authority & Risk Check → Alpaca Paper Order Submission (if approved)."
-    )
+    st.caption("Signal → Authority review → approved paper submission")
     execute, flatten, cancel = st.columns(3)
     if execute.button("Execute 1 Automated SPY Cycle (Paper)", type="primary", disabled=cycle_disabled) and not cycle_disabled:
         run_and_record_paper_cycle(config)
@@ -1246,7 +1369,6 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         record_paper_report(config, report)
         st.rerun()
 
-    position_lifecycle_guide()
     render_auto_session(config, blocked=blocked)
     blocked = blocked or st.session_state.get("active_auto_session") is not None
 
@@ -1271,7 +1393,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
             st.info(f"HOLD · {text}")
         st.button("View Decision & Authority Log", on_click=open_decision_log)
     if connected and needs_openai:
-        st.caption("Add an OpenAI API key or choose a deterministic strategy to run a paper cycle.")
+        st.caption("Add OpenAI credentials or select deterministic rules.")
 
     opening = st.session_state.get("queued_paper_cycle")
     if opening is not None:
@@ -1294,7 +1416,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
                         st.rerun()
                 except Exception:
                     st.error("Could not verify the next market open. Try refreshing paper telemetry.")
-        st.caption("The queue runs once while this browser session stays connected, or expires 15 minutes after the open.")
+        st.caption("Stay connected. Expires 15 minutes after open.")
     if st.session_state.pop("paper_queue_expired", False):
         st.warning("The queued cycle expired. Run a new cycle manually.")
     if connected and st.button("Refresh Paper Telemetry"):
@@ -1303,7 +1425,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
 
 
 def backtest_sandbox(config: BetaSessionConfig) -> None:
-    st.caption("Simulated historical replay only — does not modify your live Alpaca Paper account balance.")
+    st.caption("Simulation only. No paper account changes.")
     connected = st.session_state.get("paper_connection") == "verified"
     source_options = ["Built-in SPY sample"]
     if connected:
@@ -1328,7 +1450,7 @@ def backtest_sandbox(config: BetaSessionConfig) -> None:
     fee = fees.number_input("Fee per Order ($)", min_value=0.0, value=0.0, step=0.25)
     mode = getattr(config, "signal_mode", "baseline_rule")
     if mode == "ai_provider" and not config.openai_key:
-        st.caption("Add an OpenAI API key in the sidebar to run AI backtests.")
+        st.caption("Add an OpenAI key for AI backtests.")
 
     if st.button(
         "Run Historical Backtest", type="primary",
@@ -1442,7 +1564,7 @@ def paper_audit_exports(records) -> tuple[str, str]:
 
 
 def render_historical_events(events) -> None:
-    st.caption(
+    st.write(
         "Examples from historical beta logs. The logs record cycle outcomes and rule codes "
         "but do not identify LockeanAuthority as the source of each rejection."
     )
@@ -1475,7 +1597,7 @@ def render_forward_ledger() -> None:
     render_historical_events(ledger["events"])
 
     st.subheader("Verified Pre-R&D Forward-Test Paper Ledger (Sep 4–Oct 19, 2026)")
-    st.caption(
+    st.write(
         "Historical paper-session records, separate from simulated backtests. The ledger covers dates "
         "with supplied logs. SHA-256 hashes link rows to source files. A submitted order does not "
         "confirm a fill. Blank values mean the source did not establish the figure."
@@ -1507,7 +1629,7 @@ def decision_log() -> None:
                 [{"time": at.isoformat(), **asdict(report)} for at, report in reversed(recent)],
                 hide_index=True,
             )
-            st.caption("Receipt fingerprints identify the signed proposal when available. Rule details reflect recorded Authority outcomes.")
+            st.caption("Fingerprints identify signed proposals. Rules show outcomes.")
         else:
             st.dataframe([{
                 "Time": at.isoformat(),
@@ -1522,7 +1644,7 @@ def decision_log() -> None:
         )
         st.download_button("Download CSV", csv_content, "paper-audit.csv", "text/csv")
     else:
-        st.caption("Run a paper cycle to see its decision and authority outcome here.")
+        st.caption("Run a cycle to inspect Authority decisions.")
         render_forward_ledger()
     st.subheader("Backtest Decisions")
     backtest = st.session_state.get("backtest_result")
@@ -1541,15 +1663,32 @@ def decision_log() -> None:
                      "Explanation": plain_decision(row["reason"])} for row in rows]
         st.dataframe(list(reversed(rows)), hide_index=True)
     else:
-        st.caption("Run a backtest to inspect the signals and simulated authority outcomes.")
+        st.caption("Run a backtest to inspect simulated decisions.")
 
 
-value_hero()
-st.radio("Experience Mode", ("Simple Mode", "Advanced Mode"), horizontal=True, key="experience_mode")
+# A pre-upgrade AutoSession did not authorize the new instrument choices.
+if not st.session_state.get("options_workspace_v1"):
+    if st.session_state.get("active_auto_session") or st.session_state.get("queued_paper_cycle"):
+        st.warning("Scheduled actions paused after upgrade. Review Instrument Mode before restarting.")
+    reset_cycle_scheduling()
+    st.session_state.options_workspace_v1 = True
+
+if st.session_state.get("paper_connection") != "verified" and not st.session_state.get("demo_open"):
+    reset_cycle_scheduling()
+    landing()
+    st.stop()
+
+with st.sidebar:
+    st.radio("Experience Mode", ("Simple Mode", "Advanced Mode"), horizontal=True, key="experience_mode")
 config = sidebar_controls()
-if not advanced_mode():
-    authority_summary()
-welcome()
+with st.sidebar:
+    feedback_link()
+    if st.button("Return to landing"):
+        clear_paper_session()
+        st.session_state.pop("demo_open", None)
+        for name in ("paper_key", "paper_secret", "ai_key"):
+            st.session_state.pop(name, None)
+        st.rerun()
 config = select_strategy(config)
 live, sandbox, log = st.tabs(
     [LIVE_TAB, "Strategy Backtest Sandbox", DECISION_LOG_TAB],
@@ -1559,8 +1698,11 @@ if st.session_state.get("dashboard_tab", LIVE_TAB) != LIVE_TAB:
     stop_auto_session("Stopped because the Live Control Room tab was left.")
 with live:
     live_control_room(config)
+    if not advanced_mode():
+        authority_summary()
 with sandbox:
-    render_strategy_guide(config)
+    if st.session_state.get("paper_connection") != "verified":
+        render_strategy_guide(config)
     backtest_sandbox(config)
 with log:
     decision_log()

@@ -13,7 +13,10 @@ from lockean_lite.portfolio_gate import PortfolioEntryDecision
 from lockean_lite.proposal_fingerprint import (
     fingerprint_trade_proposal,
 )
+from lockean_lite.alpaca_execution_adapter import build_managed_spread_close_order
+from lockean_lite.session_loss_loop_policy import build_managed_exit_client_order_id
 from lockean_lite.trade_proposal import (
+    SPY_SHARE_ENTRY, VERTICALS, VERTICAL_CLOSE, vertical_symbols,
     INVERSE_ETF_ADD_STRATEGY, INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE,
     PAPER_SHARE_RISK_STOP, SH_ADD_ORDER_PREFIX, SH_INITIAL_ORDER_PREFIX,
     PAPER_SHARE_STOP_PREFIX, PAPER_SHARE_SYMBOLS, TradeProposal,
@@ -139,23 +142,42 @@ def execute_authorized_paper_order(
             )
         else:
             close_request = ClosePositionRequest(qty=format(quantity, "f"))
-    elif proposal.strategy in {INVERSE_ETF_STRATEGY, INVERSE_ETF_ADD_STRATEGY}:
+    elif proposal.strategy in VERTICAL_CLOSE:
+        if before_submit is None or submission_clock is None or not proposal.net_debit or proposal.net_debit >= 0:
+            return ExecutionSubmissionResult(False, "invalid_spread_close")
+        long, short = vertical_symbols(proposal)
+        reason = {"option_stop_loss": "stop_loss_exit_submitted",
+                  "option_take_profit": "take_profit_exit_submitted"}.get(proposal.strategy)
+        tag = (build_managed_exit_client_order_id(reason=reason, option_type=proposal.legs[0].option_type)
+               if reason else "ll-beta-out-" + fingerprint_trade_proposal(proposal)[:32])
+        order_request = build_managed_spread_close_order(
+            long_symbol=long, short_symbol=short, contracts=proposal.contracts,
+            limit_credit=-proposal.net_debit, client_order_id=tag,
+        )
+    elif proposal.strategy in {INVERSE_ETF_STRATEGY, INVERSE_ETF_ADD_STRATEGY, SPY_SHARE_ENTRY}:
         price = proposal.net_debit
         if (
-            proposal.symbol != INVERSE_ETF_SYMBOL or type(proposal.contracts) is not int
+            proposal.symbol != ("SPY" if proposal.strategy == SPY_SHARE_ENTRY else INVERSE_ETF_SYMBOL) or type(proposal.contracts) is not int
             or not 1 <= proposal.contracts <= 1000 or proposal.legs or price is None
             or not price.is_finite() or price <= 0
             or before_submit is None or submission_clock is None
         ):
             return ExecutionSubmissionResult(False, "invalid_inverse_etf_execution")
         prefix = SH_ADD_ORDER_PREFIX if proposal.strategy == INVERSE_ETF_ADD_STRATEGY else SH_INITIAL_ORDER_PREFIX
+        if proposal.strategy == SPY_SHARE_ENTRY:
+            prefix = "ll-beta-spy-in-"
         order_request = LimitOrderRequest(
             client_order_id=prefix + fingerprint_trade_proposal(proposal)[:32],
-            symbol=INVERSE_ETF_SYMBOL, qty=proposal.contracts, side=OrderSide.BUY,
+            symbol=proposal.symbol, qty=proposal.contracts, side=OrderSide.BUY,
             time_in_force=TimeInForce.DAY, limit_price=float(price), extended_hours=False,
         )
     else:
         contract_symbols = resolve_option_contract_symbols(client=client, proposal=proposal)
+        if proposal.strategy in VERTICALS:
+            expected = vertical_symbols(proposal)
+            if (before_submit is None or submission_clock is None
+                    or tuple(contract_symbols) != tuple(expected[0] if leg.side == "buy" else expected[1] for leg in proposal.legs)):
+                return ExecutionSubmissionResult(False, "vertical_contract_mismatch")
         order_request = build_authorized_mleg_limit_order(
             proposal=proposal, contract_symbols=contract_symbols,
         )

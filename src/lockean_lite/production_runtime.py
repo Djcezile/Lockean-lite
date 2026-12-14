@@ -98,6 +98,11 @@ class SessionCycleClients:
     model: Callable[[str], str]
     check_entry: Callable[[], PortfolioEntryDecision]
     route_bearish: Callable[[], None] | None = None
+    beta_sizer: Callable | None = None
+    beta_cap: int | None = None
+    shares_only: bool = False
+    observe_quotes: Callable | None = None
+    allow_empty_chain: bool = False
 
 
 def _get_default_vix_source():
@@ -338,19 +343,30 @@ def run_production_autonomous_cycle(
         )
 
     def candidate_quotes_provider():
-        return read_spy_directional_candidate_quotes(
-            trading_client=trading_client,
-            option_data_client=(
-                option_data_client
-            ),
-            expiration=expiration,
-            minimum_strike=(
-                minimum_strike
-            ),
-            maximum_strike=(
-                maximum_strike
-            ),
-        )
+        if session_clients and session_clients.beta_cap is not None:
+            # Validate shared SPY/VIX evidence before dispatch, including ETF-only signals.
+            from lockean_lite.trade_proposal import TradeProposal
+            evidence = validate_market_evidence_for_proposal(
+                proposal=TradeProposal("preflight", "SPY", "preflight", 1),
+                spy_evidence=spy_evidence, vix_evidence=vix_evidence,
+            )
+            if not evidence.accepted:
+                raise ValueError(evidence.reason)
+        if session_clients is not None and session_clients.shares_only:
+            return ()
+        try:
+            quotes = read_spy_directional_candidate_quotes(
+                trading_client=trading_client, option_data_client=option_data_client,
+                expiration=expiration, minimum_strike=minimum_strike, maximum_strike=maximum_strike,
+            )
+        except ValueError as error:
+            if not (session_clients and session_clients.allow_empty_chain
+                    and str(error) == "option_candidate_universe_empty"):
+                raise
+            quotes = ()
+        if session_clients and session_clients.observe_quotes:
+            session_clients.observe_quotes(quotes)
+        return quotes
 
     def proposal_policy_checker(proposal, candidate_quotes):
         if (
@@ -405,7 +421,9 @@ def run_production_autonomous_cycle(
             state=refreshed_loss_loop_state,
         )
 
+    beta_cap = session_clients.beta_cap if session_clients is not None else None
     authority = LockeanAuthority(
+        **({"beta_contract_cap": beta_cap} if beta_cap is not None else {}),
         maximum_allowed_loss=(
             maximum_allowed_loss
         ),
@@ -425,6 +443,7 @@ def run_production_autonomous_cycle(
     )
 
     return run_autonomous_trade_cycle(
+        **({"beta_sizer": session_clients.beta_sizer} if beta_cap is not None else {}),
         spy_evidence=spy_evidence,
         vix_evidence=vix_evidence,
         intraday_context=intraday_context,
