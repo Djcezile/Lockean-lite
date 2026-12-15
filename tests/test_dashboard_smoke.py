@@ -1,3 +1,4 @@
+from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from html import unescape
@@ -268,8 +269,10 @@ def test_welcome_brand_and_sidebar_logo():
     assert not app.exception
     assert not app.sidebar.text_input
     hero = next(row.value for row in app.markdown if "<h1>Lockean Lite</h1>" in row.value)
-    assert "data:image/svg+xml;base64," in hero
+    logo = APP.parent / "assets" / "lockean_logo.png"
+    source = "data:image/png;base64," + b64encode(logo.read_bytes()).decode("ascii")
+    assert source in hero
     assert "Autonomous AI Trading with Hard, Cryptographic Risk Guardrails." in hero
     widget(app.button, "Explore Verified Demo (No Keys)").click().run()
     assert not app.exception and len(app.tabs) == 3
-    assert any("data:image/svg+xml;base64," in row.value for row in app.sidebar.markdown)
+    assert any(source in row.value for row in app.sidebar.markdown)

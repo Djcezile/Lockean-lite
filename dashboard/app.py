@@ -234,12 +234,12 @@ def advanced_mode() -> bool:
 
 def brand_logo(size: int, *, decorative: bool = False) -> str:
     assets = Path(__file__).with_name("assets")
-    for filename, media_type in (("lockean_logo.png", "image/png"), ("lockean_logo.svg", "image/svg+xml")):
+    for filename, media_type in (("lockean_logo.png", "image/png"), ("lockean_logo.jpg", "image/jpeg")):
         try:
             encoded = b64encode((assets / filename).read_bytes()).decode("ascii")
         except OSError:
             continue
-        alt = "" if decorative else "Lockean shield and scales"
+        alt = "" if decorative else "Lockean geometric L monogram"
         return (f'<img class="lockean-logo" width="{size}" height="{size}" '
                 f'alt="{alt}" src="data:{media_type};base64,{encoded}">')
     return ""
