@@ -22,6 +22,9 @@ from lockean_lite.authorization_receipt import (
 )
 
 
+MAX_BETA_CONTRACTS = 25
+
+
 SUPPORTED_STRATEGIES = frozenset(
     {
         "defined_risk_option",
@@ -153,11 +156,11 @@ class LockeanAuthority:
             except (ValueError, ArithmeticError):
                 return AuthorityDecision("REJECTED", "invalid_spy_vertical", proposal.proposal_id)
             price = proposal.net_debit
-            if (type(self.beta_contract_cap) is not int or not 1 <= proposal.contracts <= self.beta_contract_cap
+            if (type(self.beta_contract_cap) is not int or not 1 <= proposal.contracts <= self.beta_contract_cap <= MAX_BETA_CONTRACTS
                     or not self.authorization_signing_key or self.maximum_allowed_loss is None
                     or not self.maximum_allowed_loss.is_finite() or not 0 < self.maximum_allowed_loss <= 5000
                     or price is None or not price.is_finite() or price != price.quantize(Decimal(".01"))
-                    or price >= abs(proposal.legs[0].strike - proposal.legs[1].strike)):
+                    or price > abs(proposal.legs[0].strike - proposal.legs[1].strike) - Decimal(".05")):
                 return AuthorityDecision("REJECTED", "invalid_beta_spread_limits", proposal.proposal_id)
         elif proposal.strategy not in SUPPORTED_STRATEGIES or self.beta_contract_cap is not None:
             return AuthorityDecision(

@@ -26,7 +26,7 @@ from requests.exceptions import RequestException, Timeout
 
 from lockean_lite.ai_recommendation_provider import STOCK_EXPOSURE_SCHEMA
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
-from lockean_lite.alpaca_credentials import PAPER_ALPACA_URL, PaperEndpointError
+from lockean_lite.alpaca_credentials import PAPER_ALPACA_URL, PaperEndpointError, validate_paper_endpoint
 from lockean_lite.alpaca_option_quote_adapter import read_spy_directional_candidate_quotes
 from lockean_lite.automation.session_plan import following_friday
 from lockean_lite.autonomous_session import DEFAULT_EOD_ENTRY_CUTOFF_MINUTES
@@ -37,7 +37,7 @@ from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.evidence_ingestion import read_spy_daily_evidence
 from lockean_lite.execution_gateway import PaperExecutionGateway, PaperSubmissionUnconfirmed
 from lockean_lite.lockean_authority import (
-    InverseEtfQuote, InverseEtfTranche, LockeanAuthority, PaperCashAccount, PaperShareHolding,
+    MAX_BETA_CONTRACTS, InverseEtfQuote, InverseEtfTranche, LockeanAuthority, PaperCashAccount, PaperShareHolding,
 )
 from lockean_lite.market_evidence import MarketBar
 from lockean_lite.filled_spread_basis import recover_open_spread_entry_basis
@@ -144,6 +144,10 @@ _HOLD_MESSAGES = {
     "inverse_etf_insufficient_cash": "The paper account lacks sufficient USD cash for one share.",
     "share_close_pending_order": "An existing paper order conflicts with the share close.",
     "share_close_inventory_unavailable": "Alpaca could not verify the full available long share quantity.",
+    "pdt_day_trade_limit_reached": "Lockean’s five-session day-trade budget is exhausted. Same-day closes are paused.",
+    "pdt_history_unavailable": "Cannot verify the day-trade budget from Alpaca order history.",
+    "small_account_spread_width": "Swing mode requires a $1–$2 wide spread.",
+    "option_natural_debit_invalid": "The natural debit does not fit the spread width and price buffer.",
     "no_shares_to_flatten": "No managed shares or spreads to close.",
     "pending_open_order": "An open order blocks entry. No AI request was sent.",
     "spread_close_pending": "A pending order needs reconciliation. Check open positions.",
@@ -163,7 +167,7 @@ class BetaSessionConfig:
     alpaca_secret: str = field(default="", repr=False)
     openai_key: str = field(default="", repr=False)
     symbol: str = "SPY"
-    max_position_cap: int = 5
+    max_position_cap: int = 10
     daily_loss_halt: Decimal = Decimal("750")
     alpaca_base_url: str = field(default=PAPER_ALPACA_URL, repr=False)
     maximum_allowed_loss: Decimal = Decimal("150")
@@ -182,6 +186,236 @@ class BetaSessionConfig:
     instrument_mode: str = "options_with_sh"
     option_take_profit_pct: Decimal = Decimal("35")
     option_stop_loss_pct: Decimal = Decimal("25")
+    execution_style: str = "auto"
+
+
+PDT_EQUITY_THRESHOLD = Decimal("25000")
+PDT_TRADE_LIMIT = 3
+EXECUTION_STYLES = {
+    "auto": "Auto-Detect by Account Equity",
+    "pdt_swing": "PDT-Safe Swing (≤ 3 Day Trades / 5 Days)",
+    "active_scalp": "Active Intraday Scalp",
+}
+
+
+@dataclass(frozen=True)
+class ExecutionProfile:
+    pdt_limited: bool
+    option_take: Decimal
+    option_stop: Decimal
+    share_take: Decimal
+    share_stop: Decimal | None
+    share_ratchet: Decimal
+    share_trail: Decimal
+    cooldown_seconds: int
+
+
+def execution_profile(config, equity: Decimal) -> ExecutionProfile:
+    if not equity.is_finite() or equity < 0 or config.execution_style not in EXECUTION_STYLES:
+        raise ValueError("invalid_execution_profile")
+    if equity >= PDT_EQUITY_THRESHOLD and config.execution_style != "pdt_swing":
+        return ExecutionProfile(False, Decimal(18), Decimal(15), Decimal(".0050"), Decimal(".0045"),
+                                Decimal(".0025"), Decimal(".0015"), 180)
+    take, trail = _share_profit_levels(config)
+    return ExecutionProfile(True, Decimal(config.option_take_profit_pct), Decimal(config.option_stop_loss_pct),
+                            take, None, Decimal(".005"), trail, max(900, config.post_exit_cooldown_seconds))
+
+
+def _read_execution_profile(config, account):
+    return execution_profile(config, Decimal(str(account.equity)))
+
+
+@dataclass(frozen=True)
+class DayTradeStatus:
+    used: int
+    today_symbols: frozenset[str]
+    pending_round_trips: int
+
+    @property
+    def remaining(self) -> int:
+        return max(0, PDT_TRADE_LIMIT - self.used - self.pending_round_trips)
+
+
+def _order_directions(order):
+    legs = getattr(order, "legs", None) or ()
+    if _broker_field(order, "order_class") == "mleg" and not legs:
+        raise ValueError("pdt_history_unavailable")
+    directions = []
+    for leg in legs or (order,):
+        symbol = getattr(leg, "symbol", None)
+        side = _broker_field(leg, "side")
+        if not side:
+            intent = _broker_field(leg, "position_intent")
+            side = (intent or "").split("_", 1)[0]
+        if not symbol or side not in ("buy", "sell"):
+            raise ValueError("pdt_history_unavailable")
+        directions.append((symbol, side))
+    return tuple(directions)
+
+
+def _read_fill_activities(trading, start):
+    validate_paper_endpoint(trading._base_url)
+    params = {"after": start.isoformat(), "direction": "asc", "page_size": 100}
+    seen_tokens = set()
+    # Bound the work per tick. A saturated five-session window is unverified.
+    for _ in range(20):
+        page = trading.get("/account/activities/FILL", params.copy())
+        if not isinstance(page, list) or len(page) > 100:
+            raise ValueError("pdt_history_unavailable")
+        yield from page
+        if len(page) < 100:
+            return
+        token = page[-1]["id"]
+        if not isinstance(token, str) or token in seen_tokens:
+            raise ValueError("pdt_history_unavailable")
+        seen_tokens.add(token)
+        params["page_token"] = token
+    raise ValueError("pdt_history_unavailable")
+
+
+def _pdt_fills(trading, dates):
+    start = datetime.combine(dates[0], datetime.min.time(), tzinfo=NEW_YORK)
+    recent = trading.get_orders(filter=GetOrdersRequest(
+        status=QueryOrderStatus.ALL, after=start, nested=True, limit=500,
+    ))
+    if len(recent) >= 500:
+        raise ValueError("pdt_history_unavailable")
+    parent_by_id = {}
+    for order in recent:
+        parent = str(order.id)
+        if not order.id:
+            raise ValueError("pdt_history_unavailable")
+        for item in (order, *(getattr(order, "legs", None) or ())):
+            if getattr(item, "id", None):
+                parent_by_id[str(item.id)] = (parent, order)
+
+    # Group parent/leg fills per session. The fill endpoint includes older
+    # resting orders that first executed inside this window.
+    grouped = {}
+
+    def remember(at, order_id, directions):
+        if at.utcoffset() is None:
+            raise ValueError("pdt_history_unavailable")
+        day = at.astimezone(NEW_YORK).date()
+        if day in dates:
+            key = day, order_id
+            first, last, sides = grouped.setdefault(key, (at, at, set()))
+            sides.update(directions)
+            grouped[key] = min(first, at), max(last, at), sides
+
+    for activity in _read_fill_activities(trading, start):
+        at = datetime.fromisoformat(activity["transaction_time"])
+        order_id = activity["order_id"]
+        if not isinstance(order_id, str) or not order_id:
+            raise ValueError("pdt_history_unavailable")
+        if order_id in parent_by_id:
+            parent, order = parent_by_id[order_id]
+            remember(at, parent, _order_directions(order))
+        else:
+            # Unknown external MLEG legs may count separately. If the broker
+            # omits leg identity entirely, the day-trade budget is unverified.
+            symbol, side = activity.get("symbol"), activity.get("side")
+            if not symbol or side not in ("buy", "sell"):
+                raise ValueError("pdt_history_unavailable")
+            remember(at, order_id, ((symbol, side),))
+
+    # Supplement activities with confirmed order fills while the feed catches up.
+    for order in recent:
+        qty = Decimal(str(getattr(order, "filled_qty", 0) or 0))
+        if not qty.is_finite() or qty < 0:
+            raise ValueError("pdt_history_unavailable")
+        if not qty:
+            continue
+        at = getattr(order, "filled_at", None)
+        if not isinstance(at, datetime) or at.utcoffset() is None:
+            if not any(parent == str(order.id) for _, parent in grouped):
+                raise ValueError("pdt_history_unavailable")
+            continue
+        remember(at, str(order.id), _order_directions(order))
+    return grouped.values()
+
+
+def read_day_trade_status(trading, account, now: datetime) -> DayTradeStatus:
+    """Count account-wide round trips per parent order across five exchange sessions."""
+    today = now.astimezone(NEW_YORK).date()
+    sessions = trading.get_calendar(GetCalendarRequest(start=today - timedelta(days=21), end=today))
+    dates = sorted({session.date for session in sessions if session.date <= today})[-5:]
+    if len(dates) != 5:
+        raise ValueError("pdt_history_unavailable")
+    # Reserve orders before reading fills so a transition can be counted
+    # twice conservatively, but cannot disappear between snapshots.
+    open_orders = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, nested=True, limit=500))
+    if len(open_orders) >= 500:
+        raise ValueError("pdt_history_unavailable")
+    pending = [_order_directions(order) for order in open_orders]
+    fills = _pdt_fills(trading, dates)
+
+    first_seen = {}
+    for first, _, directions in fills:
+        day = first.astimezone(NEW_YORK).date()
+        for direction in directions:
+            key = day, direction
+            first_seen[key] = min(first_seen.get(key, first), first)
+    used = 0
+    for first, last, directions in fills:
+        day = first.astimezone(NEW_YORK).date()
+        for symbol, side in directions:
+            opposite = symbol, "sell" if side == "buy" else "buy"
+            if opposite in directions:
+                raise ValueError("pdt_history_unavailable")
+            at = first_seen.get((day, opposite))
+            if at is not None and at <= last:
+                used += 1
+                break
+    today_fills = {direction for day, direction in first_seen if day == today}
+    # Disallow relying on an available slot while another order can consume it.
+    reserved = sum(
+        any((symbol, "sell" if side == "buy" else "buy") in today_fills for symbol, side in order)
+        for order in pending
+    )
+    broker_count = getattr(account, "daytrade_count", None)
+    if type(broker_count) is int and broker_count >= 0:
+        used = max(used, broker_count)
+    return DayTradeStatus(used, frozenset(symbol for symbol, _ in today_fills), reserved)
+
+
+def _pdt_gate(trading, config, now, *, closing_symbols=()):
+    try:
+        account = trading.get_account()
+        profile = _read_execution_profile(config, account)
+        if not profile.pdt_limited:
+            return PortfolioEntryDecision(True, "active_account")
+        status = read_day_trade_status(trading, account, now)
+    except Exception:
+        return PortfolioEntryDecision(False, "pdt_history_unavailable")
+    if status.remaining == 0 and (not closing_symbols or status.today_symbols.intersection(closing_symbols)):
+        return PortfolioEntryDecision(False, "pdt_day_trade_limit_reached")
+    if not closing_symbols and status.remaining == 1 and status.today_symbols:
+        # Reserve the last exit slot for an existing same-day holding.
+        try:
+            if any(position.symbol in status.today_symbols for position in trading.get_all_positions()):
+                return PortfolioEntryDecision(False, "pdt_day_trade_limit_reached")
+        except Exception:
+            return PortfolioEntryDecision(False, "pdt_history_unavailable")
+    return PortfolioEntryDecision(True, "pdt_budget_available")
+
+
+def natural_entry_debit(long_ask, short_bid, width):
+    debit = (long_ask - short_bid).quantize(Decimal(".01"))
+    if not debit.is_finite() or not Decimal(".01") <= debit <= width - Decimal(".05"):
+        raise ValueError("option_natural_debit_invalid")
+    return debit
+
+
+def natural_close_credit(long_bid, short_ask):
+    return max(Decimal(".01"), (long_bid - short_ask).quantize(Decimal(".01")))
+
+
+def swing_spread_budget(account, proposal_limit):
+    cash = Decimal(str(account.cash))
+    if not cash.is_finite() or cash <= 0:
+        return Decimal(0)
+    return min(proposal_limit, Decimal("100"), cash * Decimal(".90"))
 
 
 def retry_clock(read):
@@ -196,13 +430,15 @@ def retry_clock(read):
 
 
 def size_vertical(proposal, budget, remaining):
-    unit = calculate_bull_call_spread_maximum_loss(proposal.net_debit, 1)
+    width = abs(proposal.legs[0].strike - proposal.legs[1].strike)
+    debit = natural_entry_debit(proposal.net_debit, Decimal(0), width)
+    unit = calculate_bull_call_spread_maximum_loss(debit, 1)
     if not unit.is_finite() or unit <= 0 or unit > budget:
         raise ValueError("max_loss_exceeds_limit")
     if remaining < 1:
         raise ValueError("portfolio_spread_limit_reached")
     kind = "bull_call_spread" if proposal.legs[0].option_type == "call" else "bear_put_spread"
-    return replace(proposal, strategy=kind, contracts=min(remaining, int(budget // unit)))
+    return replace(proposal, strategy=kind, contracts=min(remaining, int(budget // unit)), net_debit=debit)
 
 
 def configure_beta_alpaca_timeouts(client) -> None:
@@ -399,7 +635,7 @@ def _read_share_holding(trading, symbol: str):
 
 
 def _submit_share_close(
-    trading, holding: PaperShareHolding, *, eod_only: bool, risk_stop: bool = False,
+    trading, holding: PaperShareHolding, *, config, eod_only: bool, risk_stop: bool = False,
 ) -> BetaCycleReport:
     signing_key = uuid4().bytes
     proposal = TradeProposal(
@@ -428,6 +664,9 @@ def _submit_share_close(
         account = _cash_snapshot(trading.get_account())
         if account.status != "ACTIVE" or account.trading_blocked:
             return PortfolioEntryDecision(False, "account_trading_blocked")
+        pdt = _pdt_gate(trading, config, retry_clock(trading.get_clock).timestamp, closing_symbols=(holding.symbol,))
+        if not pdt.allowed:
+            return pdt
         return _share_close_market(trading, eod_only=eod_only)
 
     result = PaperExecutionGateway(
@@ -443,7 +682,7 @@ def _submit_share_close(
     )
 
 
-def _flatten_shares(trading, *, symbols=PAPER_SHARE_SYMBOLS, action: str) -> BetaCycleReport:
+def _flatten_shares(trading, *, config, symbols=PAPER_SHARE_SYMBOLS, action: str) -> BetaCycleReport:
     eod_only = action == "EOD_FLATTENED"
     market = _share_close_market(trading, eod_only=eod_only)
     if not market.allowed:
@@ -455,7 +694,7 @@ def _flatten_shares(trading, *, symbols=PAPER_SHARE_SYMBOLS, action: str) -> Bet
             holding, reason = _read_share_holding(trading, symbol)
             if holding is None and reason == "no_shares_to_flatten":
                 continue
-            report = _submit_share_close(trading, holding, eod_only=eod_only) if holding else _hold(reason)
+            report = _submit_share_close(trading, holding, config=config, eod_only=eod_only) if holding else _hold(reason)
         except Exception as error:
             report = _error_report(error)
         if report.status == "SUBMITTED":
@@ -525,13 +764,13 @@ def _close_quote(trading, options, spread):
         if not bid.is_finite() or not ask.is_finite() or not 0 < bid <= ask:
             raise ValueError("spread_exit_quote_invalid")
         prices.append((bid, ask, quote.timestamp))
-    credit = prices[0][0] - prices[1][1]
-    if not 0 < credit <= abs(spread.long_strike - spread.short_strike) or credit != credit.quantize(Decimal(".01")):
+    credit = natural_close_credit(prices[0][0], prices[1][1])
+    if credit > abs(spread.long_strike - spread.short_strike):
         raise ValueError("spread_exit_quote_invalid")
     return credit, min(row[2] for row in prices)
 
 
-def _submit_vertical_close(trading, spread, credit, action, oldest):
+def _submit_vertical_close(trading, config, spread, credit, action, oldest):
     strategy = {"EOD_FLATTENED": "option_eod", "MANUAL_FLATTENED": "option_manual",
                 "RISK_STOP_EXIT": "option_stop_loss", "TAKE_PROFIT_EXIT": "option_take_profit"}[action]
     expiration = datetime.strptime(spread.expiration_code, "%y%m%d").date()
@@ -553,6 +792,10 @@ def _submit_vertical_close(trading, spread, credit, action, oldest):
         fresh = read_live_paper_portfolio_snapshot(trading_client=trading)
         if fresh.trading_blocked or fresh.status != "ACTIVE" or spread not in managed_spy_spreads(trading, fresh):
             return PortfolioEntryDecision(False, "spread_inventory_changed")
+        pdt = _pdt_gate(trading, config, retry_clock(trading.get_clock).timestamp,
+                        closing_symbols=(spread.long_symbol, spread.short_symbol))
+        if not pdt.allowed:
+            return pdt
         if not _fresh_option(oldest, retry_clock(trading.get_clock).timestamp):
             return PortfolioEntryDecision(False, "spread_quote_unavailable")
         return _share_close_market(trading, eod_only=action == "EOD_FLATTENED")
@@ -579,6 +822,7 @@ def _monitor_options(trading, config, resources, action=None):
     options = OptionHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
     resources.callback(_close_client, options._session.close)
     configure_beta_alpaca_timeouts(options)
+    profile = _read_execution_profile(config, trading.get_account())
     candidates = []
     issue = None
     for spread in spreads:
@@ -594,21 +838,25 @@ def _monitor_options(trading, config, resources, action=None):
         change = (credit - basis) * 100 / basis
         trigger = action
         if trigger is None:
-            if change <= -config.option_stop_loss_pct:
+            if change <= -profile.option_stop:
                 trigger = "RISK_STOP_EXIT"
-            elif change >= config.option_take_profit_pct:
+            elif change >= profile.option_take:
                 trigger = "TAKE_PROFIT_EXIT"
         if trigger:
             candidates.append((change, spread, credit, trigger, oldest))
     if not candidates:
         return issue
     # Reconcile broker inventory on each tick before closing another structure.
-    _, spread, credit, trigger, oldest = min(candidates, key=lambda item: item[0])
-    return _submit_vertical_close(trading, spread, credit, trigger, oldest)
+    for _, spread, credit, trigger, oldest in sorted(candidates, key=lambda item: item[0]):
+        report = _submit_vertical_close(trading, config, spread, credit, trigger, oldest)
+        if report.reason != "pdt_day_trade_limit_reached":
+            return report
+        issue = report
+    return issue
 
 
 def _flatten_portfolio(trading, config, resources, action):
-    shares = _flatten_shares(trading, action=action)
+    shares = _flatten_shares(trading, config=config, action=action)
     if shares.status == "SUBMISSION_UNCONFIRMED" or shares.reason in {
         "market_closed", "market_clock_invalid", "outside_eod_flatten_window",
     }:
@@ -831,6 +1079,7 @@ class ShareProfitState:
     target_price: Decimal
     active_tranches: int = 1
     expected_add_quantity: Decimal | None = None
+    scalp: bool = False
 
     def accepts_add_fill(self, quantity: Decimal) -> bool:
         return self.expected_add_quantity is not None and self.quantity < quantity <= self.expected_add_quantity
@@ -849,7 +1098,8 @@ def _share_profit_levels(config: BetaSessionConfig) -> tuple[Decimal, Decimal]:
 def _monitor_share_exits(
     trading, stock, as_of: datetime, config: BetaSessionConfig, profit_state: dict[str, ShareProfitState],
 ) -> BetaCycleReport | None:
-    take, trail = _share_profit_levels(config)
+    profile = _read_execution_profile(config, trading.get_account())
+    take, trail = profile.share_take, profile.share_trail
     positions = [
         position for position in trading.get_all_positions()
         if position.symbol in PAPER_SHARE_SYMBOLS and _broker_field(position, "side") == "long"
@@ -870,10 +1120,15 @@ def _monitor_share_exits(
         if prior and (prior.market_date, prior.entry, prior.quantity) != key and not add_fill:
             prior = None
             profit_state.pop(position.symbol)
-        distance = prior.distance if prior else _share_stop_distance(stock, position.symbol, entry, as_of)
+        if profile.share_stop is not None:
+            distance = entry * profile.share_stop
+        elif prior and not getattr(prior, "scalp", False):
+            distance = prior.distance
+        else:
+            distance = _share_stop_distance(stock, position.symbol, entry, as_of)
         peak = max(prior.peak_price if prior and not add_fill else entry, current)
         initial_stop = max(Decimal(0), entry - distance)
-        ratcheted = peak >= entry * Decimal("1.005")
+        ratcheted = peak >= entry * (1 + profile.share_ratchet)
         floor = max(initial_stop, entry + Decimal("0.02"), peak * (1 - trail)) if ratcheted else initial_stop
         if prior:
             floor = max(floor, prior.stop_floor)
@@ -881,7 +1136,7 @@ def _monitor_share_exits(
         expected = getattr(prior, "expected_add_quantity", None)
         tranches = 2 if add_fill else getattr(prior, "active_tranches", 1)
         profit_state[position.symbol] = ShareProfitState(
-            *key, peak, distance, floor, target, tranches, expected if expected != quantity else None,
+            *key, peak, distance, floor, target, tranches, expected if expected != quantity else None, scalp=not profile.pdt_limited,
         )
 
         if current <= initial_stop:
@@ -903,7 +1158,7 @@ def _monitor_share_exits(
         if holding.quantity != quantity:
             return replace(_hold("share_close_inventory_unavailable"), **fields)
         try:
-            report = _submit_share_close(trading, holding, eod_only=False, risk_stop=action == "RISK_STOP_EXIT")
+            report = _submit_share_close(trading, holding, config=config, eod_only=False, risk_stop=action == "RISK_STOP_EXIT")
         except Exception as error:
             return replace(_error_report(error), **fields)
         if report.status == "SUBMITTED":
@@ -1012,8 +1267,9 @@ def _run_inverse_etf_entry(
     *, symbol=INVERSE_ETF_SYMBOL, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str,
     as_of: datetime | None = None, share_cap: int = 250, take_profit_rate: Decimal = Decimal("0.015"),
     max_tranches: int = 2, profit_state: dict[str, ShareProfitState] | None = None,
+    config: BetaSessionConfig | None = None, profile: ExecutionProfile | None = None,
 ):
-    exit_report = _flatten_shares(trading, symbols=("SH" if symbol == "SPY" else "SPY",), action="SIGNAL_FLIP_EXIT")
+    exit_report = _flatten_shares(trading, config=config or BetaSessionConfig(), symbols=("SH" if symbol == "SPY" else "SPY",), action="SIGNAL_FLIP_EXIT")
     if exit_report.reason != "no_shares_to_flatten":
         return exit_report
     state = profit_state.get(symbol) if profit_state is not None else None
@@ -1048,7 +1304,8 @@ def _run_inverse_etf_entry(
     account = _cash_snapshot(trading.get_account())
     if not account.cash.is_finite() or account.cash <= 0:
         return _hold("inverse_etf_insufficient_cash")
-    distance = _share_stop_distance(stock, symbol, price, as_of or quote.timestamp)
+    distance = (price * profile.share_stop if profile and profile.share_stop is not None
+                else _share_stop_distance(stock, symbol, price, as_of or quote.timestamp))
     existing = tranche.quantity if tranche else Decimal(0)
     room = risk_limit - existing * price
     shares_left = int(share_cap - existing)
@@ -1060,6 +1317,8 @@ def _run_inverse_etf_entry(
         # Reserve buying capacity for an add-on while still allowing an affordable first share.
         room = max(price, room / 2)
         shares_left = max(1, shares_left // 2)
+    if profile and profile.pdt_limited:
+        room = min(room, account.cash * Decimal(".90"))
     quantity = _share_order_size(price, distance, room, account.cash, shares_left)
     if quantity < 1:
         reason = "inverse_etf_insufficient_cash" if account.cash * Decimal("0.95") < price else "atr_size_below_one"
@@ -1095,7 +1354,7 @@ def _run_inverse_etf_entry(
         account = _cash_snapshot(trading.get_account())
         if account.status != "ACTIVE" or account.trading_blocked:
             return PortfolioEntryDecision(False, "account_trading_blocked")
-        if account.currency != "USD" or not account.cash.is_finite() or account.cash * Decimal("0.95") < principal:
+        if account.currency != "USD" or not account.cash.is_finite() or account.cash * (Decimal(".90") if profile and profile.pdt_limited else Decimal(".95")) < principal:
             return PortfolioEntryDecision(False, "inverse_etf_insufficient_cash")
         gate = recheck_entry()
         if gate.allowed and not quote.fresh_at(datetime.now(timezone.utc)):
@@ -1121,7 +1380,7 @@ def _baseline_recommendation(
     *, trading, stock, options, completed_through: date, expiration: date,
     maximum_allowed_loss: Decimal, strategy: StrategyConfig,
     ai_advisor=None, allow_short: bool = True, on_regime=None,
-    instrument_mode="options_with_sh", quotes=None, force_sh=False,
+    instrument_mode="options_with_sh", quotes=None, force_sh=False, swing=False,
 ) -> str:
     """Emit a local recommendation through the existing structured-provider contract."""
     evidence = read_spy_daily_evidence(
@@ -1166,8 +1425,11 @@ def _baseline_recommendation(
         if not (0 < buy.bid_price <= buy.ask_price and 0 < sell.bid_price <= sell.ask_price):
             continue
         width = abs(sell.strike - buy.strike)
-        debit = buy.ask_price - sell.bid_price
-        if not 0 < debit < width:
+        if swing and not 1 <= width <= 2:
+            continue
+        try:
+            debit = natural_entry_debit(buy.ask_price, sell.bid_price, width)
+        except ValueError:
             continue
         if calculate_bull_call_spread_maximum_loss(debit, 1) > maximum_allowed_loss:
             continue
@@ -1218,7 +1480,7 @@ def run_single_beta_cycle(
         return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $5,000 or less.")
     if (
         type(config.max_position_cap) is not int
-        or config.max_position_cap <= 0
+        or not 1 <= config.max_position_cap <= MAX_BETA_CONTRACTS
         or not daily_loss.is_finite()
         or daily_loss <= 0
         or not proposal_limit.is_finite()
@@ -1231,7 +1493,8 @@ def run_single_beta_cycle(
         return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $5,000 or less.")
     if config.instrument_mode not in ("options_with_sh", "options_only", "shares_only"):
         return _hold("invalid_instrument_mode")
-    option_limit = proposal_limit
+    if config.execution_style not in EXECUTION_STYLES:
+        return _hold("invalid_execution_profile")
     try:
         take_profit_rate, _ = _share_profit_levels(config)
     except (ArithmeticError, ValueError):
@@ -1264,6 +1527,10 @@ def run_single_beta_cycle(
             )
             if clock_time is None:
                 return _hold(market.reason)
+            account = trading.get_account()
+            profile = _read_execution_profile(config, account)
+            take_profit_rate = profile.share_take
+            option_limit = swing_spread_budget(account, proposal_limit) if profile.pdt_limited else proposal_limit
             stock = None
             if monitor_share_exits:
                 stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
@@ -1288,7 +1555,10 @@ def run_single_beta_cycle(
             )
             if cancellation is not None:
                 return cancellation
-            if _entry_cooldown_active(trading, clock_time, config.post_exit_cooldown_seconds):
+            pdt = _pdt_gate(trading, config, clock_time)
+            if not pdt.allowed:
+                return _hold(pdt.reason)
+            if _entry_cooldown_active(trading, clock_time, profile.cooldown_seconds):
                 return _hold("post_exit_cooldown")
             if strategy is None and not has_openai:
                 return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
@@ -1308,6 +1578,8 @@ def run_single_beta_cycle(
                 expiration = following_friday(today)
             if expiration < today:
                 return _hold("expiration_in_past")
+            if profile.pdt_limited and expiration == today and config.instrument_mode != "shares_only":
+                return _hold("swing_same_day_expiration_blocked", "Swing mode requires time to exit in a later session.")
 
             snapshot = None
             shares_only = config.instrument_mode == "shares_only"
@@ -1337,7 +1609,13 @@ def run_single_beta_cycle(
                 stop_reason = _session_stop_loss_reason(trading, latest_time)
                 if stop_reason:
                     return PortfolioEntryDecision(False, stop_reason)
-                if _entry_cooldown_active(trading, latest_time, config.post_exit_cooldown_seconds):
+                pdt = _pdt_gate(trading, config, latest_time)
+                if not pdt.allowed:
+                    return pdt
+                current = _read_execution_profile(config, trading.get_account())
+                if current.pdt_limited != profile.pdt_limited:
+                    return PortfolioEntryDecision(False, "execution_profile_changed")
+                if _entry_cooldown_active(trading, latest_time, current.cooldown_seconds):
                     return PortfolioEntryDecision(False, "post_exit_cooldown")
                 return _market_entry_check(trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes)[0]
 
@@ -1429,14 +1707,22 @@ def run_single_beta_cycle(
                 nonlocal sized
                 if not quote_check(proposal):
                     raise ValueError("option_quote_invalid")
-                if proposal.legs[0].option_type == "put":
-                    if not allow_short:
-                        raise ValueError("short_selling_disabled")
-                    if fallback and (force_sh or proposal.net_debit * 100 > min(proposal_limit, snapshot.options_buying_power)):
-                        raise _BearishSignal("Bearish SPY signal, no eligible put size.")
+                bearish = proposal.legs[0].option_type == "put"
+                if bearish and not allow_short:
+                    raise ValueError("short_selling_disabled")
+
+                width = abs(proposal.legs[0].strike - proposal.legs[1].strike)
+                debit = natural_entry_debit(proposal.net_debit, Decimal(0), width)
+                width_blocked = profile.pdt_limited and not 1 <= width <= 2
+                budget = min(option_limit, snapshot.options_buying_power)
+                if (bearish and fallback
+                        and (force_sh or width_blocked or debit * 100 > budget)):
+                    raise _BearishSignal("Bearish SPY signal, no eligible put size.")
                 if no_options:
                     raise ValueError("options_level_insufficient")
-                sized = size_vertical(proposal, option_limit, remaining)
+                if width_blocked:
+                    raise ValueError("small_account_spread_width")
+                sized = size_vertical(proposal, budget, remaining)
                 return sized
 
             def check_inference():
@@ -1481,6 +1767,15 @@ def run_single_beta_cycle(
                 nonlocal regime
                 regime = summary
 
+            def swing_context(prompt):
+                if not profile.pdt_limited:
+                    return prompt
+                return prompt + (
+                    f"\nSwing mode requires a $1 to $2 strike width and a natural debit of at most "
+                    f"${min(option_limit, snapshot.options_buying_power) / 100:.2f} per share. "
+                    "Return NO_TRADE if no candidate fits."
+                )
+
             def model_with_news(prompt):
                 news = fetch_spy_market_news(config)
                 check_inference()
@@ -1491,7 +1786,7 @@ def run_single_beta_cycle(
                     return share_advice()
                 if quotes == ():
                     raise _ShareExitReport(_hold("no_option_candidates"))
-                return model_with_news(prompt)
+                return model_with_news(swing_context(prompt))
 
             if strategy is not None:
                 def model(prompt):
@@ -1500,7 +1795,7 @@ def run_single_beta_cycle(
                             return share_advice("SHORT" if option_type == "put" else "LONG")
                         if quotes == ():
                             raise _ShareExitReport(_hold("no_option_candidates"))
-                        context = prompt + "\nThe deterministic entry condition passed. " + rationale
+                        context = swing_context(prompt) + "\nThe deterministic entry condition passed. " + rationale
                         if thesis:
                             context = strategy_context(context, thesis)
                         if not adaptive:
@@ -1537,6 +1832,7 @@ def run_single_beta_cycle(
                         ai_advisor=advise if ai_model is not None else None,
                         allow_short=allow_short, on_regime=record_regime,
                         instrument_mode=config.instrument_mode, quotes=() if no_options else quotes, force_sh=force_sh,
+                        swing=profile.pdt_limited,
                     )
             def recheck_spy_entry():
                 gate = recheck_entry()
@@ -1551,15 +1847,18 @@ def run_single_beta_cycle(
                         return PortfolioEntryDecision(False, "pending_open_order")
                     if any(pos.symbol == "SPY" for pos in snapshot.positions):
                         if sized.strategy == "bear_put_spread":
-                            raise _ShareExitReport(_flatten_shares(trading, symbols=("SPY",), action="SIGNAL_FLIP_EXIT"))
+                            raise _ShareExitReport(_flatten_shares(trading, config=config, symbols=("SPY",), action="SIGNAL_FLIP_EXIT"))
                         return PortfolioEntryDecision(False, "inverse_etf_exposure_conflict")
                     if sized.strategy == "bear_put_spread" and any(pos.symbol == "SH" for pos in snapshot.positions):
                         return PortfolioEntryDecision(False, "inverse_etf_exposure_conflict")
-                    if snapshot.options_buying_power < sized.contracts * sized.net_debit * 100:
+                    principal = sized.contracts * sized.net_debit * 100
+                    if profile.pdt_limited and principal > swing_spread_budget(trading.get_account(), proposal_limit):
+                        return PortfolioEntryDecision(False, "small_account_cash_limit")
+                    if snapshot.options_buying_power < principal:
                         return PortfolioEntryDecision(False, "insufficient_options_buying_power")
                 exposure = _check_inverse_exposure(trading, entering_sh=False)
                 if exposure.reason == "inverse_etf_exposure_conflict":
-                    report = _flatten_shares(trading, symbols=(INVERSE_ETF_SYMBOL,), action="SIGNAL_FLIP_EXIT")
+                    report = _flatten_shares(trading, config=config, symbols=(INVERSE_ETF_SYMBOL,), action="SIGNAL_FLIP_EXIT")
                     if report.reason != "no_shares_to_flatten":
                         raise _ShareExitReport(report)
                 return exposure
@@ -1591,6 +1890,7 @@ def run_single_beta_cycle(
                     recheck_entry=recheck_entry, rationale=str(signal),
                     as_of=clock_time, share_cap=config.share_position_cap, take_profit_rate=take_profit_rate,
                     max_tranches=config.max_tranches, profit_state=profit_state if monitor_share_exits else None,
+                    config=config, profile=profile,
                 )
                 return replace(report, regime=regime)
             if result.status == "SUBMITTED":

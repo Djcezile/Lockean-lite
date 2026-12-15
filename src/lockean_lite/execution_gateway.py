@@ -9,6 +9,7 @@ from lockean_lite.authorization_receipt import (
     AuthorizationReceipt,
     verify_authorization_receipt,
 )
+from lockean_lite.lockean_authority import MAX_BETA_CONTRACTS
 from lockean_lite.portfolio_gate import PortfolioEntryDecision
 from lockean_lite.proposal_fingerprint import (
     fingerprint_trade_proposal,
@@ -172,6 +173,8 @@ def execute_authorized_paper_order(
             time_in_force=TimeInForce.DAY, limit_price=float(price), extended_hours=False,
         )
     else:
+        if proposal.strategy in VERTICALS and not 1 <= proposal.contracts <= MAX_BETA_CONTRACTS:
+            return ExecutionSubmissionResult(False, "invalid_beta_spread_limits")
         contract_symbols = resolve_option_contract_symbols(client=client, proposal=proposal)
         if proposal.strategy in VERTICALS:
             expected = vertical_symbols(proposal)

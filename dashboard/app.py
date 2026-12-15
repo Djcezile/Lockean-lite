@@ -292,6 +292,10 @@ PLAIN_DECISIONS = {
     "ai_request_failed": "The AI service could not complete this request.",
     "provider_timeout": "A provider took too long to respond.",
     "market_closed": "The market is closed.",
+    "pdt_day_trade_limit_reached": "Lockean’s day-trade budget is exhausted. A same-day close can remain open overnight.",
+    "pdt_history_unavailable": "Alpaca order history did not establish the remaining day-trade budget.",
+    "small_account_spread_width": "Swing mode requires a $1–$2 wide spread.",
+    "small_account_cash_limit": "The spread exceeds the available swing cash budget.",
     "option_quote_invalid": "Fresh two-sided option quotes are required.",
     "spread_quote_unavailable": "No executable close credit. Check outstanding options in Alpaca.",
     "spread_close_pending": "An order is already open on a spread leg. Check broker fills.",
@@ -428,7 +432,7 @@ def live_control_room(config: BetaSessionConfig) -> None:
     with st.expander("? Guide & Safety Rules"):
         render_strategy_guide(config)
         position_lifecycle_guide()
-        st.write(f"Option targets are +{getattr(config, 'option_take_profit_pct', 35)}% and −{getattr(config, 'option_stop_loss_pct', 25)}%. "
+        st.write("Swing uses the configured option targets. Active Scalp uses +18% and −15%. "
                  "Auto-Session can manage reconciled SPY debit spreads in this paper account. "
                  "A submitted exit can remain unfilled. Verify positions before leaving.")
     if clock and not clock.is_open:
@@ -536,6 +540,27 @@ def intraday_chart(snapshot, refreshed):
         height=220), width="stretch")
 
 
+def render_execution_profile(config, snapshot):
+    with st.container(border=True):
+        st.markdown("**Account Tier / PDT Status**")
+        try:
+            profile = beta_session.execution_profile(config, snapshot.equity)
+        except (AttributeError, ValueError, ArithmeticError):
+            st.write("Account tier unavailable.")
+        else:
+            if profile.pdt_limited:
+                tier = "PDT-Safe Mode (< $25k)" if snapshot.equity < beta_session.PDT_EQUITY_THRESHOLD else "PDT-Safe Swing (selected)"
+                st.write(tier)
+                status = st.session_state.get("paper_day_trade_status")
+                st.caption("Day trades remaining: unknown" if status is None else
+                           f"Day trades remaining: {status.remaining} of 3")
+                st.caption("Lockean policy across five exchange sessions.")
+            else:
+                st.write("Active Intraday Scalp ($25k+)")
+                st.caption("Day trades remaining: no Lockean limit.")
+            st.caption(f"Options +{profile.option_take:g}% / −{profile.option_stop:g}% · Cooldown {profile.cooldown_seconds // 60}m")
+
+
 def render_paper_telemetry(config: BetaSessionConfig) -> None:
     telemetry = st.session_state.get("paper_telemetry")
     if telemetry is None:
@@ -543,6 +568,8 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
         return
     snapshot, clock, rows, refreshed = telemetry
     market_colour, market_text = paper_market_badge(clock)
+    if hasattr(beta_session, "execution_profile"):
+        render_execution_profile(config, snapshot)
     render_market_news(config)
     protection = st.session_state.get("share_profit_state", {})
     open_symbols = {position.symbol for position in snapshot.positions}
@@ -731,16 +758,18 @@ def reset_cycle_scheduling() -> None:
 
 def clear_paper_session() -> None:
     reset_cycle_scheduling()
-    for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "live_decisions", "backtest_result"):
+    for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_day_trade_status", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "live_decisions", "backtest_result"):
         st.session_state.pop(name, None)
 
 
 def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
     st.session_state.pop("paper_telemetry", None)
+    st.session_state.pop("paper_day_trade_status", None)
     st.session_state.paper_connection = "checking"
     try:
         with paper_client(config) as client:
-            if client.get_account().id is None:
+            account = client.get_account()
+            if account.id is None:
                 raise ValueError("missing paper account id")
             st.session_state.paper_connection = "verified"
             snapshot = read_live_paper_portfolio_snapshot(trading_client=client)
@@ -759,6 +788,12 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
             instant = instant.astimezone(NEW_YORK)
             record_equity(client, snapshot, instant)
             try:
+                if beta_session.execution_profile(config, snapshot.equity).pdt_limited:
+                    st.session_state.paper_day_trade_status = beta_session.read_day_trade_status(client, account, instant)
+            except Exception:
+                # A history failure leaves the counter unknown without dropping telemetry.
+                pass
+            try:
                 spreads = beta_session.managed_spy_spreads(client, snapshot)
                 units = sum(item.contracts for item in spreads)
                 st.session_state.managed_units = units if units or not snapshot.managed_spreads else None
@@ -773,6 +808,11 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
             reset_cycle_scheduling()
 
 
+def execution_style_changed() -> None:
+    reset_cycle_scheduling()
+    st.session_state.execution_style_changed = True
+
+
 def sidebar_controls() -> BetaSessionConfig:
     with st.sidebar:
         st.markdown(f'<div class="workspace-brand">{brand_logo(32, decorative=True)}Lockean Lite</div>',
@@ -783,6 +823,13 @@ def sidebar_controls() -> BetaSessionConfig:
                   "options_only": "Options Spreads Only", "shares_only": "ETF Shares Only (SPY / SH)"}
         instrument = st.selectbox("Instrument Mode", tuple(labels), format_func=labels.__getitem__,
                                   on_change=reset_cycle_scheduling)
+        styles = getattr(beta_session, "EXECUTION_STYLES", None)
+        style = "auto"
+        if styles:
+            style = st.selectbox(
+                "Execution Style", tuple(styles), format_func=styles.__getitem__, on_change=execution_style_changed,
+                help="Equity below $25,000 always uses Lockean’s five-session day-trade limit.",
+            )
         st.subheader("Risk Limits")
         if not st.session_state.get("share_pyramid_v1"):
             reset_cycle_scheduling()
@@ -814,8 +861,9 @@ def sidebar_controls() -> BetaSessionConfig:
         with risk_panel:
             option_take = st.slider("Option Take-Profit (%)", 1, 100, 35, on_change=reset_cycle_scheduling)
             option_stop = st.slider("Option Stop-Loss (%)", 1, 100, 25, on_change=reset_cycle_scheduling)
+            spread_cap = getattr(beta_session, "MAX_BETA_CONTRACTS", 5)
             position_cap = st.slider(
-                "Position Cap", 1, 5, 5, on_change=reset_cycle_scheduling, help="Maximum managed option spreads.",
+                "Position Cap", 1, spread_cap, min(10, spread_cap), on_change=reset_cycle_scheduling, help="Maximum managed option spreads.",
             )
             share_cap = st.slider("SH Share Position Cap", 1, 1000, 250, on_change=reset_cycle_scheduling)
             trailing_stop = st.slider(
@@ -839,6 +887,8 @@ def sidebar_controls() -> BetaSessionConfig:
         if hasattr(config, "instrument_mode"):
             config = replace(config, instrument_mode=instrument, option_take_profit_pct=Decimal(option_take),
                              option_stop_loss_pct=Decimal(option_stop))
+        if hasattr(config, "execution_style"):
+            config = replace(config, execution_style=style)
         if hasattr(config, "take_profit_pct") and hasattr(config, "trailing_stop_pct"):
             config = replace(
                 config, take_profit_pct=Decimal(str(take_profit)), trailing_stop_pct=Decimal(str(trailing_stop)),
@@ -854,6 +904,9 @@ def sidebar_controls() -> BetaSessionConfig:
         if st.button("Test Paper Connection", disabled=not (key.strip() and secret.strip())):
             with st.spinner("Checking Alpaca Paper…"):
                 refresh_paper_connection(config)
+
+        if st.session_state.pop("execution_style_changed", False) and st.session_state.get("paper_connection") == "verified":
+            refresh_paper_connection(config)
 
         connection = st.session_state.get("paper_connection")
         if connection == "verified":
@@ -1280,7 +1333,7 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
                 stop_auto_session(report.message)
             st.rerun()
         reason = auto_session_breaker(session, market_open=True, report=report)
-        if report.reason.startswith("spread_"):
+        if report.reason.startswith(("spread_", "pdt_")):
             st.warning(report.message)
         if report.status != "HOLD" or reason:
             record_paper_report(config, report)
@@ -1381,7 +1434,7 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"instrument_mode", "option_take_profit_pct", "option_stop_loss_pct", "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"instrument_mode", "execution_style", "option_take_profit_pct", "option_stop_loss_pct", "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -1724,6 +1777,13 @@ if not st.session_state.get("options_workspace_v1"):
         st.warning("Scheduled actions paused after upgrade. Review Instrument Mode before restarting.")
     reset_cycle_scheduling()
     st.session_state.options_workspace_v1 = True
+
+# Require an explicit restart under the new execution thresholds and limits.
+if not st.session_state.get("execution_style_v1"):
+    if st.session_state.get("active_auto_session") or st.session_state.get("queued_paper_cycle"):
+        st.warning("Scheduled actions paused after upgrade. Review Execution Style before restarting.")
+    reset_cycle_scheduling()
+    st.session_state.execution_style_v1 = True
 
 if on_welcome():
     reset_cycle_scheduling()

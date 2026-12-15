@@ -276,3 +276,35 @@ def test_welcome_brand_and_sidebar_logo():
     widget(app.button, "Explore Verified Demo (No Keys)").click().run()
     assert not app.exception and len(app.tabs) == 3
     assert any(source in row.value for row in app.sidebar.markdown)
+
+
+def test_execution_style_and_pdt_counter_in_paper_workspace(monkeypatch):
+    from lockean_lite import beta_session
+    now = datetime(2024, 1, 3, 15, tzinfo=timezone.utc)
+    client = Mock(_base_url="https://paper-api.alpaca.markets")
+    client.get.return_value = []
+    client.get_account.return_value = SimpleNamespace(id="paper", status="ACTIVE", equity="200", last_equity="200")
+    client.get_clock.return_value = SimpleNamespace(is_open=True, timestamp=now, next_close=now + timedelta(hours=6))
+    client.get_all_positions.return_value = []
+    client.get_orders.return_value = []
+    client.get_calendar.return_value = [
+        SimpleNamespace(date=now.date() - timedelta(days=offset)) for offset in (7, 6, 5, 1, 0)
+    ]
+    monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", Mock(return_value=client))
+    monkeypatch.setattr(beta_session, "fetch_spy_market_news", Mock(return_value=beta_session.MarketNews()))
+    app = AppTest.from_file(str(APP), default_timeout=15).run()
+    app.text_input(key="paper_key").set_value("test-key")
+    app.text_input(key="paper_secret").set_value("test-secret")
+    app.run()
+    widget(app.button, "Verify & Launch Workspace").click().run()
+    assert any("Day trades remaining: 3 of 3" in row.value for row in app.caption)
+    cap = widget(app.slider, "Position Cap")
+    assert (cap.value, cap.max) == (10, 25)
+    widget(app.selectbox, "Execution Style").select("active_scalp").run()
+    assert not app.exception
+    assert any("PDT-Safe Mode (< $25k)" in row.value for row in app.markdown)
+    client.get_account.return_value.equity = "25000"
+    widget(app.button, "Refresh Paper Telemetry").click().run()
+    assert not app.exception
+    assert any("Active Intraday Scalp ($25k+)" in row.value for row in app.markdown)
+    assert any("Day trades remaining: no Lockean limit." in row.value for row in app.caption)

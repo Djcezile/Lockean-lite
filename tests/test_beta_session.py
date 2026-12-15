@@ -51,9 +51,10 @@ def beta(monkeypatch):
 
     monkeypatch.setattr(beta_session, "fetch_spy_market_news", Mock(return_value=beta_session.MarketNews()))
     client = Mock()
-    client.get_account.return_value = SimpleNamespace(id="paper-account")
+    client.get_account.return_value = SimpleNamespace(id="paper-account", equity="100000", cash="100000")
     client.get_orders.return_value = []
     client.get_all_positions.return_value = []
+    client.get.return_value = []
     client.get_clock.return_value = SimpleNamespace(
         is_open=True, timestamp=NOW, next_close=NOW + timedelta(hours=3),
     )
@@ -402,7 +403,7 @@ def test_bearish_beta_routes_cash_paid_sh_shares(beta, monkeypatch, mode, allow_
     module, _, cycle, trading = beta
     trading._base_url = "https://paper-api.alpaca.markets"
     trading.get_account.return_value = SimpleNamespace(
-        id="paper-account", status="ACTIVE", currency="USD", cash="100", trading_blocked=False,
+        id="paper-account", status="ACTIVE", currency="USD", cash="100", equity="100000", trading_blocked=False,
     )
     trading.get_account.return_value.options_trading_level = 1 if allow_short else 3
     positions = [SimpleNamespace(symbol=conflict, side="short", qty="-1")] if conflict else []
@@ -528,7 +529,7 @@ def configure_mock_share_positions(beta, symbols):
     _, _, _, trading = beta
     trading._base_url = "https://paper-api.alpaca.markets"
     trading.get_account.return_value = SimpleNamespace(
-        id="paper-account", status="ACTIVE", currency="USD", cash="100", trading_blocked=False,
+        id="paper-account", status="ACTIVE", currency="USD", cash="100", equity="100000", trading_blocked=False,
     )
     trading.get_all_positions.return_value = [
         SimpleNamespace(symbol=symbol, side="long", qty="1.125", qty_available="1.125")
@@ -818,8 +819,13 @@ def test_share_sizing_respects_principal_cash_quantity_and_volatility(beta, budg
     ("SPY", "40.60", "TAKE_PROFIT_EXIT"),
     ("SH", "38", "HOLD"),
 ])
-def test_intraday_cycle_exits_owned_shares_at_atr_thresholds(beta, symbol, current, expected):
+def test_intraday_cycle_exits_owned_shares_at_atr_thresholds(beta, monkeypatch, symbol, current, expected):
+    def allow_swing_history(*args, **kwargs):
+        from lockean_lite.portfolio_gate import PortfolioEntryDecision
+        return PortfolioEntryDecision(True, "test_pdt_budget")
+    # This regression covers exit thresholds and cooldowns, with PDT covered independently.
     module, _, cycle, _ = beta
+    monkeypatch.setattr(module, "_pdt_gate", allow_swing_history)
     trading = configure_mock_share_positions(beta, [symbol])
     position = trading.get_all_positions.return_value[0]
     position.avg_entry_price = "40"
@@ -834,7 +840,7 @@ def test_intraday_cycle_exits_owned_shares_at_atr_thresholds(beta, symbol, curre
         data={symbol: [*completed, partial]},
     )
 
-    report = run_single_beta_cycle(config(), monitor_share_exits=True)
+    report = run_single_beta_cycle(config(execution_style="pdt_swing"), monitor_share_exits=True)
 
     assert report.status == expected
     if expected == "HOLD":
@@ -954,15 +960,20 @@ def test_auto_regime_advisor_gets_untrusted_news_but_cannot_reverse_route(beta, 
     ("101.00", "100.596", "0.4", "100.5960"),
     ("100.60", "99.99", "2.0", "100.0200"),
 ])
-def test_profit_ratchet_triggers_exit_across_ticks(beta, peak, pullback, trail, expected_floor):
+def test_profit_ratchet_triggers_exit_across_ticks(beta, monkeypatch, peak, pullback, trail, expected_floor):
+    def allow_swing_history(*args, **kwargs):
+        from lockean_lite.portfolio_gate import PortfolioEntryDecision
+        return PortfolioEntryDecision(True, "test_pdt_budget")
+    # This regression covers exit thresholds and cooldowns, with PDT covered independently.
     module, _, cycle, _ = beta
+    monkeypatch.setattr(module, "_pdt_gate", allow_swing_history)
     trading = configure_mock_share_positions(beta, ["SH"])
     position = trading.get_all_positions.return_value[0]
     position.avg_entry_price = "100"
     position.current_price = peak
     module.StockHistoricalDataClient.return_value.get_stock_bars.return_value = SimpleNamespace(data={})
     state = {}
-    settings = config(trailing_stop_pct=Decimal(trail))
+    settings = config(execution_style="pdt_swing", trailing_stop_pct=Decimal(trail))
 
     assert module.monitor_beta_share_exits(settings, state) is None
     assert state["SH"].peak_price == Decimal(peak)
@@ -984,9 +995,17 @@ def test_profit_ratchet_triggers_exit_across_ticks(beta, peak, pullback, trail, 
     assert state == {}
 
 
-@pytest.mark.parametrize("seconds_ago,blocked", [(36, True), (899, True), (900, False)])
-def test_trailing_profit_exit_fill_blocks_reentry_for_15_minutes(beta, seconds_ago, blocked):
-    _, _, cycle, trading = beta
+@pytest.mark.parametrize("seconds_ago,blocked,style", [
+    (36, True, "pdt_swing"), (899, True, "pdt_swing"), (900, False, "pdt_swing"),
+    (179, True, "active_scalp"), (180, False, "active_scalp"),
+])
+def test_filled_exit_enforces_profile_cooldown(beta, monkeypatch, seconds_ago, blocked, style):
+    def allow_swing_history(*args, **kwargs):
+        from lockean_lite.portfolio_gate import PortfolioEntryDecision
+        return PortfolioEntryDecision(True, "test_pdt_budget")
+    # This regression covers exit thresholds and cooldowns, with PDT covered independently.
+    module, _, cycle, trading = beta
+    monkeypatch.setattr(module, "_pdt_gate", allow_swing_history)
     filled = NOW - timedelta(seconds=seconds_ago)
     trading.get_orders.side_effect = lambda *, filter: [
         SimpleNamespace(
@@ -994,7 +1013,7 @@ def test_trailing_profit_exit_fill_blocks_reentry_for_15_minutes(beta, seconds_a
             submitted_at=filled - timedelta(minutes=10), filled_at=filled,
         )
     ] if filter.status == "all" else []
-    report = run(config())
+    report = run(config(execution_style=style))
     assert report.reason == ("post_exit_cooldown" if blocked else "agent_declined_trade")
     assert cycle.called is not blocked
     trading.submit_order.assert_not_called()
@@ -1050,7 +1069,7 @@ def test_sh_pyramid_requires_profit_floor_and_combined_principal(beta, floor, bu
     module, _, _, trading = beta
     trading._base_url = "https://paper-api.alpaca.markets"
     trading.get_account.return_value = SimpleNamespace(
-        id="pyramid-account", status="ACTIVE", currency="USD", cash="1000", trading_blocked=False,
+        id="pyramid-account", status="ACTIVE", currency="USD", cash="1000", equity="100000", trading_blocked=False,
     )
     trading.get_all_positions.return_value = [
         SimpleNamespace(symbol="SH", side="long", qty="2", avg_entry_price="34"),
@@ -1227,12 +1246,22 @@ def test_no_inference_for_locked_share_inventory(beta, mode, tranches, floor):
     ("call", "SPY240105C00470000", "SPY240105C00475000"),
     ("put", "SPY240105P00475000", "SPY240105P00470000"),
 ])
-@pytest.mark.parametrize("bid,eod,expected", [
-    ("2.35", False, "TAKE_PROFIT_EXIT"), ("1.75", False, "RISK_STOP_EXIT"),
-    ("2.00", True, "EOD_FLATTENED"), ("2.00", False, None),
+@pytest.mark.parametrize("bid,eod,expected,style", [
+    ("2.35", False, "TAKE_PROFIT_EXIT", "pdt_swing"),
+    ("1.75", False, "RISK_STOP_EXIT", "pdt_swing"),
+    ("2.00", True, "EOD_FLATTENED", "pdt_swing"),
+    ("2.00", False, None, "pdt_swing"),
+    ("2.176", False, "TAKE_PROFIT_EXIT", "active_scalp"),
+    ("1.85", False, "RISK_STOP_EXIT", "active_scalp"),
+    ("0.99", True, "EOD_FLATTENED", "active_scalp"),
 ])
-def test_monitor_reconciled_option_close(beta, kind, long, short, bid, eod, expected):
+def test_monitor_reconciled_option_close(beta, monkeypatch, kind, long, short, bid, eod, expected, style):
+    def allow_swing_history(*args, **kwargs):
+        from lockean_lite.portfolio_gate import PortfolioEntryDecision
+        return PortfolioEntryDecision(True, "test_pdt_budget")
+    # This regression covers exit thresholds and cooldowns, with PDT covered independently.
     module, _, cycle, client = beta
+    monkeypatch.setattr(module, "_pdt_gate", allow_swing_history)
     configure_mock_share_positions(beta, [])
     positions = [SimpleNamespace(symbol=long, qty=Decimal(3)), SimpleNamespace(symbol=short, qty=Decimal(-3))]
     module.read_live_paper_portfolio_snapshot.return_value.positions = positions
@@ -1248,17 +1277,17 @@ def test_monitor_reconciled_option_close(beta, kind, long, short, bid, eod, expe
     if not eod and expected:
         quote = options.get_option_latest_quote.return_value[long]
         quote.timestamp = NOW - timedelta(seconds=61)
-        assert module.monitor_beta_share_exits(config(), {}).reason == "spread_quote_unavailable"
+        assert module.monitor_beta_share_exits(config(execution_style=style), {}).reason == "spread_quote_unavailable"
         quote.timestamp = NOW
         quote.ask_price = "0.01"
-        assert module.monitor_beta_share_exits(config(), {}).reason == "spread_quote_unavailable"
+        assert module.monitor_beta_share_exits(config(execution_style=style), {}).reason == "spread_quote_unavailable"
         client.submit_order.assert_not_called()
         quote.ask_price = "2.50"
     if eod:
         client.get_clock.return_value.next_close = NOW + timedelta(minutes=5)
-        result = run_single_beta_cycle(config(), eod_only=True)
+        result = run_single_beta_cycle(config(execution_style=style), eod_only=True)
     else:
-        result = module.monitor_beta_share_exits(config(), {})
+        result = module.monitor_beta_share_exits(config(execution_style=style), {})
     cycle.assert_not_called()
     if expected is None:
         assert result is None
@@ -1268,7 +1297,7 @@ def test_monitor_reconciled_option_close(beta, kind, long, short, bid, eod, expe
     assert len(result.receipt_fingerprint) == 64
     order = client.submit_order.call_args.kwargs["order_data"]
     assert order.qty == 3 and order.order_class == "mleg"
-    assert order.limit_price == float(1 - Decimal(bid))
+    assert order.limit_price == -float(max(Decimal(".01"), (Decimal(bid) - 1).quantize(Decimal(".01"))))
     assert [(leg.symbol, leg.position_intent) for leg in order.legs] == [
         (long, "sell_to_close"), (short, "buy_to_close"),
     ]
@@ -1276,15 +1305,16 @@ def test_monitor_reconciled_option_close(beta, kind, long, short, bid, eod, expe
         assert order.client_order_id.startswith(f"lockean-sl-{kind}-")
     client.get_orders.side_effect = lambda *, filter: [entry] if filter.status == "closed" else [order]
     if eod:
-        result = run_single_beta_cycle(config(), eod_only=True)
+        result = run_single_beta_cycle(config(execution_style=style), eod_only=True)
     else:
-        result = module.monitor_beta_share_exits(config(), {})
+        result = module.monitor_beta_share_exits(config(execution_style=style), {})
     assert result.reason == "spread_close_pending"
     client.submit_order.assert_called_once()
 
 
 @pytest.mark.parametrize("bearish", [True, False])
-def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish):
+@pytest.mark.parametrize("small", [True, False])
+def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, small):
     from lockean_lite import autonomous_cycle, production_runtime as runtime
     from lockean_lite.market_evidence import MarketEvidence, MarketBar
     from lockean_lite.option_quote_snapshot import OptionQuoteSnapshot
@@ -1294,7 +1324,15 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish):
     client._base_url = "https://paper-api.alpaca.markets"
     expiry = date(2024, 1, 5)
     kind = "put" if bearish else "call"
-    strikes = [475, 470] if bearish else [470, 475]
+    upper = 472 if small else 475
+    strikes = [upper, 470] if bearish else [470, upper]
+    if small:
+        client.get_account.return_value.equity = "120"
+        client.get_account.return_value.cash = "100"
+        client.get_calendar.return_value = [
+            SimpleNamespace(date=date(2024, 1, 3) - timedelta(days=offset))
+            for offset in (6, 5, 4, 1, 0)
+        ]
     bars = tuple(MarketBar(NOW - timedelta(days=19-i), *(Decimal(480-i if bearish else 460+i),)*4, 1000)
                  for i in range(20))
     spy = MarketEvidence("spy", "SPY", NOW, "alpaca", bars)
@@ -1302,7 +1340,9 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish):
     symbols = [f"SPY240105{kind[0].upper()}{k*1000:08d}" for k in strikes]
     quotes = tuple(OptionQuoteSnapshot(sym, "SPY", kind, Decimal(k), expiry, Decimal(bid), Decimal(ask),
                                        NOW, "alpaca")
-                   for sym, k, bid, ask in zip(symbols, strikes, ["2.19", "1"], ["2.2", "1.01"]))
+                   for sym, k, bid, ask in zip(symbols, strikes,
+                                               ["1.59" if small else "2.19", "1"],
+                                               ["1.604" if small else "2.204", "1.01"]))
     for target in (runtime, autonomous_cycle):
         monkeypatch.setattr(target, "build_agent_market_context", Mock(return_value={}))
     for target in (module, runtime):
@@ -1323,9 +1363,10 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish):
                         type=kind, strike_price=k) for sym, k in zip(symbols, strikes)])
     result = run(config(signal_mode="baseline_rule", maximum_allowed_loss=Decimal(500)))
     assert result.status == "SUBMITTED", result
-    assert result.worst_case_principal == "480.00" and result.receipt_fingerprint
+    assert result.worst_case_principal == ("60.00" if small else "480.00")
+    assert result.receipt_fingerprint
     order = client.submit_order.call_args.kwargs["order_data"]
-    assert order.qty == 4 and order.limit_price == 1.2
+    assert (order.qty, order.limit_price) == ((1, .60) if small else (4, 1.20))
     assert [(leg.symbol, leg.position_intent) for leg in order.legs] == [
         (symbols[0], "buy_to_open"), (symbols[1], "sell_to_open"),
     ]
@@ -1389,3 +1430,127 @@ def test_opt_in_bullish_prefilter_never_approves_puts():
                    intraday_direction_15m="UP", intraday_direction_30m="UP")
     assert not evaluate_profit_first_entry(proposal=proposal, market_context=context).allowed
     assert evaluate_profit_first_entry(proposal=proposal, market_context=context, require_market_context=False).allowed
+
+
+def test_active_scalp_profile_and_low_equity_override():
+    from lockean_lite.beta_session import execution_profile
+    small = execution_profile(config(execution_style="active_scalp"), Decimal("24999.99"))
+    assert small.pdt_limited and small.cooldown_seconds == 900
+    active = execution_profile(config(), Decimal("25000"))
+    assert not active.pdt_limited and active.cooldown_seconds == 180
+    assert (active.option_take, active.option_stop) == (18, 15)
+    assert (active.share_take, active.share_stop, active.share_ratchet, active.share_trail) == tuple(
+        map(Decimal, ("0.0050", "0.0045", "0.0025", "0.0015"))
+    )
+
+
+def test_beta_natural_debit_rounds_and_respects_width_buffer():
+    from lockean_lite.beta_session import natural_entry_debit
+    assert natural_entry_debit(Decimal("1.527"), Decimal("1"), Decimal("1")) == Decimal(".53")
+    assert natural_entry_debit(Decimal("1.95"), Decimal("1"), Decimal("1")) == Decimal(".95")
+    with pytest.raises(ValueError, match="option_natural_debit_invalid"):
+        natural_entry_debit(Decimal("1.96"), Decimal("1"), Decimal("1"))
+
+
+@pytest.mark.parametrize("current,expected", [
+    ("100.50", "TAKE_PROFIT_EXIT"), ("99.55", "RISK_STOP_EXIT"),
+])
+def test_scalp_share_targets(beta, current, expected):
+    module, _, cycle, _ = beta
+    trading = configure_mock_share_positions(beta, ["SH"])
+    position = trading.get_all_positions.return_value[0]
+    position.avg_entry_price, position.current_price = "100", current
+    result = run_single_beta_cycle(config(), monitor_share_exits=True)
+    assert result.status == expected
+    assert result.stop_price == "99.5500" and result.target_price == "100.5000"
+    module.StockHistoricalDataClient.return_value.get_stock_bars.assert_not_called()
+    cycle.assert_not_called()
+
+
+def test_pdt_guard_blocks_fourth_round_trip_and_new_entry(beta):
+    module, _, cycle, trading = beta
+    configure_mock_share_positions(beta, ["SH"])
+    account = trading.get_account.return_value
+    account.equity = "1200"
+    start = NOW - timedelta(days=7)
+    sessions = [start.date() + timedelta(days=i) for i in (0, 1, 5, 6, 7)]
+    trading.get_calendar.return_value = [SimpleNamespace(date=day) for day in sessions]
+    def fill(symbol, side, at):
+        return SimpleNamespace(id=f"{symbol}-{side}-{at}", status="filled", symbol=symbol, side=side, filled_qty="1", filled_at=at)
+    history = []
+    for i in (0, 1, 5):
+        at = start + timedelta(days=i)
+        history.extend((fill("AAPL", "buy", at), fill("AAPL", "sell", at + timedelta(minutes=4))))
+    history.append(fill("SH", "buy", NOW - timedelta(minutes=4)))
+    trading.get_orders.side_effect = lambda *, filter: history if filter.status == "all" else []
+    settings = config(execution_style="active_scalp")
+    assert module.read_day_trade_status(trading, account, NOW).remaining == 0
+    assert module.flatten_beta_positions(settings).reason == "pdt_day_trade_limit_reached"
+    assert run(settings).reason == "pdt_day_trade_limit_reached"
+    trading.close_position.assert_not_called()
+    trading.submit_order.assert_not_called()
+    cycle.assert_not_called()
+    history.pop()  # Overnight SH inventory does not consume a day trade.
+    assert module.flatten_beta_positions(settings).status == "MANUAL_FLATTENED"
+    trading.close_position.assert_called_once()
+
+
+def test_swing_budget_has_no_minimum_that_increases_risk():
+    from lockean_lite.beta_session import swing_spread_budget
+    assert swing_spread_budget(SimpleNamespace(cash="100"), Decimal("150")) == 90
+    assert swing_spread_budget(SimpleNamespace(cash="200"), Decimal("150")) == 100
+    assert swing_spread_budget(SimpleNamespace(cash="100"), Decimal("25")) == 25
+
+
+def test_authority_hard_limits_twenty_five_spread_contracts():
+    from dataclasses import replace
+    from lockean_lite.evidence_validation import ValidatedMarketEvidence
+    from lockean_lite.lockean_authority import LockeanAuthority
+    from lockean_lite.option_leg import OptionLeg
+    from lockean_lite.paper_account_snapshot import PaperAccountSnapshot
+    from lockean_lite.proposal_fingerprint import fingerprint_trade_proposal
+    from lockean_lite.trade_proposal import TradeProposal
+    expiry = date(2024, 1, 5)
+    legs = (OptionLeg("call", Decimal(470), expiry, "buy"), OptionLeg("call", Decimal(472), expiry, "sell"))
+    proposal = TradeProposal("test", "SPY", "bull_call_spread", 25, legs, Decimal("1.20"))
+    evidence = ValidatedMarketEvidence(fingerprint_trade_proposal(proposal), "spy", "vix", NOW, "alpaca", "cboe")
+    account = PaperAccountSnapshot("ACTIVE", "USD", False, Decimal(5000), 3, 3)
+    assert LockeanAuthority(Decimal(3000), b"key", beta_contract_cap=25).evaluate(
+        proposal, account, evidence).authorization_receipt
+    assert LockeanAuthority(Decimal(2999), b"key", beta_contract_cap=25).evaluate(
+        proposal, account, evidence).reason == "max_loss_exceeds_limit"
+    for altered, cap in ((replace(proposal, contracts=26), 25), (proposal, 26),
+                         (replace(proposal, net_debit=Decimal("1.96")), 25)):
+        assert LockeanAuthority(Decimal(5000), b"key", beta_contract_cap=cap).evaluate(
+            altered).reason == "invalid_beta_spread_limits"
+
+
+def test_pdt_queries_fill_window_and_groups_mleg_parent(beta):
+    module, _, _, client = beta
+    client._base_url = "https://paper-api.alpaca.markets"
+    market_dates = [NOW.date() - timedelta(days=d) for d in (7, 6, 5, 1, 0)]
+    client.get_calendar.return_value = [SimpleNamespace(date=day) for day in market_dates]
+    expiry = "SPY240105"
+    long, short = expiry + "C00470000", expiry + "C00472000"
+    entry = SimpleNamespace(id="first", order_class="mleg", filled_qty="1", filled_at=NOW,
+                            legs=[SimpleNamespace(id="leg-buy", symbol=long, side="buy"),
+                                  SimpleNamespace(id="leg-sell", symbol=short, side="sell")])
+    client.get_orders.side_effect = lambda *, filter: [entry] if filter.status == "all" and filter.after else []
+    at = NOW + timedelta(minutes=1)
+    first_page = [
+        {"id": str(index), "order_id": "leg-buy", "transaction_time": NOW.isoformat()}
+        for index in range(100)
+    ]
+    client.get.side_effect = [first_page, [
+        {"id": "100", "order_id": "leg-sell", "transaction_time": NOW.isoformat()},
+        {"id": "101", "order_id": "older-resting-order",
+         "transaction_time": at.isoformat(), "symbol": long, "side": "sell"},
+    ]]
+    status = module.read_day_trade_status(client, client.get_account(), at)
+    assert status.remaining == 2
+    assert status.today_symbols == {long, short}
+    assert [call.kwargs["filter"].status for call in client.get_orders.call_args_list] == ["open", "all"]
+    first, second = client.get.call_args_list
+    assert first.args[0] == "/account/activities/FILL"
+    assert first.args[1]["after"].startswith(str(market_dates[0]))
+    assert second.args[1]["page_token"] == "99"
