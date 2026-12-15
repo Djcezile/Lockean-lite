@@ -25,6 +25,7 @@ for module_name, module in tuple(sys.modules.copy().items()):
         if parent is not None and vars(parent).get(child_name) is module:
             delattr(parent, child_name)
 
+from base64 import b64encode
 import csv
 import json
 import math
@@ -75,11 +76,15 @@ DECISION_LOG_TAB = "Decision & Authority Log"
 LIVE_TAB = "Live Control Room"
 
 
+def on_welcome():
+    return st.session_state.get("paper_connection") != "verified" and not st.session_state.get("demo_open")
+
+
 st.set_page_config(
     page_title="Lockean Lite | Alpaca Paper Control Room",
     page_icon="🔐",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed" if on_welcome() else "expanded",
 )
 
 INK = "#F1F5F9"
@@ -105,6 +110,22 @@ st.markdown(
       .card.loss {{ background:var(--loss-tint); }}
       .flow {{ display:flex; flex-wrap:wrap; gap:12px; margin-top:16px; font-weight:600; }}
       .flow span {{ padding:8px 12px; background:var(--canvas); border-radius:8px; }}
+      .st-key-welcome_page {{ max-width:960px; margin-inline:auto; }}
+      .st-key-welcome_page .hero {{ text-align:center; background:var(--card);
+        border-top:2px solid rgba(59,130,246,.65); padding:clamp(20px,5vw,44px); }}
+      .st-key-welcome_page .flow {{ justify-content:center; align-items:center; }}
+      .lockean-logo {{ display:block; object-fit:contain; }}
+      .hero .lockean-logo {{ margin:0 auto 12px; }}
+      .workspace-brand {{ display:flex; align-items:center; gap:10px; font-weight:700; }}
+      .welcome-trust {{ display:grid; grid-template-columns:repeat(3,1fr); gap:1px;
+        background:var(--border); border:1px solid var(--border); border-radius:12px;
+        overflow:hidden; text-align:center; }}
+      .welcome-trust span {{ padding:14px 8px; background:var(--card); font-size:.85rem; }}
+      .welcome-links a {{ color:var(--muted); }}
+      @media (max-width:560px) {{
+        .welcome-trust {{ grid-template-columns:1fr; }}
+        .st-key-welcome_page .flow .arrow {{ display:none; }}
+      }}
       .flow b {{ color:var(--accent); }}
       .block-container {{ max-width: 1280px; padding-top: 2.5rem; padding-bottom: 3rem; }}
       #MainMenu, footer {{ visibility: hidden; }}
@@ -211,15 +232,30 @@ def advanced_mode() -> bool:
     return st.session_state.get("experience_mode") == "Advanced Mode"
 
 
+def brand_logo(size: int, *, decorative: bool = False) -> str:
+    assets = Path(__file__).with_name("assets")
+    for filename, media_type in (("lockean_logo.png", "image/png"), ("lockean_logo.svg", "image/svg+xml")):
+        try:
+            encoded = b64encode((assets / filename).read_bytes()).decode("ascii")
+        except OSError:
+            continue
+        alt = "" if decorative else "Lockean shield and scales"
+        return (f'<img class="lockean-logo" width="{size}" height="{size}" '
+                f'alt="{alt}" src="data:{media_type};base64,{encoded}">')
+    return ""
+
+
 def value_hero() -> None:
     st.markdown(
-        """
+        f"""
         <div class="hero">
+          {brand_logo(88)}
           <h1>Lockean Lite</h1>
+          <p><strong>Autonomous AI Trading with Hard, Cryptographic Risk Guardrails.</strong></p>
           <p>Test AI trading ideas with a hard loss cap on every proposed entry.
           Only cryptographically signed approvals can reach Alpaca Paper.</p>
-          <div class="flow"><span><b>1.</b> AI Proposes</span>
-          <span><b>2.</b> Lockean Authority Verifies</span>
+          <div class="flow"><span><b>1.</b> AI Proposes</span><i class="arrow" aria-hidden="true">→</i>
+          <span><b>2.</b> Lockean Authority Verifies</span><i class="arrow" aria-hidden="true">→</i>
           <span><b>3.</b> Alpaca Paper Executes</span></div>
         </div>
         """,
@@ -739,6 +775,8 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
 
 def sidebar_controls() -> BetaSessionConfig:
     with st.sidebar:
+        st.markdown(f'<div class="workspace-brand">{brand_logo(32, decorative=True)}Lockean Lite</div>',
+                    unsafe_allow_html=True)
         st.header("Paper Account")
         key, secret, openai_key = credential_inputs()
         labels = {"options_with_sh": "Options Spreads (with SH ETF Fallback)",
@@ -843,32 +881,46 @@ def credential_inputs():
 
 
 def landing():
-    value_hero()
-    connect, explore = st.columns(2)
-    with connect.container(border=True):
-        st.subheader("Connect Alpaca Paper")
-        key, secret, ai = credential_inputs()
-        if st.button("Verify & Launch Workspace", type="primary", width="stretch",
-                     disabled=not (key.strip() and secret.strip())):
-            config = BetaSessionConfig(alpaca_key=key.strip(), alpaca_secret=secret.strip(), openai_key=ai.strip())
-            refresh_paper_connection(config)
-            if st.session_state.get("paper_connection") == "verified":
+    with st.container(key="welcome_page"):
+        value_hero()
+        connect, explore = st.columns(2)
+        with connect.container(border=True):
+            st.subheader("Connect Alpaca Paper")
+            key, secret, ai = credential_inputs()
+            if st.button("Verify & Launch Workspace", type="primary", width="stretch",
+                         disabled=not (key.strip() and secret.strip())):
+                config = BetaSessionConfig(alpaca_key=key.strip(), alpaca_secret=secret.strip(), openai_key=ai.strip())
+                refresh_paper_connection(config)
+                if st.session_state.get("paper_connection") == "verified":
+                    st.rerun()
+            if st.session_state.get("paper_connection") == "failed":
+                st.error("Verification failed. Check your paper keys.")
+            st.markdown("[Create paper keys](https://app.alpaca.markets/signup) · "
+                        "[Optional OpenAI key](https://platform.openai.com/api-keys)")
+        with explore.container(border=True):
+            st.subheader("Explore Verified Demo")
+            st.write("28 historical paper sessions · Sep 4 – Oct 19, 2026")
+            st.write("Inspect decisions, losses and days without trades. Try a historical strategy without connecting an account.")
+            if st.button("Explore Verified Demo (No Keys)", width="stretch"):
+                st.session_state.demo_open = True
                 st.rerun()
-        if st.session_state.get("paper_connection") == "failed":
-            st.error("Verification failed. Check your paper keys.")
-        st.markdown("[Create paper keys](https://app.alpaca.markets/signup) · "
-                    "[Optional OpenAI key](https://platform.openai.com/api-keys)")
-    with explore.container(border=True):
-        st.subheader("Explore Verified Demo")
-        st.write("28 historical paper sessions · Sep 4 – Oct 19, 2026")
-        st.write("Inspect decisions, losses and days without trades. Try a historical strategy without connecting an account.")
-        if st.button("Explore Verified Demo (No Keys)", width="stretch"):
-            st.session_state.demo_open = True
-            st.rerun()
-        st.caption("Read-only records. No live orders.")
+            st.caption("Read-only records. No live orders.")
+
+        st.markdown(
+            """<div class="welcome-trust"><span>Hard Principal &amp; Spread Loss Caps</span>
+            <span>HMAC-SHA256 Signed Receipts</span><span>Zero Live-Money Risk</span></div>""",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f'<p class="welcome-links" style="text-align:center">'
+            '<a href="https://github.com/Djcezile/Lockean-lite">GitHub</a> · '
+            '<a href="https://djcezile.github.io/Lockean-lite/">Proof Site</a> · '
+            f'<a href="{escape(feedback_url())}">Give Beta Feedback</a></p>',
+            unsafe_allow_html=True,
+        )
 
 
-def feedback_link():
+def feedback_url():
     feedback_query = urlencode({
         "title": "[Beta Feedback] ",
         "body": (
@@ -878,11 +930,11 @@ def feedback_link():
             "**Top feature or strategy request:**\n"
         ),
     })
-    st.link_button(
-        "Give Beta Feedback",
-        f"https://github.com/Djcezile/Lockean-lite/issues/new?{feedback_query}",
-        type="primary",
-    )
+    return f"https://github.com/Djcezile/Lockean-lite/issues/new?{feedback_query}"
+
+
+def feedback_link():
+    st.link_button("Give Beta Feedback", feedback_url(), type="primary")
 
 
 def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True, eod_only: bool = False) -> BetaCycleReport:
@@ -1673,7 +1725,7 @@ if not st.session_state.get("options_workspace_v1"):
     reset_cycle_scheduling()
     st.session_state.options_workspace_v1 = True
 
-if st.session_state.get("paper_connection") != "verified" and not st.session_state.get("demo_open"):
+if on_welcome():
     reset_cycle_scheduling()
     landing()
     st.stop()

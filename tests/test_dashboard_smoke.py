@@ -262,3 +262,14 @@ def test_upgrade_does_not_inherit_pre_options_auto_consent(monkeypatch):
     assert not widget(app.button, "Start Auto-Session").disabled
     run_cycle.assert_not_called()
     factory.assert_not_called()
+
+def test_welcome_brand_and_sidebar_logo():
+    app = AppTest.from_file(str(APP), default_timeout=15).run()
+    assert not app.exception
+    assert not app.sidebar.text_input
+    hero = next(row.value for row in app.markdown if "<h1>Lockean Lite</h1>" in row.value)
+    assert "data:image/svg+xml;base64," in hero
+    assert "Autonomous AI Trading with Hard, Cryptographic Risk Guardrails." in hero
+    widget(app.button, "Explore Verified Demo (No Keys)").click().run()
+    assert not app.exception and len(app.tabs) == 3
+    assert any("data:image/svg+xml;base64," in row.value for row in app.sidebar.markdown)
