@@ -37,7 +37,8 @@ from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.evidence_ingestion import read_spy_daily_evidence
 from lockean_lite.execution_gateway import PaperExecutionGateway, PaperSubmissionUnconfirmed
 from lockean_lite.lockean_authority import (
-    MAX_BETA_CONTRACTS, InverseEtfQuote, InverseEtfTranche, LockeanAuthority, PaperCashAccount, PaperShareHolding,
+    MAX_BETA_CONTRACTS, MIN_OPTION_SPREAD_DEBIT, InverseEtfQuote, InverseEtfTranche, LockeanAuthority,
+    PaperCashAccount, PaperShareHolding, option_spread_debit_floor,
 )
 from lockean_lite.market_evidence import MarketBar
 from lockean_lite.filled_spread_basis import recover_open_spread_entry_basis
@@ -46,6 +47,7 @@ from lockean_lite.position_exit_manager import identify_history_reconciled_debit
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 from lockean_lite.portfolio_gate import PortfolioEntryDecision, evaluate_portfolio_entry
+from lockean_lite.profit_first_entry_policy import evaluate_profit_first_entry
 from lockean_lite.production_runtime import (
     DEFAULT_HISTORY_START,
     DEFAULT_STRIKE_WINDOW,
@@ -148,6 +150,8 @@ _HOLD_MESSAGES = {
     "pdt_day_trade_limit_reached": "Lockean’s five-session day-trade budget is exhausted. Same-day closes are paused.",
     "pdt_history_unavailable": "Cannot verify the day-trade budget from Alpaca order history.",
     "small_account_spread_width": "Swing mode requires a $1–$2 wide spread.",
+    "option_spread_debit_below_minimum": "The option spread debit is below the allowed minimum.",
+    "no_eligible_option_spread": "No eligible near-the-money spread fit the debit and risk limits.",
     "option_natural_debit_invalid": "The natural debit does not fit the spread width and price buffer.",
     "no_shares_to_flatten": "No managed shares or spreads to close.",
     "pending_open_order": "An open order blocks entry. No AI request was sent.",
@@ -444,9 +448,11 @@ def retry_clock(read):
             sleep(1.5)
 
 
-def size_vertical(proposal, budget, remaining):
+def size_vertical(proposal, budget, remaining, *, swing=False):
     width = abs(proposal.legs[0].strike - proposal.legs[1].strike)
     debit = natural_entry_debit(proposal.net_debit, Decimal(0), width)
+    if debit < option_spread_debit_floor(width, budget, swing=swing):
+        raise ValueError("option_spread_debit_below_minimum")
     unit = calculate_bull_call_spread_maximum_loss(debit, 1)
     if not unit.is_finite() or unit <= 0 or unit > budget:
         raise ValueError("max_loss_exceeds_limit")
@@ -1528,11 +1534,50 @@ def _run_inverse_etf_entry(
     )
 
 
+def _option_quote_is_two_sided(quote):
+    bid, ask = quote.bid_price, quote.ask_price
+    return bid.is_finite() and ask.is_finite() and 0 < bid <= ask
+
+
+def select_vertical(quotes, kind, expiration, spot, budget, *, swing=False):
+    """Choose the nearest qualifying long strike, then the nearest short strike."""
+    contracts = sorted(
+        (q for q in quotes if q.option_type == kind
+         and q.underlying_symbol == "SPY" and q.expiration == expiration),
+        key=lambda quote: quote.strike, reverse=kind == "put",
+    )
+    best = None
+    best_rank = None
+    for buy, sell in combinations(contracts, 2):
+        if not all(_option_quote_is_two_sided(quote) for quote in (buy, sell)):
+            continue
+        width = abs(sell.strike - buy.strike)
+        if swing and not 1 <= width <= 2:
+            continue
+        try:
+            debit = natural_entry_debit(buy.ask_price, sell.bid_price, width)
+        except ValueError:
+            continue
+        if debit < option_spread_debit_floor(width, budget, swing=swing) or debit * 100 > budget:
+            continue
+        rank = (abs(buy.strike - spot), abs(sell.strike - spot), debit, buy.strike, sell.strike)
+        if best_rank is not None and rank >= best_rank:
+            continue
+        proposal = TradeProposal("candidate", "SPY", "bear_put_spread" if kind == "put" else "bull_call_spread", 1, (
+            OptionLeg(kind, buy.strike, expiration, "buy"), OptionLeg(kind, sell.strike, expiration, "sell"),
+        ), debit)
+        if not evaluate_profit_first_entry(proposal=proposal, market_context={}, require_market_context=False).allowed:
+            continue
+        best, best_rank = proposal, rank
+    return best
+
+
 def _baseline_recommendation(
     *, trading, stock, options, completed_through: date, expiration: date,
     maximum_allowed_loss: Decimal, strategy: StrategyConfig,
     ai_advisor=None, allow_short: bool = True, on_regime=None,
-    instrument_mode="options_with_sh", quotes=None, force_sh=False, swing=False,
+    instrument_mode="options_with_sh", quotes=None, force_sh=False, swing=False, spot=None,
+    select_fresh=None,
 ) -> str:
     """Emit a local recommendation through the existing structured-provider contract."""
     evidence = read_spy_daily_evidence(
@@ -1549,6 +1594,8 @@ def _baseline_recommendation(
         raise ValueError("short_selling_disabled")
     if signal in ("SHORT", "LONG") and ai_advisor is not None:
         return ai_advisor(rationale, kind)
+    if select_fresh is not None:
+        quotes = select_fresh(kind)
     if bearish and (instrument_mode == "shares_only" or force_sh):
         raise _BearishSignal(rationale)
     if signal == "LONG" and instrument_mode == "shares_only":
@@ -1561,43 +1608,24 @@ def _baseline_recommendation(
         response["rationale"] = rationale
         return json.dumps(response)
 
-    spot = evidence.bars[-1].close
+    if spot is None:
+        spot = evidence.bars[-1].close
     candidates = quotes if quotes is not None else read_spy_directional_candidate_quotes(
         trading_client=trading, option_data_client=options, expiration=expiration,
         minimum_strike=(spot - DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
         maximum_strike=(spot + DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
     )
-    contracts = sorted(
-        (q for q in candidates if q.option_type == kind
-         and q.underlying_symbol == "SPY" and q.expiration == expiration),
-        key=lambda quote: quote.strike, reverse=bearish,
-    )
-    best = None
-    for buy, sell in combinations(contracts, 2):
-        if not (0 < buy.bid_price <= buy.ask_price and 0 < sell.bid_price <= sell.ask_price):
-            continue
-        width = abs(sell.strike - buy.strike)
-        if swing and not 1 <= width <= 2:
-            continue
-        try:
-            debit = natural_entry_debit(buy.ask_price, sell.bid_price, width)
-        except ValueError:
-            continue
-        if calculate_bull_call_spread_maximum_loss(debit, 1) > maximum_allowed_loss:
-            continue
-        rank = (debit / width, abs(buy.strike - spot), buy.strike, sell.strike)
-        if best is None or rank < best:
-            best = rank
+    best = select_vertical(candidates, kind, expiration, spot, maximum_allowed_loss, swing=swing)
     if best is None:
         if bearish and instrument_mode == "options_with_sh":
             raise _BearishSignal(rationale)
-        response["rationale"] = rationale + f" No {kind} spread fit the loss cap."
+        response["rationale"] = rationale + f" No {kind} spread met the debit and risk limits."
         return json.dumps(response)
 
-    _, _, buy_strike, sell_strike = best
+    buy_leg, sell_leg = best.legs
     return json.dumps({
         "decision": "TRADE", "symbol": "SPY", "expiration": expiration.isoformat(),
-        "buy_strike": str(buy_strike), "sell_strike": str(sell_strike),
+        "buy_strike": str(buy_leg.strike), "sell_strike": str(sell_leg.strike),
         "contracts": 1, "option_type": kind,
         "rationale": rationale + f" A {kind} spread is available for evaluation.",
     })
@@ -1841,6 +1869,18 @@ def run_single_beta_cycle(
 
             quotes = None
             sized = None
+            spot = None
+
+            def record_spy_price(completed_close, intraday):
+                nonlocal spot
+                spot = completed_close
+                with suppress(ValueError, ArithmeticError, KeyError):
+                    at = datetime.fromisoformat(intraday["intraday_as_of"])
+                    current = Decimal(intraday["intraday_spy_close"])
+                    if (at.utcoffset() is not None and timedelta(0) <= clock_time - at <= timedelta(minutes=2)
+                            and current.is_finite() and current > 0):
+                        spot = current
+                return spot
 
             def remember_quotes(chain):
                 nonlocal quotes
@@ -1859,6 +1899,17 @@ def run_single_beta_cycle(
                         return False
                 return True
 
+            def fresh_candidates(kind):
+                if not quotes:
+                    return quotes
+                now = retry_clock(trading.get_clock).timestamp
+                directional = [quote for quote in quotes if quote.option_type == kind]
+                fresh = [quote for quote in directional if quote.source == "alpaca"
+                         and _fresh_option(quote.quote_timestamp, now) and _option_quote_is_two_sided(quote)]
+                if directional and not fresh:
+                    raise ValueError("option_quote_invalid")
+                return fresh
+
             def size(proposal):
                 nonlocal sized
                 if not quote_check(proposal):
@@ -1867,18 +1918,28 @@ def run_single_beta_cycle(
                 if bearish and not allow_short:
                     raise ValueError("short_selling_disabled")
 
-                width = abs(proposal.legs[0].strike - proposal.legs[1].strike)
-                debit = natural_entry_debit(proposal.net_debit, Decimal(0), width)
-                width_blocked = profile.pdt_limited and not 1 <= width <= 2
                 budget = min(option_limit, snapshot.options_buying_power)
-                if (bearish and fallback
-                        and (force_sh or width_blocked or debit * 100 > budget)):
-                    raise _BearishSignal("Bearish SPY signal, no eligible put size.")
+                if bearish and fallback and force_sh:
+                    raise _BearishSignal("Bearish SPY signal, no eligible put spread.")
                 if no_options:
                     raise ValueError("options_level_insufficient")
-                if width_blocked:
-                    raise ValueError("small_account_spread_width")
-                sized = size_vertical(proposal, budget, remaining)
+                if spot is None:
+                    raise ValueError("spy_reference_price_unavailable")
+                fresh = fresh_candidates(proposal.legs[0].option_type)
+                if not fresh:
+                    raise ValueError("option_quote_invalid")
+                candidate = select_vertical(
+                    fresh, proposal.legs[0].option_type, proposal.legs[0].expiration, spot, budget,
+                    swing=profile.pdt_limited,
+                )
+                if candidate is None:
+                    if bearish and fallback:
+                        raise _BearishSignal("Bearish SPY signal, no eligible put spread.")
+                    raise ValueError("no_eligible_option_spread")
+                candidate = replace(candidate, proposal_id=proposal.proposal_id)
+                if not quote_check(candidate):
+                    raise ValueError("option_quote_invalid")
+                sized = size_vertical(candidate, budget, remaining, swing=profile.pdt_limited)
                 return sized
 
             def check_inference():
@@ -1923,12 +1984,13 @@ def run_single_beta_cycle(
                 nonlocal regime
                 regime = summary
 
-            def swing_context(prompt):
+            def spread_context(prompt):
                 if not profile.pdt_limited:
-                    return prompt
+                    return prompt + f"\nPrefer strikes near SPY and a natural debit of at least ${MIN_OPTION_SPREAD_DEBIT}."
                 return prompt + (
-                    f"\nSwing mode requires a $1 to $2 strike width and a natural debit of at most "
+                    f"\nPrefer strikes near SPY. Swing requires a $1 to $2 strike width and a natural debit of at most "
                     f"${min(option_limit, snapshot.options_buying_power) / 100:.2f} per share. "
+                    f"The minimum debit is ${option_spread_debit_floor(Decimal(1), min(option_limit, snapshot.options_buying_power), swing=True)}. "
                     "Return NO_TRADE if no candidate fits."
                 )
 
@@ -1942,7 +2004,7 @@ def run_single_beta_cycle(
                     return share_advice()
                 if quotes == ():
                     raise _ShareExitReport(_hold("no_option_candidates"))
-                return model_with_news(swing_context(prompt))
+                return model_with_news(spread_context(prompt))
 
             if strategy is not None:
                 def model(prompt):
@@ -1951,7 +2013,7 @@ def run_single_beta_cycle(
                             return share_advice("SHORT" if option_type == "put" else "LONG")
                         if quotes == ():
                             raise _ShareExitReport(_hold("no_option_candidates"))
-                        context = swing_context(prompt) + "\nThe deterministic entry condition passed. " + rationale
+                        context = spread_context(prompt) + "\nThe deterministic entry condition passed. " + rationale
                         if thesis:
                             context = strategy_context(context, thesis)
                         if not adaptive:
@@ -1984,11 +2046,12 @@ def run_single_beta_cycle(
                     return _baseline_recommendation(
                         trading=trading, stock=stock, options=options,
                         completed_through=completed_through, expiration=expiration,
-                        maximum_allowed_loss=option_limit, strategy=strategy,
+                        maximum_allowed_loss=min(option_limit, snapshot.options_buying_power), strategy=strategy,
                         ai_advisor=advise if ai_model is not None else None,
                         allow_short=allow_short, on_regime=record_regime,
                         instrument_mode=config.instrument_mode, quotes=() if no_options else quotes, force_sh=force_sh,
-                        swing=profile.pdt_limited,
+                        swing=profile.pdt_limited, spot=spot,
+                        select_fresh=fresh_candidates if quotes and not no_options else None,
                     )
             def recheck_spy_entry():
                 gate = recheck_entry()
@@ -2008,8 +2071,15 @@ def run_single_beta_cycle(
                     if sized.strategy == "bear_put_spread" and any(pos.symbol == "SH" for pos in snapshot.positions):
                         return PortfolioEntryDecision(False, "inverse_etf_exposure_conflict")
                     principal = sized.contracts * sized.net_debit * 100
-                    if profile.pdt_limited and principal > swing_spread_budget(trading.get_account(), proposal_limit):
-                        return PortfolioEntryDecision(False, "small_account_cash_limit")
+                    cash_budget = proposal_limit
+                    if profile.pdt_limited:
+                        cash_budget = swing_spread_budget(trading.get_account(), proposal_limit)
+                        if principal > cash_budget:
+                            return PortfolioEntryDecision(False, "small_account_cash_limit")
+                    current_budget = min(cash_budget, snapshot.options_buying_power)
+                    width = abs(sized.legs[0].strike - sized.legs[1].strike)
+                    if sized.net_debit < option_spread_debit_floor(width, current_budget, swing=profile.pdt_limited):
+                        return PortfolioEntryDecision(False, "option_spread_debit_below_minimum")
                     if snapshot.options_buying_power < principal:
                         return PortfolioEntryDecision(False, "insufficient_options_buying_power")
                 exposure = _check_inverse_exposure(trading, entering_sh=False)
@@ -2032,6 +2102,7 @@ def run_single_beta_cycle(
                         beta_sizer=size, beta_cap=config.max_position_cap,
                         shares_only=shares_only or (fallback and no_options and strategy is not None and not wants_ai),
                         observe_quotes=remember_quotes, allow_empty_chain=fallback,
+                        beta_pdt_swing=profile.pdt_limited, observe_spy_price=record_spy_price,
                     ),
                     vix_history_source=ResilientVixHistorySource(fetcher=fetch_official_vix_history),
                 )

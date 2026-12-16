@@ -23,6 +23,13 @@ from lockean_lite.authorization_receipt import (
 
 
 MAX_BETA_CONTRACTS = 25
+MIN_OPTION_SPREAD_DEBIT = Decimal("0.20")
+
+
+def option_spread_debit_floor(width: Decimal, budget: Decimal, *, swing: bool) -> Decimal:
+    if swing and width == 1 and budget < MIN_OPTION_SPREAD_DEBIT * 100:
+        return Decimal("0.10")
+    return MIN_OPTION_SPREAD_DEBIT
 
 
 SUPPORTED_STRATEGIES = frozenset(
@@ -90,9 +97,10 @@ class LockeanAuthority:
        authorization_signing_key: bytes | None = None,
        *, allow_beta_inverse_etf: bool = False, allow_beta_share_close: bool = False,
        beta_contract_cap: int | None = None, allow_beta_spy: bool = False,
-       allow_vertical_close: bool = False,
+       allow_vertical_close: bool = False, beta_pdt_swing: bool = False,
    ):
        self.beta_contract_cap = beta_contract_cap
+       self.beta_pdt_swing = beta_pdt_swing
        self.allow_beta_spy = allow_beta_spy
        self.allow_vertical_close = allow_vertical_close
        self.maximum_allowed_loss = maximum_allowed_loss
@@ -162,6 +170,14 @@ class LockeanAuthority:
                     or price is None or not price.is_finite() or price != price.quantize(Decimal(".01"))
                     or price > abs(proposal.legs[0].strike - proposal.legs[1].strike) - Decimal(".05")):
                 return AuthorityDecision("REJECTED", "invalid_beta_spread_limits", proposal.proposal_id)
+            budget = self.maximum_allowed_loss
+            if isinstance(account_snapshot, PaperAccountSnapshot):
+                if not account_snapshot.options_buying_power.is_finite():
+                    return AuthorityDecision("REJECTED", "invalid_beta_spread_limits", proposal.proposal_id)
+                budget = min(budget, account_snapshot.options_buying_power)
+            width = abs(proposal.legs[0].strike - proposal.legs[1].strike)
+            if price < option_spread_debit_floor(width, budget, swing=self.beta_pdt_swing):
+                return AuthorityDecision("REJECTED", "option_spread_debit_below_minimum", proposal.proposal_id)
         elif proposal.strategy not in SUPPORTED_STRATEGIES or self.beta_contract_cap is not None:
             return AuthorityDecision(
                 status="REJECTED",

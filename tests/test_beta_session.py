@@ -1313,7 +1313,10 @@ def test_monitor_reconciled_option_close(beta, monkeypatch, kind, long, short, b
 
 @pytest.mark.parametrize("bearish", [True, False])
 @pytest.mark.parametrize("small", [True, False])
-def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, small):
+@pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise"])
+def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, small, mode):
+    import json
+
     from lockean_lite import autonomous_cycle, production_runtime as runtime
     from lockean_lite.market_evidence import MarketEvidence, MarketBar
     from lockean_lite.option_quote_snapshot import OptionQuoteSnapshot
@@ -1323,11 +1326,11 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     client._base_url = "https://paper-api.alpaca.markets"
     expiry = date(2024, 1, 5)
     kind = "put" if bearish else "call"
-    upper = 472 if small else 475
+    upper = 471 if mode == "budget_rise" else (472 if small else 475)
     strikes = [upper, 470] if bearish else [470, upper]
-    if small:
+    if small or mode == "budget_rise":
         client.get_account.return_value.equity = "120"
-        client.get_account.return_value.cash = "100"
+        client.get_account.return_value.cash = "20" if mode == "budget_rise" else "100"
         client.get_calendar.return_value = [
             SimpleNamespace(date=date(2024, 1, 3) - timedelta(days=offset))
             for offset in (6, 5, 4, 1, 0)
@@ -1340,13 +1343,27 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     quotes = tuple(OptionQuoteSnapshot(sym, "SPY", kind, Decimal(k), expiry, Decimal(bid), Decimal(ask),
                                        NOW, "alpaca")
                    for sym, k, bid, ask in zip(symbols, strikes,
-                                               ["1.59" if small else "2.19", "1"],
-                                               ["1.604" if small else "2.204", "1.01"]))
+                                               ["1.14" if mode == "budget_rise" else ("1.59" if small else "2.19"), "1"],
+                                               ["1.154" if mode == "budget_rise" else ("1.604" if small else "2.204"), "1.01"]))
+    far = (430, 429) if bearish else (500, 501)
+    far_quotes = tuple(
+        OptionQuoteSnapshot(f"SPY240105{kind[0].upper()}{strike*1000:08d}", "SPY", kind,
+                            Decimal(strike), expiry, Decimal(bid), Decimal(ask),
+                            NOW-timedelta(seconds=61) if mode == "stale" else NOW, "alpaca")
+        for strike, bid, ask in zip(far, [".06", ".02"], [".07", ".03"])
+    )
+    quotes += far_quotes
+    module.create_openai_recommendation_model.return_value.return_value = json.dumps({
+        "decision": "TRADE", "symbol": "SPY", "option_type": kind, "expiration": expiry.isoformat(),
+        "buy_strike": str(far[0]), "sell_strike": str(far[1]), "contracts": 1,
+    })
     for target in (runtime, autonomous_cycle):
         monkeypatch.setattr(target, "build_agent_market_context", Mock(return_value={}))
     for target in (module, runtime):
         monkeypatch.setattr(target, "read_spy_daily_evidence", Mock(return_value=spy))
-    monkeypatch.setattr(runtime, "read_spy_intraday_context", Mock(return_value={}))
+    monkeypatch.setattr(runtime, "read_spy_intraday_context", Mock(return_value={
+        "intraday_as_of": (NOW-timedelta(minutes=1)).isoformat(), "intraday_spy_close": str(strikes[0]),
+    }))
     monkeypatch.setattr(runtime, "read_cboe_vix_daily_evidence", Mock(return_value=vix))
     monkeypatch.setattr(runtime, "read_spy_directional_candidate_quotes", Mock(return_value=quotes))
     source = Mock()
@@ -1357,11 +1374,23 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     monkeypatch.setattr(runtime, "create_paper_account_snapshot", Mock(return_value=PaperAccountSnapshot(
         "ACTIVE", "USD", False, Decimal(5000), 3, 3)))
     monkeypatch.setattr(module, "run_live_production_autonomous_cycle", runtime.run_live_production_autonomous_cycle)
-    client.get_option_contracts.side_effect = lambda request: SimpleNamespace(option_contracts=[
-        SimpleNamespace(symbol=sym, tradable=True, underlying_symbol="SPY", expiration_date=expiry,
-                        type=kind, strike_price=k) for sym, k in zip(symbols, strikes)])
-    result = run(config(signal_mode="baseline_rule", maximum_allowed_loss=Decimal(500)))
+    def resolve(request):
+        if mode == "budget_rise":
+            client.get_account.return_value.cash = "100"
+        return SimpleNamespace(option_contracts=[
+            SimpleNamespace(symbol=sym, tradable=True, underlying_symbol="SPY", expiration_date=expiry,
+                            type=kind, strike_price=k) for sym, k in zip(symbols, strikes)])
+    client.get_option_contracts.side_effect = resolve
+    signal_mode = "ai_provider" if mode in ("ai_provider", "stale") else "baseline_rule"
+    result = run(config(signal_mode=signal_mode, maximum_allowed_loss=Decimal(500)))
+    if mode in ("stale", "budget_rise"):
+        assert result.reason == ("option_quote_invalid" if mode == "stale" else "option_spread_debit_below_minimum")
+        client.submit_order.assert_not_called()
+        return
     assert result.status == "SUBMITTED", result
+    discovery_args = runtime.read_spy_directional_candidate_quotes.call_args.kwargs
+    assert discovery_args["minimum_strike"] == Decimal(strikes[0]) - 20
+    assert discovery_args["maximum_strike"] == Decimal(strikes[0]) + 20
     assert result.worst_case_principal == ("60.00" if small else "480.00")
     assert result.receipt_fingerprint
     order = client.submit_order.call_args.kwargs["order_data"]
@@ -1662,3 +1691,61 @@ def test_option_stop_below_cap_keeps_scalp_cooldown(beta, seconds_ago, expected)
     client.get_orders.side_effect = lambda *, filter: [stop] if filter.status == "all" else []
     assert run(config()).reason == expected
     assert cycle.called == (expected == "agent_declined_trade")
+
+
+@pytest.mark.parametrize("kind,direction", [("call", 1), ("put", -1)])
+@pytest.mark.parametrize("swing,budget,expected", [
+    (False, "80", "0.30"), (True, "80", "0.30"), (True, "18", "0.15"),
+])
+def test_spread_selection_prefers_near_money_and_enforces_debit_floor(kind, direction, swing, budget, expected):
+    from lockean_lite.beta_session import select_vertical, size_vertical
+    from lockean_lite.option_quote_snapshot import OptionQuoteSnapshot
+    expiry = date(2024, 1, 5)
+    # The cheapest vertical is far from spot. A second closer eligible pair is still cheaper than ATM.
+    strikes = [500, 500+direction, 500+2*direction, 500+10*direction, 500+11*direction,
+               500+12*direction]
+    prices = [("1.09", "1.10"), (".80", ".81"), (".66", ".67"),
+              (".49", ".50"), (".43", ".44"), (".40", ".41")]
+    quotes = [OptionQuoteSnapshot(str(k), "SPY", kind, Decimal(k), expiry, Decimal(bid), Decimal(ask), NOW, "alpaca")
+              for k, (bid, ask) in zip(strikes, prices)]
+    budget = Decimal(budget)
+    if budget >= 20:
+        assert select_vertical(quotes[3:], kind, expiry, Decimal(500), budget, swing=swing) is None
+    candidate = select_vertical(quotes, kind, expiry, Decimal(500), budget, swing=swing)
+    assert candidate.net_debit == Decimal(expected)
+    assert candidate.legs[0].strike == (500 if expected == "0.30" else 500+direction)
+    sized = size_vertical(candidate, budget, 25, swing=swing)
+    assert sized.contracts * sized.net_debit * 100 <= budget
+    assert sized.contracts >= 1
+
+
+@pytest.mark.parametrize("swing,budget,width,debit,expected", [
+    (False, "50", 1, ".19", False),
+    (False, "50", 1, ".20", True),
+    (True, "50", 1, ".15", False),
+    (True, "18", 1, ".15", True),
+    (True, "18", 1, ".10", True),
+    (True, "18", 1, ".09", False),
+    (True, "18", 2, ".15", False),
+])
+def test_authority_independently_enforces_debit_floor(swing, budget, width, debit, expected):
+    from lockean_lite.evidence_validation import ValidatedMarketEvidence
+    from lockean_lite.lockean_authority import LockeanAuthority
+    from lockean_lite.option_leg import OptionLeg
+    from lockean_lite.paper_account_snapshot import PaperAccountSnapshot
+    from lockean_lite.proposal_fingerprint import fingerprint_trade_proposal
+    from lockean_lite.trade_proposal import TradeProposal
+
+    expiry = date(2024, 1, 5)
+    proposal = TradeProposal("test", "SPY", "bear_put_spread", 1, (
+        OptionLeg("put", Decimal(470+width), expiry, "buy"),
+        OptionLeg("put", Decimal(470), expiry, "sell"),
+    ), Decimal(debit))
+    account = PaperAccountSnapshot("ACTIVE", "USD", False, Decimal(50), 3, 3)
+    evidence = ValidatedMarketEvidence(fingerprint_trade_proposal(proposal), "spy", "vix", NOW, "alpaca", "cboe")
+    decision = LockeanAuthority(Decimal(budget), b"key", beta_contract_cap=25, beta_pdt_swing=swing).evaluate(
+        proposal, account, evidence,
+    )
+    assert bool(decision.authorization_receipt) is expected
+    if not expected:
+        assert decision.reason == "option_spread_debit_below_minimum"

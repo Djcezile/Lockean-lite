@@ -103,6 +103,8 @@ class SessionCycleClients:
     shares_only: bool = False
     observe_quotes: Callable | None = None
     allow_empty_chain: bool = False
+    beta_pdt_swing: bool = False
+    observe_spy_price: Callable | None = None
 
 
 def _get_default_vix_source():
@@ -320,6 +322,9 @@ def run_production_autonomous_cycle(
         spy_evidence.bars[-1].close
     )
 
+    if session_clients is not None and session_clients.observe_spy_price is not None:
+        latest_spy_close = session_clients.observe_spy_price(latest_spy_close, intraday_context or {})
+
     minimum_strike = (
         latest_spy_close
         - strike_window
@@ -423,7 +428,8 @@ def run_production_autonomous_cycle(
 
     beta_cap = session_clients.beta_cap if session_clients is not None else None
     authority = LockeanAuthority(
-        **({"beta_contract_cap": beta_cap} if beta_cap is not None else {}),
+        **({"beta_contract_cap": beta_cap, "beta_pdt_swing": session_clients.beta_pdt_swing}
+           if beta_cap is not None else {}),
         maximum_allowed_loss=(
             maximum_allowed_loss
         ),
