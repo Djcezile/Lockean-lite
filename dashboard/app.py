@@ -293,6 +293,7 @@ PLAIN_DECISIONS = {
     "ai_request_failed": "The AI service could not complete this request.",
     "provider_timeout": "A provider took too long to respond.",
     "market_closed": "The market is closed.",
+    "stop_loss_exit_pending": "New entries pause while a stop-loss order is open.",
     "pdt_day_trade_limit_reached": "Lockean’s day-trade budget is exhausted. A same-day close can remain open overnight.",
     "pdt_history_unavailable": "Alpaca order history did not establish the remaining day-trade budget.",
     "small_account_spread_width": "Swing mode requires a $1–$2 wide spread.",
@@ -560,6 +561,10 @@ def render_execution_profile(config, snapshot):
             else:
                 st.write("Active Intraday Scalp ($25k+)")
                 st.caption("Day trades remaining: no Lockean limit.")
+            if hasattr(profile, "max_daily_stop_losses"):
+                count = st.session_state.get("paper_daily_stop_losses")
+                used = "Unknown" if count is None else str(count)
+                st.caption(f"Stop-Losses Used Today: {used} / {profile.max_daily_stop_losses}")
             st.caption(f"Options +{profile.option_take:g}% / −{profile.option_stop:g}% · Cooldown {profile.cooldown_seconds // 60}m")
 
 
@@ -760,13 +765,14 @@ def reset_cycle_scheduling() -> None:
 
 def clear_paper_session() -> None:
     reset_cycle_scheduling()
-    for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_day_trade_status", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "live_decisions", "backtest_result"):
+    for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_day_trade_status", "paper_daily_stop_losses", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "live_decisions", "backtest_result"):
         st.session_state.pop(name, None)
 
 
 def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
     st.session_state.pop("paper_telemetry", None)
     st.session_state.pop("paper_day_trade_status", None)
+    st.session_state.pop("paper_daily_stop_losses", None)
     st.session_state.paper_connection = "checking"
     try:
         with paper_client(config) as client:
@@ -789,6 +795,11 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
                 instant = datetime.now(NEW_YORK)
             instant = instant.astimezone(NEW_YORK)
             record_equity(client, snapshot, instant)
+            try:
+                st.session_state.paper_daily_stop_losses = beta_session.read_daily_stop_loss_status(client, instant).used
+            except Exception:
+                # Keep the counter unknown if broker history is incomplete.
+                pass
             try:
                 if beta_session.execution_profile(config, snapshot.equity).pdt_limited:
                     st.session_state.paper_day_trade_status = beta_session.read_day_trade_status(client, account, instant)
@@ -813,6 +824,11 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
 def execution_style_changed() -> None:
     reset_cycle_scheduling()
     st.session_state.execution_style_changed = True
+
+
+def set_daily_stop_limit(widget_key):
+    st.session_state.daily_stop_limit_override = st.session_state[widget_key]
+    reset_cycle_scheduling()
 
 
 def sidebar_controls() -> BetaSessionConfig:
@@ -861,6 +877,23 @@ def sidebar_controls() -> BetaSessionConfig:
         )
         risk_panel = nullcontext() if advanced_mode() else st.expander("Customize Risk & Strategy Parameters")
         with risk_panel:
+            telemetry = st.session_state.get("paper_telemetry")
+            default_stops = 1
+            if telemetry and hasattr(beta_session, "execution_profile"):
+                defaults = BetaSessionConfig()
+                if hasattr(defaults, "max_daily_stop_losses"):
+                    profile = beta_session.execution_profile(replace(defaults, execution_style=style), telemetry[0].equity)
+                    default_stops = profile.max_daily_stop_losses
+            override = st.session_state.get("daily_stop_limit_override")
+            stop_key = f"daily_stop_limit_{default_stops}"
+            desired = default_stops if override is None else override
+            if st.session_state.get(stop_key) != desired:
+                st.session_state[stop_key] = desired
+            st.slider(
+                "Max Stop-Losses Per Day", 1, 5,
+                key=stop_key, on_change=set_daily_stop_limit, args=(stop_key,),
+                help="Counts confirmed stop exits. Daily Loss Halt still applies independently.",
+            )
             option_take = st.slider("Option Take-Profit (%)", 1, 100, 35, on_change=reset_cycle_scheduling)
             option_stop = st.slider("Option Stop-Loss (%)", 1, 100, 25, on_change=reset_cycle_scheduling)
             spread_cap = getattr(beta_session, "MAX_BETA_CONTRACTS", 5)
@@ -891,6 +924,8 @@ def sidebar_controls() -> BetaSessionConfig:
                              option_stop_loss_pct=Decimal(option_stop))
         if hasattr(config, "execution_style"):
             config = replace(config, execution_style=style)
+        if hasattr(config, "max_daily_stop_losses"):
+            config = replace(config, max_daily_stop_losses=override)
         if hasattr(config, "take_profit_pct") and hasattr(config, "trailing_stop_pct"):
             config = replace(
                 config, take_profit_pct=Decimal(str(take_profit)), trailing_stop_pct=Decimal(str(trailing_stop)),
@@ -1226,8 +1261,6 @@ def auto_session_breaker(
     if report is not None:
         if report.status == "SUBMISSION_UNCONFIRMED":
             return "Submission unconfirmed. Review paper orders before continuing."
-        if report.status == "RISK_STOP_EXIT":
-            return "Paper risk-stop order submitted. Check broker orders for fills."
         alerts = {
             "beta_share_stop_entry_halt": "Session entry halted after a paper share stop.",
             "session_stop_loss_limit_reached": "Session entry halted after confirmed stop-loss.",
@@ -1343,7 +1376,7 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
             apply_breaker(session, report, reason)
             if not session.exit_only or "active_auto_session" not in st.session_state:
                 st.rerun()
-        if report.status in {"TRAILING_PROFIT_EXIT", "TAKE_PROFIT_EXIT", "STALE_EXIT_CANCELED"}:
+        if report.status in {"TRAILING_PROFIT_EXIT", "TAKE_PROFIT_EXIT", "RISK_STOP_EXIT", "STALE_EXIT_CANCELED"}:
             st.success(f"{report.status} · {report.message}" if advanced_mode() else plain_report(report))
     if report is None or report.status == "HOLD":
         refresh_paper_connection(config, clock=clock)
@@ -1436,7 +1469,7 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"instrument_mode", "execution_style", "option_take_profit_pct", "option_stop_loss_pct", "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"instrument_mode", "execution_style", "max_daily_stop_losses", "option_take_profit_pct", "option_stop_loss_pct", "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -1786,6 +1819,12 @@ if not st.session_state.get("execution_style_v1"):
         st.warning("Scheduled actions paused after upgrade. Review Execution Style before restarting.")
     reset_cycle_scheduling()
     st.session_state.execution_style_v1 = True
+
+if not st.session_state.get("daily_stop_budget_v1"):
+    if st.session_state.get("active_auto_session") or st.session_state.get("queued_paper_cycle"):
+        st.warning("Scheduled actions paused after upgrade. Review Max Stop-Losses Per Day before restarting.")
+    reset_cycle_scheduling()
+    st.session_state.daily_stop_budget_v1 = True
 
 if on_welcome():
     reset_cycle_scheduling()

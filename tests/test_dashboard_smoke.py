@@ -241,23 +241,24 @@ def test_slate_navy_palette():
     assert theme["primaryColor"] == "#3B82F6" and theme["textColor"] == "#F1F5F9"
 
 
-def test_upgrade_does_not_inherit_pre_options_auto_consent(monkeypatch):
+@pytest.mark.parametrize("marker,control", [
+    ("options_workspace_v1", "Instrument Mode"),
+    ("daily_stop_budget_v1", "Max Stop-Losses Per Day"),
+])
+def test_upgrade_does_not_inherit_auto_consent(monkeypatch, marker, control):
     run_cycle = Mock(side_effect=AssertionError("Old session cannot start a new cycle"))
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", run_cycle)
     factory = Mock(side_effect=AssertionError("No broker call during migration"))
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
     app = demo()
-    for marker in ("share_pyramid_v1", "daily_loss_slider_v2", "share_profit_controls_v1",
-                   "adaptive_strategy_selector_v1"):
-        assert app.session_state[marker]
-    if "options_workspace_v1" in app.session_state:
-        del app.session_state["options_workspace_v1"]
+    assert app.session_state["adaptive_strategy_selector_v1"]
+    del app.session_state[marker]
     app.session_state["active_auto_session"] = SimpleNamespace(cycles_completed=1, max_cycles=25)
     app.session_state["queued_paper_cycle"] = datetime(2024, 1, 3, 15, tzinfo=timezone.utc)
     app.session_state["paper_connection"] = "verified"
     app.run()
     assert not app.exception
-    assert any("Review Instrument Mode" in row.value for row in app.warning)
+    assert any(f"Review {control}" in row.value for row in app.warning)
     assert "active_auto_session" not in app.session_state
     assert "queued_paper_cycle" not in app.session_state
     assert not widget(app.button, "Start Auto-Session").disabled
@@ -286,7 +287,9 @@ def test_execution_style_and_pdt_counter_in_paper_workspace(monkeypatch):
     client.get_account.return_value = SimpleNamespace(id="paper", status="ACTIVE", equity="200", last_equity="200")
     client.get_clock.return_value = SimpleNamespace(is_open=True, timestamp=now, next_close=now + timedelta(hours=6))
     client.get_all_positions.return_value = []
-    client.get_orders.return_value = []
+    fill = SimpleNamespace(id="stop", filled_qty="3", filled_at=now, status="filled", symbol="SPY", side="sell",
+                           client_order_id="lockean-sl-call-test")
+    client.get_orders.side_effect = lambda *, filter: [fill] if filter.status == "all" else []
     client.get_calendar.return_value = [
         SimpleNamespace(date=now.date() - timedelta(days=offset)) for offset in (7, 6, 5, 1, 0)
     ]
@@ -298,6 +301,8 @@ def test_execution_style_and_pdt_counter_in_paper_workspace(monkeypatch):
     app.run()
     widget(app.button, "Verify & Launch Workspace").click().run()
     assert any("Day trades remaining: 3 of 3" in row.value for row in app.caption)
+    assert widget(app.slider, "Max Stop-Losses Per Day").value == 1
+    assert any("Stop-Losses Used Today: 1 / 1" in row.value for row in app.caption)
     cap = widget(app.slider, "Position Cap")
     assert (cap.value, cap.max) == (10, 25)
     widget(app.selectbox, "Execution Style").select("active_scalp").run()
@@ -308,3 +313,9 @@ def test_execution_style_and_pdt_counter_in_paper_workspace(monkeypatch):
     assert not app.exception
     assert any("Active Intraday Scalp ($25k+)" in row.value for row in app.markdown)
     assert any("Day trades remaining: no Lockean limit." in row.value for row in app.caption)
+    slider = widget(app.slider, "Max Stop-Losses Per Day")
+    assert (slider.value, slider.min, slider.max) == (3, 1, 5)
+    assert any("Stop-Losses Used Today: 1 / 3" in row.value for row in app.caption)
+    slider.set_value(4).run()
+    assert not app.exception
+    assert any("Stop-Losses Used Today: 1 / 4" in row.value for row in app.caption)

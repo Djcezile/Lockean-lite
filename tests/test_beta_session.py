@@ -167,13 +167,13 @@ def test_confirmed_stop_loss_halts_beta_before_inference(beta):
 
     module, _, cycle, client = beta
     client.get_orders.return_value = [SimpleNamespace(
-        id="filled-stop",
+        status="filled", id="filled-stop",
         client_order_id="lockean-sl-call-test",
         filled_qty="1",
         filled_at=NOW - timedelta(minutes=10),
     )]
 
-    report = run(config())
+    report = run(config(max_daily_stop_losses=1))
 
     assert (report.status, report.reason) == ("HOLD", "session_stop_loss_limit_reached")
     assert report.message == "Session entry halted after confirmed stop-loss"
@@ -188,9 +188,9 @@ def test_confirmed_stop_loss_halts_beta_before_inference(beta):
 def test_stop_loss_fill_seen_during_cycle_blocks_the_final_entry_check(beta):
     _, _, cycle, client = beta
     client.get_orders.side_effect = [
-        [], [], [], [],
+        [], [], [], [], [], [],
         [SimpleNamespace(
-            id="filled-stop", client_order_id="lockean-sl-put-test",
+            status="filled", id="filled-stop", client_order_id="lockean-sl-put-test",
             filled_qty="1", filled_at=NOW - timedelta(seconds=1),
         )],
     ]
@@ -201,18 +201,18 @@ def test_stop_loss_fill_seen_during_cycle_blocks_the_final_entry_check(beta):
         return SimpleNamespace(status="REJECTED", reason=gate.reason)
 
     cycle.side_effect = fake_cycle
-    report = run(config())
+    report = run(config(max_daily_stop_losses=1))
 
     assert (report.status, report.reason) == ("HOLD", "session_stop_loss_limit_reached")
     assert report.message == "Session entry halted after confirmed stop-loss"
-    assert client.get_orders.call_count == 5
+    assert client.get_orders.call_count == 7
     client.submit_order.assert_not_called()
 
 
 def test_unfilled_stop_order_does_not_halt_beta(beta):
     _, _, cycle, client = beta
     client.get_orders.side_effect = lambda *, filter: [] if filter.status == "open" else [SimpleNamespace(
-        id="cancelled-stop", client_order_id="lockean-sl-call-test", filled_qty="0",
+        id="cancelled-stop", status="canceled", client_order_id="lockean-sl-call-test", filled_qty="0",
         filled_at=None,
     )]
 
@@ -226,13 +226,15 @@ def test_unavailable_stop_loss_history_holds_beta(beta):
     assert run(config()).reason == "provider_timeout"
     cycle.assert_not_called()
 
-def test_session_stop_loss_halt_flag_blocks_beta(beta, monkeypatch):
-    module, _, cycle, _ = beta
-    monkeypatch.setattr(module, "read_session_loss_loop_state", Mock(
-        return_value=SimpleNamespace(halt_all_entries=True, confirmed_stop_loss_fills=0)
-    ))
-    assert run(config()).reason == "session_stop_loss_limit_reached"
+def test_pending_option_stop_blocks_entries_without_spending_a_strike(beta):
+    module, _, cycle, trading = beta
+    pending = SimpleNamespace(id="pending", client_order_id="lockean-sl-call-test", status="new",
+                              filled_qty="0", submitted_at=NOW-timedelta(days=1))
+    trading.get_orders.side_effect = lambda *, filter: [pending] if filter.status == "open" else []
+    assert module.read_daily_stop_loss_status(trading, NOW).used == 0
+    assert run(config()).reason == "stop_loss_exit_pending"
     cycle.assert_not_called()
+
 
 @pytest.mark.parametrize("rising", [True, False])
 def test_baseline_paper_cycle_runs_without_openai(beta, monkeypatch, rising):
@@ -282,9 +284,9 @@ def test_baseline_paper_cycle_runs_without_openai(beta, monkeypatch, rising):
 def test_baseline_mode_preserves_stop_loss_halt(beta):
     module, _, cycle, client = beta
     client.get_orders.return_value = [SimpleNamespace(
-        id="stop", client_order_id="lockean-sl-call-confirmed", filled_qty="1", filled_at=NOW,
+        id="stop", status="filled", client_order_id="lockean-sl-call-confirmed", filled_qty="1", filled_at=NOW,
     )]
-    report = run(BetaSessionConfig(alpaca_key="paper", alpaca_secret="secret", signal_mode="baseline_rule"))
+    report = run(BetaSessionConfig(alpaca_key="paper", alpaca_secret="secret", signal_mode="baseline_rule", max_daily_stop_losses=1))
     assert (report.status, report.reason) == ("HOLD", "session_stop_loss_limit_reached")
     cycle.assert_not_called()
     module.create_openai_recommendation_model.assert_not_called()
@@ -871,10 +873,11 @@ def test_share_stop_order_halts_new_entries_across_beta_cycles(beta, status, fil
     _, _, cycle, trading = beta
     trading.get_orders.side_effect = lambda *, filter: [] if filter.status == "open" else [SimpleNamespace(
         id="share-stop", status=status, symbol="SH", side="sell",
-        client_order_id=PAPER_SHARE_STOP_PREFIX + "test", filled_qty=filled,
+        client_order_id=PAPER_SHARE_STOP_PREFIX + "test", filled_qty=filled, filled_at=NOW,
     )]
-    report = run(config())
-    assert report.reason == ("beta_share_stop_entry_halt" if blocked else "agent_declined_trade")
+    report = run(config(max_daily_stop_losses=1))
+    expected = ("stop_loss_exit_pending" if status == "new" else "session_stop_loss_limit_reached")
+    assert report.reason == (expected if blocked else "agent_declined_trade")
     assert cycle.called is not blocked
     trading.submit_order.assert_not_called()
 
@@ -1610,3 +1613,52 @@ def test_stale_exit_waits_for_cancel_then_reprices(beta, eod):
     assert report.receipt_fingerprint
     assert client.submit_order.call_args.kwargs["order_data"].limit_price == -.06
     cycle.assert_not_called()
+
+
+@pytest.mark.parametrize("equity,override,count,day_pl,expected", [
+    ("15000", None, 1, "0", "session_stop_loss_limit_reached"),
+    ("25000", None, 1, "0", "agent_declined_trade"),
+    ("25000", None, 3, "0", "session_stop_loss_limit_reached"),
+    ("25000", 2, 2, "0", "session_stop_loss_limit_reached"),
+    ("25000", None, 1, "-3000", "daily_loss_limit_reached"),
+])
+def test_stop_budget_counts_confirmed_orders_not_contracts(beta, equity, override, count, day_pl, expected):
+    module, _, cycle, client = beta
+    client.get_account.return_value.equity = equity
+    orders = [SimpleNamespace(id=f"stop-{i}", status="filled", client_order_id=f"lockean-sl-call-{i}",
+                              filled_qty="3", filled_at=NOW-timedelta(minutes=15+i))
+              for i in range(count)]
+    client.get_orders.side_effect = lambda *, filter: [*orders, orders[0]] if filter.status == "all" else []
+    module.read_live_paper_portfolio_snapshot.return_value.day_pl = Decimal(day_pl)
+    assert run(config(max_daily_stop_losses=override, daily_loss_halt=Decimal("3000"))).reason == expected
+    assert cycle.called == (expected == "agent_declined_trade")
+
+
+def test_stop_counter_ignores_previous_session_and_counts_canceled_partial(beta):
+    module, _, _, client = beta
+    client.get_orders.return_value = [
+        SimpleNamespace(id="old", status="filled", client_order_id="lockean-sl-put-old",
+                        filled_qty="5", filled_at=NOW-timedelta(days=1)),
+        SimpleNamespace(id="partial", status="canceled", client_order_id="lockean-sl-call-partial",
+                        filled_qty="2", submitted_at=NOW-timedelta(minutes=6), updated_at=NOW-timedelta(minutes=4)),
+        SimpleNamespace(id="unfilled", status="canceled", client_order_id="lockean-sl-put-canceled",
+                        filled_qty="0"),
+    ]
+    status = module.read_daily_stop_loss_status(client, NOW)
+    assert (status.used, status.pending) == (1, False)
+
+
+def test_invalid_daily_stop_limit_rejected_before_broker_access(beta):
+    _, factory, _, _ = beta
+    assert run(config(max_daily_stop_losses=6)).reason == "invalid_max_daily_stop_losses"
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("seconds_ago,expected", [(179, "post_exit_cooldown"), (180, "agent_declined_trade")])
+def test_option_stop_below_cap_keeps_scalp_cooldown(beta, seconds_ago, expected):
+    _, _, cycle, client = beta
+    stop = SimpleNamespace(id="stop", status="filled", client_order_id="lockean-sl-call-test",
+                           filled_qty="1", filled_at=NOW-timedelta(seconds=seconds_ago))
+    client.get_orders.side_effect = lambda *, filter: [stop] if filter.status == "all" else []
+    assert run(config()).reason == expected
+    assert cycle.called == (expected == "agent_declined_trade")

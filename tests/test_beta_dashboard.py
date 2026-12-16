@@ -281,7 +281,6 @@ def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
 
 @pytest.mark.parametrize(("reason", "status", "message", "count"), [
     ("market_closed", "HOLD", "market is closed", 1),
-    ("paper_share_close_submitted", "RISK_STOP_EXIT", "risk-stop order submitted", 1),
     ("beta_share_stop_entry_halt", "HOLD", "after a paper share stop", 1),
     ("daily_loss_limit_reached", "HOLD", "Daily loss halt", 1),
     ("session_stop_loss_limit_reached", "HOLD", "confirmed stop-loss", 1),
@@ -571,7 +570,7 @@ def test_zero_key_audit_center_shows_historical_paper_ledger():
     assert "DAY15_RISK_ONLY" in ledger["Session"].tolist()
 
 
-@pytest.mark.parametrize("reason", ["daily_loss_limit_reached", "option_stop_loss_submitted", "cap"])
+@pytest.mark.parametrize("reason", ["daily_loss_limit_reached", "session_stop_loss_limit_reached", "cap"])
 def test_breaker_preserves_exit_only_ticks_for_remaining_positions(monkeypatch, paper_telemetry_broker, reason):
     client = paper_telemetry_broker
     clock = client.get_clock.return_value
@@ -579,8 +578,7 @@ def test_breaker_preserves_exit_only_ticks_for_remaining_positions(monkeypatch, 
         SimpleNamespace(symbol="SPY240105P00475000", qty=2, asset_class="us_option"),
         SimpleNamespace(symbol="SPY240105P00470000", qty=-2, asset_class="us_option"),
     ]
-    status = "RISK_STOP_EXIT" if reason == "option_stop_loss_submitted" else "HOLD"
-    cycle = Mock(side_effect=[BetaCycleReport(status, reason, "entry halted"),
+    cycle = Mock(side_effect=[BetaCycleReport("HOLD", reason, "entry halted"),
                               BetaCycleReport("EOD_FLATTENED", "option_eod_submitted", "verify fills")])
     poll = Mock(return_value=None)
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
@@ -603,3 +601,23 @@ def test_breaker_preserves_exit_only_ticks_for_remaining_positions(monkeypatch, 
     assert cycle.call_count == 2
     assert cycle.call_args.kwargs == {"eod_only": True}
     assert app.session_state["active_auto_session"].exit_only
+
+
+def test_auto_session_keeps_running_after_stop_submission(monkeypatch, paper_telemetry_broker):
+    cycle = Mock(side_effect=[
+        BetaCycleReport("RISK_STOP_EXIT", "option_stop_loss_submitted", "Waiting for a fill."),
+        BetaCycleReport("HOLD", "agent_declined_trade", "No entry."),
+    ])
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", Mock(return_value=None))
+    app = open_demo()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.button, "Start Auto-Session").click().run()
+    assert not app.exception
+    assert not app.session_state["active_auto_session"].exit_only
+    paper_telemetry_broker.get_clock.return_value.timestamp += timedelta(minutes=6)
+    app.run()
+    assert not app.exception
+    assert cycle.call_count == 2
+    assert not app.session_state["active_auto_session"].exit_only

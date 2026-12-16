@@ -53,11 +53,11 @@ from lockean_lite.production_runtime import (
     run_live_production_autonomous_cycle,
 )
 from lockean_lite.risk_calculation import calculate_bull_call_spread_maximum_loss
-from lockean_lite.session_loss_loop_policy import read_session_loss_loop_state
+from lockean_lite.session_loss_loop_policy import _tagged_stop_direction
 from lockean_lite.trade_proposal import (
     INVERSE_ETF_ADD_STRATEGY, INVERSE_ETF_STRATEGY, INVERSE_ETF_SYMBOL, PAPER_SHARE_CLOSE,
     PAPER_SHARE_RISK_STOP, SH_ADD_ORDER_PREFIX, SH_INITIAL_ORDER_PREFIX,
-    PAPER_SHARE_SYMBOLS, TradeProposal, SPY_SHARE_ENTRY,
+    PAPER_SHARE_SYMBOLS, PAPER_SHARE_STOP_PREFIX, TradeProposal, SPY_SHARE_ENTRY,
 )
 from lockean_lite.vix_history_source import ResilientVixHistorySource, fetch_official_vix_history
 
@@ -130,6 +130,7 @@ _ACCOUNT_LOCKS = tuple(Lock() for _ in range(64))
 
 _HOLD_MESSAGES = {
     "portfolio_spread_limit_reached": "The account has reached its open or pending position cap.",
+    "stop_loss_exit_pending": "New entries pause while a stop-loss exit is open.",
     STOP_LOSS_HALT_REASON: "Session entry halted after confirmed stop-loss",
     "beta_share_stop_entry_halt": "Session entry halted after a paper share stop. Check broker orders for fills.",
     "daily_loss_limit_reached": "The account has reached its daily loss halt.",
@@ -188,6 +189,7 @@ class BetaSessionConfig:
     option_take_profit_pct: Decimal = Decimal("35")
     option_stop_loss_pct: Decimal = Decimal("25")
     execution_style: str = "auto"
+    max_daily_stop_losses: int | None = None
 
 
 PDT_EQUITY_THRESHOLD = Decimal("25000")
@@ -209,6 +211,7 @@ class ExecutionProfile:
     share_ratchet: Decimal
     share_trail: Decimal
     cooldown_seconds: int
+    max_daily_stop_losses: int
 
 
 def execution_profile(config, equity: Decimal) -> ExecutionProfile:
@@ -216,10 +219,21 @@ def execution_profile(config, equity: Decimal) -> ExecutionProfile:
         raise ValueError("invalid_execution_profile")
     if equity >= PDT_EQUITY_THRESHOLD and config.execution_style != "pdt_swing":
         return ExecutionProfile(False, Decimal(18), Decimal(15), Decimal(".0050"), Decimal(".0045"),
-                                Decimal(".0025"), Decimal(".0015"), 180)
+                                Decimal(".0025"), Decimal(".0015"), 180,
+                                _stop_loss_limit(config, default=3))
     take, trail = _share_profit_levels(config)
     return ExecutionProfile(True, Decimal(config.option_take_profit_pct), Decimal(config.option_stop_loss_pct),
-                            take, None, Decimal(".005"), trail, max(900, config.post_exit_cooldown_seconds))
+                            take, None, Decimal(".005"), trail, max(900, config.post_exit_cooldown_seconds),
+                            _stop_loss_limit(config, default=1))
+
+
+def _stop_loss_limit(config, *, default):
+    value = config.max_daily_stop_losses
+    if value is None:
+        return default
+    if type(value) is not int or not 1 <= value <= 5:
+        raise ValueError("invalid_max_daily_stop_losses")
+    return value
 
 
 def _read_execution_profile(config, account):
@@ -473,14 +487,70 @@ def _market_entry_check(
     return PortfolioEntryDecision(True, "market_open"), now
 
 
-def _session_stop_loss_reason(trading_client, now: datetime) -> str | None:
-    state = read_session_loss_loop_state(
-        trading_client=trading_client, now=now, maximum_stop_loss_fills=1, include_beta_share_stops=True,
-    )
-    if state.halt_all_entries or state.confirmed_stop_loss_fills > 0:
-        if getattr(state, "reason", None) == "beta_share_stop_entry_halt":
-            return "beta_share_stop_entry_halt"
+@dataclass(frozen=True)
+class DailyStopLossStatus:
+    used: int
+    pending: bool
+
+
+def _is_tagged_stop(order) -> bool:
+    tag = str(getattr(order, "client_order_id", "") or "")
+    return tag.startswith(PAPER_SHARE_STOP_PREFIX) or _tagged_stop_direction(tag) is not None
+
+
+def read_daily_stop_loss_status(trading_client, now: datetime) -> DailyStopLossStatus:
+    """Count distinct tagged stop orders with a confirmed fill this session."""
+    if now.utcoffset() is None:
+        raise ValueError("invalid_stop_loss_clock")
+    start = now.astimezone(NEW_YORK).replace(hour=0, minute=0, second=0, microsecond=0)
+    terminal = {"filled", "canceled", "expired", "rejected", "replaced"}
+    # Read open orders first so a stop filling during the reads is observed
+    # as either pending or confirmed. Pending stops need no date filter.
+    open_orders = _open_orders(trading_client)
+    if len(open_orders) >= 500:
+        raise ValueError("stop_loss_order_snapshot_incomplete")
+    pending = any(_is_tagged_stop(order) and _broker_field(order, "status") not in terminal
+                  for order in open_orders)
+    orders = trading_client.get_orders(filter=GetOrdersRequest(
+        status=QueryOrderStatus.ALL, after=start, until=now, nested=True, limit=500,
+    ))
+    if len(orders) >= 500:
+        raise ValueError("stop_loss_order_snapshot_incomplete")
+    filled_ids = set()
+    for order in orders:
+        if not _is_tagged_stop(order):
+            continue
+        status = _broker_field(order, "status")
+        pending = pending or status not in terminal
+        qty = Decimal(str(getattr(order, "filled_qty", 0) or 0))
+        if not qty.is_finite() or qty < 0 or (status == "filled" and qty == 0):
+            raise ValueError("stop_loss_filled_quantity_invalid")
+        if qty == 0:
+            continue
+        if not getattr(order, "id", None):
+            raise ValueError("stop_loss_filled_order_id_missing")
+        at = getattr(order, "filled_at", None)
+        if at is None:
+            # Canceled/replaced partial orders may omit filled_at. When both
+            # broker timestamps are in this session the partial fill is too.
+            submitted = getattr(order, "submitted_at", None)
+            updated = getattr(order, "updated_at", None)
+            if all(isinstance(ts, datetime) and ts.utcoffset() is not None and start <= ts <= now
+                   for ts in (submitted, updated)):
+                at = updated
+        if not isinstance(at, datetime) or at.utcoffset() is None or at > now:
+            raise ValueError("stop_loss_fill_time_missing")
+        if at >= start:
+            filled_ids.add(str(order.id))
+    return DailyStopLossStatus(len(filled_ids), pending)
+
+
+def _session_stop_loss_reason(trading_client, now: datetime, profile: ExecutionProfile) -> str | None:
+    state = read_daily_stop_loss_status(trading_client, now)
+    if state.used >= profile.max_daily_stop_losses:
         return STOP_LOSS_HALT_REASON
+    if state.pending:
+        return "stop_loss_exit_pending"
     return None
 
 
@@ -993,7 +1063,7 @@ def _entry_cooldown_active(trading, now: datetime, cooldown_seconds: int) -> boo
         raise ValueError("share_exit_order_snapshot_incomplete")
     earliest = now - timedelta(seconds=cooldown_seconds)
     for order in orders:
-        option_exit = str(getattr(order, "client_order_id", "")).startswith(("lockean-tp-", "ll-beta-out-"))
+        option_exit = str(getattr(order, "client_order_id", "")).startswith(("lockean-tp-", "lockean-sl-", "ll-beta-out-"))
         if not option_exit and (
             getattr(order, "symbol", None) not in PAPER_SHARE_SYMBOLS
             or _broker_field(order, "side") != "sell"
@@ -1575,6 +1645,10 @@ def run_single_beta_cycle(
         return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $5,000 or less.")
     if config.instrument_mode not in ("options_with_sh", "options_only", "shares_only"):
         return _hold("invalid_instrument_mode")
+    try:
+        _stop_loss_limit(config, default=1)
+    except ValueError:
+        return _hold("invalid_max_daily_stop_losses", "Select a daily stop-loss limit from 1 to 5.")
     if config.execution_style not in EXECUTION_STYLES:
         return _hold("invalid_execution_profile")
     try:
@@ -1627,7 +1701,7 @@ def run_single_beta_cycle(
                     return exit_report
             if not market.allowed:
                 return _hold(market.reason)
-            stop_reason = _session_stop_loss_reason(trading, clock_time)
+            stop_reason = _session_stop_loss_reason(trading, clock_time, profile)
             if stop_reason:
                 return _hold(stop_reason)
             cancellation = _cancel_paper_entries(
@@ -1688,15 +1762,15 @@ def run_single_beta_cycle(
                     return market
                 if latest_time.date() != today:
                     return PortfolioEntryDecision(False, "completed_session_mismatch")
-                stop_reason = _session_stop_loss_reason(trading, latest_time)
+                current = _read_execution_profile(config, trading.get_account())
+                if current.pdt_limited != profile.pdt_limited:
+                    return PortfolioEntryDecision(False, "execution_profile_changed")
+                stop_reason = _session_stop_loss_reason(trading, latest_time, current)
                 if stop_reason:
                     return PortfolioEntryDecision(False, stop_reason)
                 pdt = _pdt_gate(trading, config, latest_time)
                 if not pdt.allowed:
                     return pdt
-                current = _read_execution_profile(config, trading.get_account())
-                if current.pdt_limited != profile.pdt_limited:
-                    return PortfolioEntryDecision(False, "execution_profile_changed")
                 if _entry_cooldown_active(trading, latest_time, current.cooldown_seconds):
                     return PortfolioEntryDecision(False, "post_exit_cooldown")
                 return _market_entry_check(trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes)[0]
