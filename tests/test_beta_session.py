@@ -688,7 +688,7 @@ def test_stale_cleanup_preserves_fresh_partial_and_protective_orders(beta):
 
 
 @pytest.mark.parametrize("timeout", [False, True])
-def test_manual_cancel_only_requests_unfilled_entry_cancellation(beta, timeout):
+def test_manual_cancel_requests_share_entries_and_exits(beta, timeout):
     module, _, _, trading = beta
     trading.get_all_positions.return_value = [SimpleNamespace(symbol="SPY", side="short")]
     entry = dict(status="new", side="buy", type="limit", filled_qty="0", submitted_at=NOW)
@@ -702,31 +702,27 @@ def test_manual_cancel_only_requests_unfilled_entry_cancellation(beta, timeout):
         trading.cancel_order_by_id.side_effect = TimeoutError()
     report = module.cancel_beta_open_orders(config())
     assert report.status == ("SUBMISSION_UNCONFIRMED" if timeout else "OPEN_ORDERS_CANCELED")
-    trading.cancel_order_by_id.assert_called_once_with("entry")
+    ids = [call.args[0] for call in trading.cancel_order_by_id.call_args_list]
+    assert ids == (["cover"] if timeout else ["cover", "pending-sell", "possible-cover", "entry"])
     trading.submit_order.assert_not_called()
 
 
-@pytest.mark.parametrize("intent,filled_qty,should_cancel", [
-    ("sell_to_open", "0", True),
-    ("sell_to_close", "0", False),
-    ("sell_to_open", "1", False),
-])
-def test_manual_cancel_classifies_nested_spy_orders(beta, intent, filled_qty, should_cancel):
+def test_manual_cancel_includes_nested_spy_entry_and_exit_orders(beta):
     module, _, _, trading = beta
-    trading.get_orders.return_value = [SimpleNamespace(
-        id="spread", status="new", order_class="mleg", filled_qty="0",
-        legs=[
-            SimpleNamespace(symbol="SPY240105C00470000", position_intent="buy_to_open", filled_qty="0"),
-            SimpleNamespace(symbol="SPY240105C00480000", position_intent=intent, filled_qty=filled_qty),
-        ],
-    )]
-    report = module.cancel_beta_open_orders(config())
-    if should_cancel:
-        assert report.status == "OPEN_ORDERS_CANCELED"
-        trading.cancel_order_by_id.assert_called_once_with("spread")
-    else:
-        assert report.reason == "no_open_entry_orders"
-        trading.cancel_order_by_id.assert_not_called()
+    long, short = "SPY240105C00470000", "SPY240105C00480000"
+    def order(order_id, intents, status="new", other=short):
+        return SimpleNamespace(id=order_id, status=status, order_class="mleg", legs=[
+            SimpleNamespace(symbol=long, position_intent=intents[0]),
+            SimpleNamespace(symbol=other, position_intent=intents[1]),
+        ])
+    trading.get_orders.return_value = [
+        order("entry", ("buy_to_open", "sell_to_open")),
+        order("exit", ("sell_to_close", "buy_to_close"), status="partially_filled"),
+        order("mixed", ("sell_to_close", "buy_to_close"), other="AAPL240105C00480000"),
+        order("pending", ("sell_to_close", "buy_to_close"), status="pending_cancel"),
+    ]
+    assert module.cancel_beta_open_orders(config()).status == "OPEN_ORDERS_CANCELED"
+    assert [call.args for call in trading.cancel_order_by_id.call_args_list] == [("entry",), ("exit",)]
 
 
 @pytest.mark.parametrize("ask,cap,reason", [
@@ -756,9 +752,9 @@ def test_cancel_preserves_legacy_share_buy_if_open_orders_snapshot_is_full(beta)
     trading.get_orders.return_value = [
         *[SimpleNamespace(symbol="AAPL", side="buy") for _ in range(499)],
         SimpleNamespace(id="unknown-entry", symbol="SH", status="new", side="buy",
-                        type="limit", filled_qty="0"),
+                        type="limit", filled_qty="0", submitted_at=NOW),
     ]
-    assert module.cancel_beta_open_orders(config()).reason == "no_open_entry_orders"
+    assert module._cancel_paper_entries(trading, stale_before=NOW) is None
     trading.cancel_order_by_id.assert_not_called()
 
 
@@ -1554,3 +1550,63 @@ def test_pdt_queries_fill_window_and_groups_mleg_parent(beta):
     assert first.args[0] == "/account/activities/FILL"
     assert first.args[1]["after"].startswith(str(market_dates[0]))
     assert second.args[1]["page_token"] == "99"
+
+
+@pytest.mark.parametrize("eod", [False, True])
+def test_stale_exit_waits_for_cancel_then_reprices(beta, eod):
+    module, _, cycle, client = beta
+    configure_mock_share_positions(beta, [])
+    long, short = "SPY240105P00475000", "SPY240105P00470000"
+    positions = [SimpleNamespace(symbol=long, qty=Decimal(3)), SimpleNamespace(symbol=short, qty=Decimal(-3))]
+    module.read_live_paper_portfolio_snapshot.return_value.positions = positions
+    entry = SimpleNamespace(order_class="mleg", filled_qty="3", filled_avg_price="1.00",
+                            legs=[SimpleNamespace(symbol=long, position_intent="buy_to_open"),
+                                  SimpleNamespace(symbol=short, position_intent="sell_to_open")])
+    exit_order = SimpleNamespace(id="resting", order_class="mleg", type="limit", status="new", filled_qty="0",
+                                 submitted_at=NOW-timedelta(seconds=30), limit_price="-0.14",
+                                 legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close", filled_qty="0"),
+                                       SimpleNamespace(symbol=short, position_intent="buy_to_close", filled_qty="0")])
+    opened = [exit_order]
+    client.get_orders.side_effect = lambda *, filter: [entry] if filter.status == "closed" else opened
+    if eod:
+        client.get_clock.return_value.next_close = NOW + timedelta(minutes=4)
+    def tick():
+        if eod:
+            return run_single_beta_cycle(config(), eod_only=True)
+        return module.monitor_beta_share_exits(config(), {})
+
+    assert tick().reason == "spread_close_pending"
+    client.cancel_order_by_id.assert_not_called()
+    exit_order.submitted_at -= timedelta(seconds=1)
+    opened[:] = [SimpleNamespace(id="manual-stop", symbol=long, order_class="simple", type="stop_limit",
+                                 status="new", position_intent="sell_to_close", filled_qty="0",
+                                 submitted_at=exit_order.submitted_at)]
+    assert tick().reason == "spread_close_pending"
+    client.cancel_order_by_id.assert_not_called()
+    opened[:] = [exit_order]
+    exit_order.legs[0].filled_qty = "1"
+    assert tick().reason == "spread_close_pending"
+    client.cancel_order_by_id.assert_not_called()
+    exit_order.legs[0].filled_qty = "0"
+    client.get_order_by_id.return_value = SimpleNamespace(**(vars(exit_order) | {"filled_qty": "1"}))
+    assert tick().reason == "spread_close_pending"
+    client.cancel_order_by_id.assert_not_called()
+    client.get_order_by_id.return_value = exit_order
+    assert tick().status == "STALE_EXIT_CANCELED"
+    client.cancel_order_by_id.assert_called_once_with("resting")
+    client.submit_order.assert_not_called()
+    exit_order.status = "pending_cancel"
+    assert tick().reason == "spread_close_pending"
+    client.cancel_order_by_id.assert_called_once()
+
+    opened.clear()
+    client.get_clock.return_value.timestamp = fresh = NOW + timedelta(seconds=10)
+    module.OptionHistoricalDataClient.return_value.get_option_latest_quote.return_value = {
+        long: SimpleNamespace(symbol=long, bid_price="1.06", ask_price="1.08", timestamp=fresh),
+        short: SimpleNamespace(symbol=short, ask_price="1", bid_price=".99", timestamp=fresh),
+    }
+    report = tick()
+    assert report.status == ("EOD_FLATTENED" if eod else "RISK_STOP_EXIT")
+    assert report.receipt_fingerprint
+    assert client.submit_order.call_args.kwargs["order_data"].limit_price == -.06
+    cycle.assert_not_called()

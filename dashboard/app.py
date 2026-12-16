@@ -270,6 +270,7 @@ PLAIN_DECISIONS = {
     "pyramid_tranche_limit": "The session has already used its permitted add-on.",
     "pyramid_share_cap_exceeded": "The combined position would exceed the share limit.",
     "stale_order_canceled": "An entry order sat unfilled and was canceled.",
+    "paper_cancellation_requested": "Paper entry or exit cancellation requested.",
     "paper_entry_cancellation_requested": "Paper order cancellation requested. Check the broker’s order status.",
     "paper_order_submitted": "The paper broker accepted the order. A fill is still separate.",
     "paper_share_close_submitted": "The paper broker accepted an exit request. Check the order for a fill.",
@@ -317,6 +318,7 @@ def plain_report(report: BetaCycleReport) -> str:
         "EOD_FLATTENED": "The broker accepted a close request before the end of the session.",
         "MANUAL_FLATTENED": "The broker accepted your request to close the position.",
         "SIGNAL_FLIP_EXIT": "The broker accepted an exit before a later trade can enter in the other direction.",
+        "STALE_EXIT_CANCELED": "Alpaca accepted a stale option exit cancellation. The next tick reassesses the spread.",
         "STALE_ORDER_CANCELED": "An entry order sat unfilled. Check the broker for its cancellation status.",
     }
     return actions.get(report.status) or plain_decision(report.reason)
@@ -1341,7 +1343,7 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
             apply_breaker(session, report, reason)
             if not session.exit_only or "active_auto_session" not in st.session_state:
                 st.rerun()
-        if report.status in {"TRAILING_PROFIT_EXIT", "TAKE_PROFIT_EXIT"}:
+        if report.status in {"TRAILING_PROFIT_EXIT", "TAKE_PROFIT_EXIT", "STALE_EXIT_CANCELED"}:
             st.success(f"{report.status} · {report.message}" if advanced_mode() else plain_report(report))
     if report is None or report.status == "HOLD":
         refresh_paper_connection(config, clock=clock)
@@ -1465,7 +1467,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
 
     if cancel.button(
         "Cancel Open Orders",
-        help="Requests cancellation of unfilled SPY and SH paper entries. Exit orders are left in place.",
+        help="Stops Auto-Session and requests cancellation of open SPY, SH and SPY option entry and exit orders.",
         disabled=exit_locked,
     ) and not exit_locked:
         reset_cycle_scheduling()
@@ -1490,7 +1492,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         elif last.status == "SUBMITTED":
             st.success(f"EXECUTED · {text} Fill status is in Recent Broker Orders.")
         elif last.status in ("EOD_FLATTENED", "SIGNAL_FLIP_EXIT", "MANUAL_FLATTENED",
-                         "STALE_ORDER_CANCELED", "OPEN_ORDERS_CANCELED", "RISK_STOP_EXIT", "TAKE_PROFIT_EXIT", "TRAILING_PROFIT_EXIT"):
+                         "STALE_ORDER_CANCELED", "STALE_EXIT_CANCELED", "OPEN_ORDERS_CANCELED", "RISK_STOP_EXIT", "TAKE_PROFIT_EXIT", "TRAILING_PROFIT_EXIT"):
             st.success(f"{last.status} · {text}")
         elif last.status == "SUBMISSION_UNCONFIRMED":
             st.warning(f"SUBMISSION_UNCONFIRMED · {text}")

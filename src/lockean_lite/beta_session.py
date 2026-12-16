@@ -19,7 +19,7 @@ from alpaca.data.enums import DataFeed
 from alpaca.data.requests import OptionLatestQuoteRequest, StockBarsRequest, StockLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.enums import OrderSide, QueryOrderStatus
-from alpaca.trading.requests import GetCalendarRequest, GetOrdersRequest
+from alpaca.trading.requests import GetCalendarRequest, GetOrderByIdRequest, GetOrdersRequest
 from openai import APITimeoutError
 from requests import get as get_news_response
 from requests.exceptions import RequestException, Timeout
@@ -177,6 +177,7 @@ class BetaSessionConfig:
     allow_short: bool = True
     auto_flatten_eod: bool = True
     stale_entry_cancel_seconds: int = 180
+    stale_exit_cancel_seconds: int = 30
     share_position_cap: int = 250
     take_profit_pct: Decimal = Decimal("1.5")
     trailing_stop_pct: Decimal = Decimal("0.4")
@@ -732,8 +733,15 @@ def managed_spy_spreads(trading, snapshot):
                  and quantities.get(spread.short_symbol, 0) <= -spread.contracts)
 
 
+def _open_orders(trading):
+    return trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True))
+
+
 def _spread_clear(trading, spread):
-    orders = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True))
+    return _spread_clear_in_orders(_open_orders(trading), spread)
+
+
+def _spread_clear_in_orders(orders, spread):
     if len(orders) >= 500:
         return False
     for order in orders:
@@ -812,6 +820,32 @@ def _submit_vertical_close(trading, config, spread, credit, action, oldest):
     )
 
 
+def _stale_spread_exit(order, spread, stale_before):
+    submitted = getattr(order, "submitted_at", None)
+    if (
+        not getattr(order, "id", None)
+        or _broker_field(order, "status") not in {"new", "accepted", "pending_new"}
+        or _broker_field(order, "order_class") != "mleg"
+        or _broker_field(order, "type") != "limit"
+        or not isinstance(submitted, datetime)
+        or submitted.utcoffset() is None
+        or submitted >= stale_before
+    ):
+        return False
+    legs = getattr(order, "legs", None) or ()
+    intended = {
+        (spread.long_symbol, "sell_to_close"),
+        (spread.short_symbol, "buy_to_close"),
+    }
+    directions = {(getattr(leg, "symbol", None), _broker_field(leg, "position_intent")) for leg in legs}
+    if len(legs) != 2 or directions != intended:
+        return False
+    return all(
+        getattr(item, "filled_qty", None) is not None and Decimal(str(item.filled_qty)) == 0
+        for item in (order, *legs)
+    )
+
+
 def _monitor_options(trading, config, resources, action=None):
     snapshot = read_live_paper_portfolio_snapshot(trading_client=trading)
     if not any(p.symbol != "SPY" and _has_symbol(p, "SPY") for p in getattr(snapshot, "positions", ())):
@@ -819,6 +853,30 @@ def _monitor_options(trading, config, resources, action=None):
     spreads = managed_spy_spreads(trading, snapshot)
     if not spreads:
         return _hold("spread_inventory_unreconciled", "Check unmatched SPY option legs in Alpaca Paper.")
+    timeout = config.stale_exit_cancel_seconds
+    if type(timeout) is not int or timeout <= 0:
+        return _hold("invalid_stale_exit_timeout", "The stale exit cutoff must be a positive number of seconds.")
+    orders = _open_orders(trading)
+    if len(orders) >= 500:
+        return _hold("spread_close_pending", "The open order response reached its limit. Check broker orders.")
+    if orders:
+        now = retry_clock(trading.get_clock).timestamp
+        stale_before = now - timedelta(seconds=timeout)
+        candidates = [order for order in orders if any(
+            _stale_spread_exit(order, spread, stale_before) for spread in spreads
+        )]
+        for order in candidates:
+            try:
+                current = trading.get_order_by_id(order.id, filter=GetOrderByIdRequest(nested=True))
+            except Exception:
+                return _hold("spread_close_pending", "Could not confirm the current status of a stale option exit.")
+            if str(getattr(current, "id", None)) == str(order.id) and any(
+                _stale_spread_exit(current, spread, stale_before) for spread in spreads
+            ):
+                return _request_order_cancellations(
+                    trading, [current], status="STALE_EXIT_CANCELED", reason="paper_exit_cancellation_requested",
+                    description="stale SPY option exit",
+                )
     options = OptionHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
     resources.callback(_close_client, options._session.close)
     configure_beta_alpaca_timeouts(options)
@@ -826,7 +884,7 @@ def _monitor_options(trading, config, resources, action=None):
     candidates = []
     issue = None
     for spread in spreads:
-        if not _spread_clear(trading, spread):
+        if not _spread_clear_in_orders(orders, spread):
             issue = _hold("spread_close_pending", "Open order on a spread leg. Verify fills in Alpaca.")
             continue
         try:
@@ -982,17 +1040,25 @@ def _cancel_paper_entries(trading, *, stale_before: datetime | None = None) -> B
             position.symbol for position in trading.get_all_positions()
             if position.symbol in PAPER_SHARE_SYMBOLS and _broker_field(position, "side") != "long"
         )
+    eligible = [
+        order for order in candidates
+        if not (
+            getattr(order, "symbol", None) in PAPER_SHARE_SYMBOLS
+            and _broker_field(order, "position_intent") != "buy_to_open"
+            and (len(orders) >= 500 or order.symbol in potential_cover_symbols)
+        )
+    ]
+    return _request_order_cancellations(
+        trading, eligible, status="STALE_ORDER_CANCELED", reason="paper_entry_cancellation_requested",
+        description="unfilled paper entry",
+    )
+
+
+def _request_order_cancellations(trading, orders, *, status, reason, description):
     requested = []
-    for order in candidates:
+    for order in orders:
         order_id = order.id
-        if (
-            str(order_id) in requested
-            or (
-                getattr(order, "symbol", None) in PAPER_SHARE_SYMBOLS
-                and _broker_field(order, "position_intent") != "buy_to_open"
-                and (len(orders) >= 500 or order.symbol in potential_cover_symbols)
-            )
-        ):
+        if str(order_id) in requested:
             continue
         try:
             trading.cancel_order_by_id(order_id)
@@ -1007,24 +1073,40 @@ def _cancel_paper_entries(trading, *, stale_before: datetime | None = None) -> B
     if not requested:
         return None
     return BetaCycleReport(
-        "STALE_ORDER_CANCELED" if stale_before is not None else "OPEN_ORDERS_CANCELED",
-        "paper_entry_cancellation_requested",
-        f"Alpaca accepted cancellation requests for {len(requested)} unfilled paper entry order(s). "
+        status, reason,
+        f"Alpaca accepted cancellation requests for {len(requested)} {description} order(s). "
         "Check Recent Broker Orders to confirm cancellation or see any fills.",
         ", ".join(requested),
     )
 
 
 def cancel_beta_open_orders(config: BetaSessionConfig) -> BetaCycleReport:
-    """Request cancellation of unfilled SPY and SH entries on Alpaca Paper."""
+    """Cancel outstanding quantities of scoped SPY and SH paper orders."""
     if not config.alpaca_key.strip() or not config.alpaca_secret.strip():
         return _hold("missing_alpaca_credentials")
     try:
         with ExitStack() as resources:
             trading = _open_locked_paper_client(config, resources)
-            return _cancel_paper_entries(trading) or _hold(
-                "no_open_entry_orders", "There are no eligible unfilled SPY or SH entry orders to cancel.",
+            orders = _open_orders(trading)
+            eligible = []
+            for order in orders:
+                if not getattr(order, "id", None) or _broker_field(order, "status") in {
+                    "filled", "canceled", "expired", "rejected", "replaced", "pending_cancel",
+                }:
+                    continue
+                instruments = getattr(order, "legs", None) or (order,)
+                if all(any(_has_symbol(item, symbol) for symbol in PAPER_SHARE_SYMBOLS) for item in instruments):
+                    eligible.append(order)
+            report = _request_order_cancellations(
+                trading, eligible, status="OPEN_ORDERS_CANCELED", reason="paper_cancellation_requested",
+                description="scoped paper entry or exit",
             )
+            if len(orders) >= 500:
+                warning = " Alpaca returned 500 open orders. Refresh and repeat to check for remaining orders."
+                if report:
+                    return replace(report, message=report.message + warning)
+                return _hold("open_orders_snapshot_incomplete", warning.strip())
+            return report or _hold("no_open_orders", "No eligible SPY or SH paper orders to cancel.")
     except Exception as error:
         return _error_report(error)
 
