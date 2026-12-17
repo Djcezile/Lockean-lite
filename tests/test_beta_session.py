@@ -1314,7 +1314,7 @@ def test_monitor_reconciled_option_close(beta, monkeypatch, kind, long, short, b
 
 @pytest.mark.parametrize("bearish", [True, False])
 @pytest.mark.parametrize("small", [True, False])
-@pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise", "opening", "trend_block", "trend_flip", "quote_ages", "tranche_appears"])
+@pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise", "opening", "trend_block", "trend_flip", "quote_ages", "tranche_appears", "tuned", "tuned_pause"])
 def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, small, mode):
     import json
 
@@ -1397,7 +1397,14 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
                             type=kind, strike_price=k) for sym, k in zip(symbols, strikes)])
     client.get_option_contracts.side_effect = resolve
     signal_mode = "ai_provider" if mode in ("ai_provider", "stale") else "baseline_rule"
-    result = run(config(signal_mode=signal_mode, maximum_allowed_loss=Decimal(500)))
+    from lockean_lite.trade_journal import OptionTuning
+    tuning = {("Bearish" if bearish else "Bullish"): OptionTuning(2, mode == "tuned_pause", None, None)}
+    result = run(config(signal_mode=signal_mode, maximum_allowed_loss=Decimal(500),
+                        option_tuning=tuning if mode in ("tuned", "tuned_pause") else {}))
+    if mode == "tuned_pause":
+        assert result.reason == "automatic_setup_pause"
+        client.submit_order.assert_not_called()
+        return
     if mode in ("trend_block", "trend_flip") and bearish:
         assert result.reason == "bullish_intraday_put_block"
         assert module.bear_put_trend_block.call_count == (1 if mode == "trend_block" else 2)
@@ -1417,10 +1424,10 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     discovery_args = runtime.read_spy_directional_candidate_quotes.call_args.kwargs
     assert discovery_args["minimum_strike"] == Decimal(strikes[0]) - 20
     assert discovery_args["maximum_strike"] == Decimal(strikes[0]) + 20
-    assert result.worst_case_principal == ("60.00" if small else ("120.00" if mode == "opening" else "480.00"))
+    assert result.worst_case_principal == ("60.00" if small else ({"opening": "120.00", "tuned": "240.00"}.get(mode, "480.00")))
     assert result.receipt_fingerprint
     order = client.submit_order.call_args.kwargs["order_data"]
-    assert (order.qty, order.limit_price) == ((1, .60) if small else (1 if mode == "opening" else 4, 1.20))
+    assert (order.qty, order.limit_price) == ((1, .60) if small else ({"opening": 1, "tuned": 2}.get(mode, 4), 1.20))
     assert [(leg.symbol, leg.position_intent) for leg in order.legs] == [
         (symbols[0], "buy_to_open"), (symbols[1], "sell_to_open"),
     ]
@@ -1971,3 +1978,189 @@ def test_option_tranches_use_fill_order_and_require_unambiguous_history(beta, ha
     assert run(config(instrument_mode="options_only", max_open_option_tranches=2)).reason == expected
     cycle.assert_not_called()
     client.submit_order.assert_not_called()
+
+
+
+def test_stop_count_reset_only_ignores_confirmed_fills_up_to_cutoff(beta):
+    module, _, _, client = beta
+    cutoff = NOW - timedelta(minutes=10)
+
+    def stop(order_id, at):
+        return SimpleNamespace(id=order_id, client_order_id="lockean-sl-call-test", status="filled",
+                               filled_qty="1", filled_at=at)
+    orders = [stop("first", cutoff - timedelta(seconds=1)), stop("at-reset", cutoff),
+              stop("after", cutoff + timedelta(seconds=1))]
+    client.get_orders.side_effect = lambda *, filter: orders if filter.status == "all" else []
+    assert module.read_daily_stop_loss_status(client, NOW).used == 3
+    assert module.read_daily_stop_loss_status(client, NOW, reset_at=cutoff).used == 1
+
+
+def test_auto_tuner_waits_for_closed_trades_and_skips_protected_dates():
+    from lockean_lite.trade_journal import tune_options
+
+    now = datetime(2027, 1, 7, 20, tzinfo=timezone.utc)
+    events = [
+        {"closed_at": (now - timedelta(hours=i)).isoformat(), "entry_at": (now - timedelta(hours=i + 1)).isoformat(),
+         "direction": "Bullish", "net_pnl": "-10" if i != 7 else "1", "peak_gain": "25"}
+        for i in range(8)
+    ]
+    protected = {**events[0], "entry_at": "2026-12-31T19:00:00+00:00", "closed_at": "2026-12-31T20:00:00+00:00"}
+    assert tune_options(events[:7] + [protected], now=now) == {}
+    tuned = tune_options(events, now=now)["Bullish"]
+    assert tuned.paused
+    assert (tuned.target_profit, tuned.trailing_activation) == (Decimal("20"), Decimal("15"))
+
+
+
+def test_stop_count_reset_preserves_pending_stop_and_full_day_dollar_limit(beta):
+    module, _, cycle, client = beta
+    cutoff = NOW - timedelta(minutes=10)
+    stop = SimpleNamespace(
+        id="before", client_order_id="lockean-sl-call-test", status="filled",
+        filled_qty="1", filled_at=cutoff - timedelta(seconds=1),
+    )
+    pending = SimpleNamespace(client_order_id="lockean-sl-call-pending", status="new", filled_qty="0")
+    client.get_orders.side_effect = lambda *, filter: [pending] if filter.status == "open" else [stop]
+    from lockean_lite.trade_journal import journal_id
+    settings = config(stop_loss_reset_at=cutoff, stop_loss_reset_account=journal_id("paper-account"), max_daily_stop_losses=1)
+    assert run(settings).reason == "stop_loss_exit_pending"
+    client.get_orders.side_effect = lambda *, filter: [] if filter.status == "open" else [stop]
+    module.read_live_paper_portfolio_snapshot.return_value.day_pl = Decimal("-750")
+    assert run(settings).reason == "daily_loss_limit_reached"
+    unbound = config(stop_loss_reset_at=cutoff, max_daily_stop_losses=1)
+    assert run(unbound).reason == "session_stop_loss_limit_reached"
+    cycle.assert_not_called()
+
+
+def test_journal_reloads_and_reconciles_partial_closes_without_guessing_prices(tmp_path):
+    from lockean_lite.trade_journal import TradeJournal, broker_journal_events, completed_trades, journal_id, trade_breakdown
+
+    at = datetime(2027, 1, 7, 19, tzinfo=timezone.utc)
+    long, short = "SPY270108C00470000", "SPY270108C00475000"
+    first = "stand-in-entry"
+    exit_id = "stand-in-exit"
+    account = journal_id("paper-owner")
+    path = tmp_path / "session_journal.jsonl"
+    store = TradeJournal(path)
+    opened = {"kind": "decision", "event_id": "open-tick", "order": journal_id(first),
+              "status": "SUBMITTED", "strategy": "Trend Following", "strategy_key": "baseline_rule"}
+    closed = {"kind": "decision", "event_id": "exit-tick", "order": journal_id(exit_id),
+              "status": "TRAILING_PROFIT_EXIT", "strategy": "Trend Following"}
+    store.append(account, [opened, closed])
+    store.append(journal_id("other"), [{**opened, "strategy": "other account"}])
+    restarted = TradeJournal(path)
+    assert [row["strategy"] for row in restarted.read(account)] == ["Trend Following", "Trend Following"]
+
+    def option_order(order_id, units, price, minute, entry=False):
+        return SimpleNamespace(id=order_id, order_class="mleg", filled_qty=str(units), filled_avg_price=price,
+                               submitted_at=at + timedelta(minutes=minute, seconds=-5),
+                               filled_at=at + timedelta(minutes=minute),
+                               legs=[SimpleNamespace(symbol=long, position_intent="buy_to_open" if entry else "sell_to_close"),
+                                     SimpleNamespace(symbol=short, position_intent="sell_to_open" if entry else "buy_to_close")])
+
+    client = Mock()
+    entry = option_order(first, 2, "1", 0, entry=True)
+    partial = option_order("stand-in-partial", 1, "-1.30", 1)
+    finish = option_order(exit_id, 1, None, 2)
+    client.get_orders.return_value = [entry, partial]
+    rows = broker_journal_events(client, restarted.read(account))
+    assert [row["kind"] for row in rows] == ["fill"]
+    restarted.append(account, rows)
+    restarted.append(account, [{"kind": "range", "event_id": "observed", "trade": journal_id(first),
+                                 "at": (at + timedelta(seconds=30)).isoformat(),
+                                 "low_credit": ".90", "high_credit": "1.40"}])
+    client.get_orders.return_value = [entry, partial, finish]
+    restarted.append(account, broker_journal_events(client, restarted.read(account)))
+    trades = completed_trades(restarted.read(account))
+    assert len(trades) == 1 and trades[0]["net_pnl"] is None
+    finish.filled_avg_price = "-1.10"
+    for _ in range(2):
+        restarted.append(account, broker_journal_events(client, restarted.read(account)))
+    trade, = completed_trades(restarted.read(account))
+    assert (Decimal(trade["net_pnl"]), Decimal(trade["exit_gain"])) == (40, 20)
+    assert (Decimal(trade["peak_gain"]), Decimal(trade["worst_dip"])) == (40, -10)
+    assert trade["exit_reason"] == "Broker confirmed a close, Gain fell from its peak"
+    assert {row["Group"] for row in trade_breakdown([trade])} == {"Strategy", "Market direction", "Opening hour (Eastern)"}
+    assert all(line.startswith("{") for line in path.read_text().splitlines())
+    assert first not in path.read_text()
+
+
+
+def test_broker_correction_replaces_realized_gain_and_unmatched_leg_withholds_it(tmp_path):
+    from lockean_lite.trade_journal import TradeJournal, broker_journal_events, completed_trades, journal_id
+
+    at = datetime(2027, 1, 7, 19, tzinfo=timezone.utc)
+    account = journal_id("paper-owner")
+    key = journal_id("stand-in-entry")
+    store = TradeJournal(tmp_path / "session_journal.jsonl")
+    store.append(account, [{"kind": "decision", "event_id": "open-tick", "order": key,
+                            "status": "SUBMITTED", "strategy": "Trend Following", "strategy_key": "baseline_rule"}])
+    long, short = "SPY270108C00470000", "SPY270108C00475000"
+    entry = SimpleNamespace(
+        id="stand-in-entry", order_class="mleg", submitted_at=at, filled_at=at, filled_qty="1", filled_avg_price="1",
+        legs=[SimpleNamespace(symbol=long, position_intent="buy_to_open", filled_qty="1"),
+              SimpleNamespace(symbol=short, position_intent="sell_to_open", filled_qty="1")],
+    )
+    close = SimpleNamespace(
+        id="stand-in-close", order_class="mleg", filled_at=at + timedelta(minutes=2), filled_qty="1", filled_avg_price="-1.30",
+        legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close", filled_qty="1"),
+              SimpleNamespace(symbol=short, position_intent="buy_to_close", filled_qty="1")],
+    )
+    client = Mock()
+    client.get_orders.return_value = [entry, close]
+    store.append(account, broker_journal_events(client, store.read(account)))
+    assert [Decimal(row["net_pnl"]) for row in completed_trades(store.read(account))] == [30]
+    close.filled_avg_price = "-1.10"
+    store.append(account, broker_journal_events(client, store.read(account)))
+    assert [Decimal(row["net_pnl"]) for row in completed_trades(store.read(account))] == [10]
+    assert broker_journal_events(client, store.read(account)) == []
+
+    client.get_orders.return_value.append(SimpleNamespace(
+        id="stand-in-leg", order_class="simple", symbol=short, filled_qty="1", filled_at=at + timedelta(minutes=1),
+    ))
+    store.append(account, broker_journal_events(client, store.read(account)))
+    assert completed_trades(store.read(account)) == []
+    assert any(row.get("retracted") for row in store.read(account))
+
+
+
+def test_private_journal_verifies_database_identity_and_keeps_local_copy(tmp_path, monkeypatch):
+    import sys
+    from unittest.mock import MagicMock
+    from lockean_lite.trade_journal import TradeJournal
+
+    connect = MagicMock()
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=connect))
+    conn = connect.return_value.__enter__.return_value
+    cursor = conn.cursor.return_value.__enter__.return_value
+    path = tmp_path / "session_journal.jsonl"
+    rows = [{"kind": "decision", "event_id": "mock-event", "at": NOW.isoformat()}]
+    store = TradeJournal(path, "postgresql://example.invalid/example")
+    store.append("owner", rows)
+    assert connect.call_args.kwargs["sslmode"] == "verify-full"
+    sql, arguments = cursor.executemany.call_args.args
+    assert "ON CONFLICT DO NOTHING" in sql
+    assert arguments[0][:2] == ("owner", "mock-event")
+    assert TradeJournal(path).read("owner")[0]["event_id"] == "mock-event"
+    assert TradeJournal(path).read("different-owner") == []
+
+
+@pytest.mark.parametrize("quotes,expected", [(("1.09",), "TAKE_PROFIT_EXIT"),
+                                              (("1.06", "1.02"), "TRAILING_PROFIT_EXIT")])
+def test_tuned_option_protection_uses_bounded_target_and_activation(beta, quotes, expected):
+    from lockean_lite.trade_journal import OptionTuning
+
+    module, _, _, client = beta
+    configure_mock_share_positions(beta, [])
+    long, short, _ = option_tranche_inventory(beta, 1)
+    options = module.OptionHistoricalDataClient.return_value
+    settings = config(option_tuning={"Bullish": OptionTuning(None, False, Decimal(9), Decimal(5))})
+    state = {}
+    for credit in quotes:
+        options.get_option_latest_quote.return_value = {
+            long: SimpleNamespace(symbol=long, bid_price=str(1 + Decimal(credit)), ask_price="2.50", timestamp=NOW),
+            short: SimpleNamespace(symbol=short, bid_price=".99", ask_price="1", timestamp=NOW),
+        }
+        report = module.monitor_beta_share_exits(settings, {}, option_profit_state=state)
+    assert report.status == expected and report.receipt_fingerprint
+    client.submit_order.assert_called_once()

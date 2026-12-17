@@ -11,6 +11,7 @@ from functools import partial
 from itertools import combinations
 from threading import Lock
 from time import sleep
+from typing import Callable
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -44,6 +45,7 @@ from lockean_lite.lockean_authority import (
 )
 from lockean_lite.market_evidence import MarketBar
 from lockean_lite.filled_spread_basis import recover_open_spread_entry_basis
+from lockean_lite.trade_journal import OptionTuning, journal_id
 from lockean_lite.option_leg import OptionLeg
 from lockean_lite.position_exit_manager import identify_history_reconciled_debit_spreads
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
@@ -160,6 +162,7 @@ _HOLD_MESSAGES = {
     "option_natural_debit_invalid": "The natural debit does not fit the spread width and price buffer.",
     "no_shares_to_flatten": "No managed shares or spreads to close.",
     "pending_open_order": "An open order blocks entry. No AI request was sent.",
+    "automatic_setup_pause": "Recent results for this direction lost money. New option trades are paused for this direction.",
     "option_tranche_limit_reached": "The account already holds the allowed number of open option entries.",
     "spread_close_pending": "A pending order needs reconciliation. Check open positions.",
     "market_closed": "Alpaca reports that the market is closed.",
@@ -203,6 +206,10 @@ class BetaSessionConfig:
     option_trailing_drawdown_pct: Decimal = Decimal("4")
     execution_style: str = "auto"
     max_daily_stop_losses: int | None = None
+    stop_loss_reset_at: datetime | None = None
+    stop_loss_reset_account: str | None = field(default=None, repr=False)
+    option_tuning: dict[str, OptionTuning] = field(default_factory=dict, repr=False)
+    option_observer: Callable | None = field(default=None, repr=False, compare=False)
     opening_option_cooldown_minutes: int = 5
 
 
@@ -524,11 +531,14 @@ def _is_tagged_stop(order) -> bool:
     return tag.startswith(PAPER_SHARE_STOP_PREFIX) or _tagged_stop_direction(tag) is not None
 
 
-def read_daily_stop_loss_status(trading_client, now: datetime) -> DailyStopLossStatus:
+def read_daily_stop_loss_status(
+    trading_client, now: datetime, *, reset_at: datetime | None = None,
+) -> DailyStopLossStatus:
     """Count distinct tagged stop orders with a confirmed fill this session."""
     if now.utcoffset() is None:
         raise ValueError("invalid_stop_loss_clock")
     start = now.astimezone(NEW_YORK).replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = reset_at if isinstance(reset_at, datetime) and reset_at.utcoffset() is not None and start <= reset_at <= now else None
     terminal = {"filled", "canceled", "expired", "rejected", "replaced"}
     # Read open orders first so a stop filling during the reads is observed
     # as either pending or confirmed. Pending stops need no date filter.
@@ -563,16 +573,25 @@ def read_daily_stop_loss_status(trading_client, now: datetime) -> DailyStopLossS
             updated = getattr(order, "updated_at", None)
             if all(isinstance(ts, datetime) and ts.utcoffset() is not None and start <= ts <= now
                    for ts in (submitted, updated)):
+                if cutoff is not None and submitted <= cutoff < updated:
+                    pending = True
+                    continue
                 at = updated
         if not isinstance(at, datetime) or at.utcoffset() is None or at > now:
             raise ValueError("stop_loss_fill_time_missing")
-        if at >= start:
+        if at >= start and (cutoff is None or at > cutoff):
             filled_ids.add(str(order.id))
     return DailyStopLossStatus(len(filled_ids), pending)
 
 
-def _session_stop_loss_reason(trading_client, now: datetime, profile: ExecutionProfile) -> str | None:
-    state = read_daily_stop_loss_status(trading_client, now)
+def _reset_at_for_account(config, account):
+    if config.stop_loss_reset_at is not None and config.stop_loss_reset_account == journal_id(account.id):
+        return config.stop_loss_reset_at
+    return None
+
+
+def _session_stop_loss_reason(trading_client, now: datetime, profile: ExecutionProfile, *, reset_at=None) -> str | None:
+    state = read_daily_stop_loss_status(trading_client, now, reset_at=reset_at)
     if state.used >= profile.max_daily_stop_losses:
         return STOP_LOSS_HALT_REASON
     if state.pending:
@@ -1115,15 +1134,21 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
         if trigger is None:
             structure = frozenset((spread.long_symbol, spread.short_symbol))
             order_ids = history.open_lot_order_ids.get(structure, ())
+            tuning = config.option_tuning.get("Bullish" if spread.option_type == "call" else "Bearish")
+            take = tuning.target_profit if tuning and tuning.target_profit is not None else profile.option_take
+            activation = tuning.trailing_activation if tuning and tuning.trailing_activation is not None else activate
             if order_ids and None not in order_ids:
+                if config.option_observer is not None:
+                    with suppress(Exception):
+                        config.option_observer(frozenset(order_ids), credit, oldest)
                 identity = (structure, frozenset(order_ids), basis)
                 for key in tuple(profit_state):
                     if key[0] == structure and key != identity:
                         del profit_state[key]
-                trigger = _option_trailing_trigger(profit_state, identity, change, activate, drawdown)
+                trigger = _option_trailing_trigger(profit_state, identity, change, activation, drawdown)
             if change <= -profile.option_stop:
                 trigger = "RISK_STOP_EXIT"
-            elif change >= profile.option_take:
+            elif change >= take:
                 trigger = "TAKE_PROFIT_EXIT"
         if trigger:
             candidates.append((change, spread, credit, trigger, oldest))
@@ -1887,7 +1912,7 @@ def run_single_beta_cycle(
                     return exit_report
             if not market.allowed:
                 return _hold(market.reason)
-            stop_reason = _session_stop_loss_reason(trading, clock_time, profile)
+            stop_reason = _session_stop_loss_reason(trading, clock_time, profile, reset_at=_reset_at_for_account(config, account))
             if stop_reason:
                 return _hold(stop_reason)
             cancellation = _cancel_paper_entries(
@@ -1950,10 +1975,11 @@ def run_single_beta_cycle(
                     return market
                 if latest_time.date() != today:
                     return PortfolioEntryDecision(False, "completed_session_mismatch")
-                current = _read_execution_profile(config, trading.get_account())
+                current_account = trading.get_account()
+                current = _read_execution_profile(config, current_account)
                 if current.pdt_limited != profile.pdt_limited:
                     return PortfolioEntryDecision(False, "execution_profile_changed")
-                stop_reason = _session_stop_loss_reason(trading, latest_time, current)
+                stop_reason = _session_stop_loss_reason(trading, latest_time, current, reset_at=_reset_at_for_account(config, current_account))
                 if stop_reason:
                     return PortfolioEntryDecision(False, stop_reason)
                 pdt = _pdt_gate(trading, config, latest_time)
@@ -2099,6 +2125,11 @@ def run_single_beta_cycle(
                     if reason:
                         raise ValueError(reason)
                 remaining = spread_cap - snapshot.managed_spreads
+                tuning = config.option_tuning.get("Bearish" if bearish else "Bullish")
+                if tuning and tuning.paused:
+                    raise ValueError("automatic_setup_pause")
+                if tuning and tuning.contract_limit is not None:
+                    remaining = min(remaining, tuning.contract_limit)
                 if spot is None:
                     raise ValueError("spy_reference_price_unavailable")
                 fresh = fresh_candidates(proposal.legs[0].option_type)

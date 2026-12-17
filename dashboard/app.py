@@ -40,6 +40,7 @@ from functools import lru_cache
 from html import escape
 from io import StringIO
 from urllib.parse import urlencode
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import altair as alt
@@ -63,6 +64,9 @@ from lockean_lite.beta_session import (
 )
 from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.forward_ledger import load_ledger
+from lockean_lite.trade_journal import (
+    TradeJournal, broker_journal_events, completed_trades, journal_id, latest_broker_records, trade_breakdown, tune_options,
+)
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 
 
@@ -342,6 +346,7 @@ PLAIN_DECISIONS = {
     "small_account_cash_limit": "The spread exceeds the available swing cash budget.",
     "option_quote_invalid": "Fresh two-sided option quotes are required.",
     "spread_quote_unavailable": "No executable close credit. Check outstanding options in Alpaca.",
+    "automatic_setup_pause": "Recent trades in this direction lost money, so new option trades are on pause.",
     "option_tranche_limit_reached": "The account already holds the allowed number of open option entries.",
     "spread_close_pending": "An order is already open on a spread leg. Check broker fills.",
     "spread_inventory_unreconciled": "Open options could not be matched to fills. Check Alpaca.",
@@ -465,7 +470,38 @@ def verified_session_explorer() -> None:
     render_historical_events(ledger["events"])
 
 
+def beta_navigation_guide() -> None:
+    if not advanced_mode():
+        st.info("New Here? Quick Tour · Pick a strategy, set your safety limits, then try a paper session or replay a past day.")
+    with st.expander("Guide & Safety Rules"):
+        st.markdown(
+            "**What It Does · How to Use It · Where to Find It**\n\n"
+            "**1. Pick Your Strategy · Top of the workspace.** Choose Automatic Market Adaptation "
+            "(Auto-Regime · Adaptive) to switch between rules for trending and quiet markets. "
+            "Open Create Custom Strategy to save your own rule.\n\n"
+            "**2. Set Your Safety Limits · Left sidebar (use the arrow to open it).** "
+            "The app can trade paired SPY options, with an inverse fund as a backup for eligible bets on a fall. "
+            "Keep Max Active Spread Groups at 1 to avoid piling into the same move. The Opening Cooldown "
+            "waits 5 minutes after 9:30 a.m. Eastern before new option trades. The default Target Profit "
+            "is 12%. The Trailing Profit Lock starts watching at an 8% gain and requests a close if that "
+            "gain falls 4 points from its peak. The default Stop-Loss is 15%. Prices can move before a close fills. "
+            "The daily stop count pauses new trades after enough confirmed stop exits. Use Reset Today’s "
+            "Stop-Loss Counter for a fresh count. Daily Loss Halt still covers the full day. "
+            "**Overnight Protection.** While Auto-Session is active, the app requests closes five minutes before the scheduled bell "
+            "(usually 3:55 p.m. Eastern). Check Alpaca for fills before leaving. "
+            "Auto-Adjust Strategy Settings uses eligible completed trades to make bounded changes to trade size and profit targets.\n\n"
+            "**3. Start & Watch Live · Live Control Room.** Connect Alpaca Paper and click Start Auto-Session. "
+            "RUNNING can look for trades, EXIT ONLY watches existing positions, and STOPPED takes no scheduled actions. "
+            "Watch your paper balance, gain or loss, and open orders here.\n\n"
+            "**4. Test Ideas Risk-Free · Strategy Backtest Sandbox.** Replay past market days with simulated money "
+            "before trying a rule in your paper account.\n\n"
+            "**5. Review & Download Results · Decision & Authority Log.** See why a trade was taken or skipped, "
+            "review what is working, and download your trade history."
+        )
+
+
 def live_control_room(config: BetaSessionConfig) -> None:
+    beta_navigation_guide()
     if st.session_state.get("paper_connection") != "verified":
         reset_cycle_scheduling()
         verified_session_explorer()
@@ -477,12 +513,8 @@ def live_control_room(config: BetaSessionConfig) -> None:
 
     telemetry = st.session_state.get("paper_telemetry")
     clock = telemetry[1] if telemetry else None
-    with st.expander("? Guide & Safety Rules"):
+    with st.expander("About my selected strategy"):
         render_strategy_guide(config)
-        position_lifecycle_guide()
-        st.write("Swing uses the configured option targets. Active Scalp uses +18% and −15%. "
-                 "Auto-Session can manage reconciled SPY debit spreads in this paper account. "
-                 "A submitted exit can remain unfilled. Verify positions before leaving.")
     if clock and not clock.is_open:
         st.info(
             "Market is currently closed—you can still run historical backtests anytime, "
@@ -834,7 +866,9 @@ def reset_cycle_scheduling() -> None:
 
 def clear_paper_session() -> None:
     reset_cycle_scheduling()
-    for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_day_trade_status", "paper_daily_stop_losses", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "option_profit_state", "live_decisions", "backtest_result"):
+    for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_day_trade_status", "paper_daily_stop_losses", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "option_profit_state", "live_decisions", "backtest_result",
+                 "journal_account", "journal_rows", "journal_checked_at", "journal_warning", "journal_ranges", "journal_pending",
+                 "stop_loss_reset_at"):
         st.session_state.pop(name, None)
 
 
@@ -848,6 +882,11 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
             account = client.get_account()
             if account.id is None:
                 raise ValueError("missing paper account id")
+            account_key = journal_id(account.id)
+            old_account = st.session_state.get("journal_account")
+            if old_account and old_account != account_key:
+                clear_paper_session()
+            st.session_state.journal_account = account_key
             st.session_state.paper_connection = "verified"
             snapshot = read_live_paper_portfolio_snapshot(trading_client=client)
             protection = st.session_state.get("share_profit_state", {})
@@ -865,7 +904,9 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
             instant = instant.astimezone(NEW_YORK)
             record_equity(client, snapshot, instant)
             try:
-                st.session_state.paper_daily_stop_losses = beta_session.read_daily_stop_loss_status(client, instant).used
+                st.session_state.paper_daily_stop_losses = beta_session.read_daily_stop_loss_status(
+                    client, instant, reset_at=st.session_state.get("stop_loss_reset_at"),
+                ).used
             except Exception:
                 # Keep the counter unknown if broker history is incomplete.
                 pass
@@ -884,6 +925,7 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
             st.session_state.paper_telemetry = (
                 snapshot, clock, order_rows(client), instant,
             )
+            refresh_trade_journal(client)
     except Exception:
         if st.session_state.get("paper_connection") != "verified":
             st.session_state.paper_connection = "failed"
@@ -968,22 +1010,22 @@ def sidebar_controls() -> BetaSessionConfig:
                 help="Counts confirmed stop exits. Daily Loss Halt still applies independently.",
             )
             opening_cooldown = st.slider(
-                "Opening Option Cooldown (minutes)", 0, 10, 5, on_change=cancel_queued_cycle,
+                "Opening Cooldown (minutes)", 0, 10, 5, on_change=cancel_queued_cycle,
                 help="New option spreads pause after 9:30 a.m. ET. Zero skips the pause. "
                      "Before 9:45 a.m. ET, new entries use a total spread cap of one contract.",
             )
-            option_take = st.slider("Option Take-Profit (%)", 1, 100, 12, on_change=cancel_queued_cycle)
-            option_stop = st.slider("Option Stop-Loss (%)", 1, 100, 15, on_change=cancel_queued_cycle)
+            option_take = st.slider("Target Profit (%)", 1, 100, 12, on_change=cancel_queued_cycle)
+            option_stop = st.slider("Stop-Loss (%)", 1, 100, 15, on_change=cancel_queued_cycle)
             option_tranches = st.slider(
-                "Max Open Option Tranches", 1, 3, 1, on_change=cancel_queued_cycle,
-                help="Each filled opening order counts as one tranche, even if it contains several contracts.",
+                "Max Active Spread Groups", 1, 3, 1, on_change=cancel_queued_cycle,
+                help="Each filled options order opens one group. A group can include several contracts.",
             )
             option_activate = st.slider(
-                "Option Trailing Activation (%)", 1, 100, 8, on_change=cancel_queued_cycle,
+                "Trailing Profit Lock Starts (%)", 1, 100, 8, on_change=cancel_queued_cycle,
                 help="Starts tracking the profit lock once the spread reaches this observed gain.",
             )
             option_drawdown = st.slider(
-                "Option Trailing Drawdown (%)", 1, 100, 4, on_change=cancel_queued_cycle,
+                "Gain Pullback (percentage points)", 1, 100, 4, on_change=cancel_queued_cycle,
                 help="Requests a close when the gain falls this many percentage points from its peak. "
                      "The fill price can differ from the observed exit threshold.",
             )
@@ -1025,6 +1067,9 @@ def sidebar_controls() -> BetaSessionConfig:
             config = replace(config, opening_option_cooldown_minutes=opening_cooldown)
         if hasattr(config, "max_daily_stop_losses"):
             config = replace(config, max_daily_stop_losses=override)
+        if hasattr(config, "stop_loss_reset_at"):
+            config = replace(config, stop_loss_reset_at=st.session_state.get("stop_loss_reset_at"),
+                             stop_loss_reset_account=st.session_state.get("journal_account"))
         if hasattr(config, "take_profit_pct") and hasattr(config, "trailing_stop_pct"):
             config = replace(
                 config, take_profit_pct=Decimal(str(take_profit)), trailing_stop_pct=Decimal(str(trailing_stop)),
@@ -1037,6 +1082,38 @@ def sidebar_controls() -> BetaSessionConfig:
             config = replace(config, allow_short=allow_short)
         if hasattr(config, "require_profit_first_trend"):
             config = replace(config, require_profit_first_trend=require_trend)
+        st.toggle(
+            "Auto-Adjust Strategy Settings", value=True, key="enable_strategy_tuning",
+            on_change=cancel_queued_cycle,
+            help="Uses at least eight eligible completed trades to adjust option settings. Your safety limits still apply.",
+        )
+        verified = bool(st.session_state.get("paper_connection") == "verified" and st.session_state.get("journal_account"))
+        if st.button("Reset Auto-Adjustments", disabled=not verified):
+            cancel_queued_cycle()
+            if append_journal_rows([{"kind": "tuning_reset", "event_id": uuid4().hex,
+                                     "at": datetime.now(NEW_YORK).isoformat(),
+                                     "explanation": "Auto-adjustments reset. New completed trades start a fresh review."}]):
+                st.success("Auto-adjustments reset. Your settings are back in use.")
+            else:
+                st.warning("The reset could not be saved. Try again before relying on it.")
+        if st.button("Reset Today's Stop-Loss Counter", disabled=not verified):
+            try:
+                clock = read_auto_clock(config)
+            except Exception:
+                st.warning("Could not check Alpaca's clock. The stop counter stayed as it was.")
+            else:
+                cancel_queued_cycle()
+                st.session_state.stop_loss_reset_at = clock.timestamp
+                if hasattr(config, "stop_loss_reset_at"):
+                    config = replace(config, stop_loss_reset_at=clock.timestamp,
+                                     stop_loss_reset_account=st.session_state.journal_account)
+                flush_journal_rows({"kind": "stop_reset", "event_id": uuid4().hex, "at": clock.timestamp.isoformat(),
+                                    "explanation": "Today's stop count was reset. Daily Loss Halt still covers the whole day."})
+                refresh_paper_connection(config, clock=clock)
+                st.success("Today's stop count has a fresh start. Daily Loss Halt still covers the whole day.")
+                active = st.session_state.get("active_auto_session")
+                if active and active.exit_only:
+                    st.info("Exit Only is still active. Stop and restart Auto-Session when you want it to look for new trades.")
         if st.button("Test Paper Connection", disabled=not (key.strip() and secret.strip())):
             with st.spinner("Checking Alpaca Paper…"):
                 refresh_paper_connection(config)
@@ -1128,6 +1205,7 @@ def feedback_link():
 
 def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True, eod_only: bool = False) -> BetaCycleReport:
     cancel_queued_cycle()
+    config = with_journal_settings(config)
     with st.status("Executing automated SPY decision cycle...", expanded=True):
         st.caption("Safety checks can stop the cycle early.")
         st.text("1. Fetching live market evidence & paper account state")
@@ -1170,6 +1248,148 @@ def audit_checkout_sha() -> str | None:
     return revision.lower() if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", revision) else None
 
 
+def session_journal() -> TradeJournal:
+    path = os.environ.get("LOCKEAN_JOURNAL_PATH", "").strip()
+    return TradeJournal(Path(path) if path else ROOT_DIR / "data" / "session_journal.jsonl",
+                        os.environ.get("LOCKEAN_JOURNAL_DATABASE_URL", "").strip())
+
+
+def append_journal_rows(rows) -> bool:
+    account = st.session_state.get("journal_account")
+    if st.session_state.get("paper_connection") != "verified" or not account:
+        return False
+    try:
+        store = session_journal()
+        store.append(account, rows)
+        st.session_state.journal_rows = store.read(account)
+        return True
+    except Exception:
+        st.session_state.journal_warning = "Trade history could not be saved or loaded. Paper safety checks are still active."
+        return False
+
+
+def refresh_trade_journal(client) -> None:
+    now = datetime.now(NEW_YORK)
+    previous = st.session_state.get("journal_checked_at")
+    if previous is not None and now - previous < timedelta(minutes=1):
+        return
+    st.session_state.journal_checked_at = now
+    try:
+        account = st.session_state.journal_account
+        store = session_journal()
+        records = store.read(account)
+        st.session_state.journal_rows = records
+        events = broker_journal_events(client, records)
+        if events:
+            store.append(account, events)
+            st.session_state.journal_rows = store.read(account)
+        st.session_state.pop("journal_warning", None)
+    except Exception:
+        st.session_state.journal_warning = "Alpaca trade history could not be checked. Showing the history already saved."
+
+
+def strategy_history_key(config):
+    strategy = getattr(config, "strategy", None)
+    if strategy is None:
+        return config.signal_mode
+    return journal_id(json.dumps(asdict(strategy), sort_keys=True))
+
+
+def public_strategy_label(config):
+    if getattr(config, "strategy", None):
+        return f"Custom strategy {strategy_history_key(config)[:6]}"
+    return PLAIN_STRATEGIES.get(config.signal_mode, "Selected strategy")
+
+
+def observe_option_gain(order_ids, credit, instant):
+    observed = st.session_state.setdefault("journal_ranges", {})
+    rows = []
+    records = st.session_state.get("journal_rows", [])
+    tracked = {row["order"] for row in records if row["kind"] == "decision" and row.get("option_entry")}
+    fills = latest_broker_records(records)
+    for broker_id in order_ids:
+        key = journal_id(broker_id)
+        if key not in tracked:
+            continue
+        previous = observed.get(key)
+        if previous is not None and previous[0] <= credit <= previous[1]:
+            continue
+        # Confirmed entry prices can also be applied after a later broker refresh.
+        fill = fills.get(("fill", key), {})
+        basis = Decimal(fill["debit"]) if fill.get("debit") is not None else None
+        low, high = previous or (credit, credit)
+        rows.append({"kind": "range", "event_id": f"range:{key}:{instant.isoformat()}:{credit}",
+                     "trade": key, "at": instant.isoformat(), "high_credit": str(credit), "low_credit": str(credit),
+                     "peak_gain": str((max(high, credit) - basis) * 100 / basis) if basis else None,
+                     "worst_dip": str((min(low, credit) - basis) * 100 / basis) if basis else None})
+    if rows:
+        st.session_state.setdefault("journal_pending", []).extend(rows)
+        for row in rows:
+            key = row["trade"]
+            low, high = observed.get(key, (credit, credit))
+            observed[key] = (min(low, credit), max(high, credit))
+
+
+def flush_journal_rows(*rows):
+    pending = st.session_state.pop("journal_pending", [])
+    if (pending or rows) and not append_journal_rows([*pending, *rows]) and st.session_state.get("journal_account"):
+        # Keep unsaved events in this browser session while the store is unavailable.
+        st.session_state.journal_pending = [*pending, *rows]
+
+
+def tuner_explanations(tuning):
+    messages = []
+    for direction, setting in tuning.items():
+        side = "Trades that expect a rise" if direction == "Bullish" else "Trades that expect a fall"
+        if setting.paused:
+            messages.append(f"{side} are paused because recent losses outweighed gains.")
+        elif setting.contract_limit is not None:
+            messages.append(f"{side} can use up to {setting.contract_limit} contracts while recent results are weak.")
+        if setting.target_profit is not None:
+            messages.append(f"{side} use a {setting.target_profit}% profit target and start watching for a pullback "
+                            f"at {setting.trailing_activation}% gain, based on recent winning trades.")
+    return messages
+
+
+def with_journal_settings(config):
+    if not all(hasattr(config, field) for field in (
+        "option_tuning", "option_observer", "stop_loss_reset_at", "stop_loss_reset_account",
+    )):
+        return config
+    if st.session_state.get("paper_connection") != "verified" or not st.session_state.get("journal_account"):
+        return config
+    records = st.session_state.get("journal_rows", [])
+    now = datetime.now(NEW_YORK)
+    tuning = {}
+    if st.session_state.get("enable_strategy_tuning", True) and not st.session_state.get("journal_warning"):
+        strategy = strategy_history_key(config)
+        reset = max((row["at"] for row in records if row["kind"] == "tuning_reset"), default=None)
+        trades = [row for row in completed_trades(records) if row.get("strategy_key") == strategy]
+        tuning = tune_options(trades, now=now, after=datetime.fromisoformat(reset) if reset else None)
+        messages = tuner_explanations(tuning)
+        prior = max((row for row in records if row["kind"] == "adjustment" and row.get("strategy_key") == strategy
+                     and (reset is None or row["at"] > reset)), key=lambda row: row["at"], default=None)
+        if messages != (prior["notes"] if prior else []):
+            st.session_state.setdefault("journal_pending", []).append({
+                "kind": "adjustment", "event_id": uuid4().hex, "strategy_key": strategy, "notes": messages,
+                "at": now.isoformat(), "explanation": " ".join(messages) or "Automatic adjustments ended. Your settings are in use.",
+            })
+    return replace(config, option_tuning=tuning, option_observer=observe_option_gain,
+                   stop_loss_reset_at=st.session_state.get("stop_loss_reset_at"),
+                   stop_loss_reset_account=st.session_state.journal_account)
+
+
+def journal_decision_text(report):
+    message = plain_report(report)
+    if message != plain_decision("unlisted_reason"):
+        return message
+    return {
+        "SUBMITTED": "Alpaca accepted the paper order. A fill has not been confirmed.",
+        "SUBMISSION_UNCONFIRMED": "Alpaca did not confirm the order. Check your paper orders before trying again.",
+        "OPEN_ORDERS_CANCELED": "The app asked Alpaca to cancel the open orders.",
+    }.get(report.status, "No new trade was sent because a required check did not pass.")
+
+
 def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> None:
     records = st.session_state.get("live_decisions", ())
     metadata = {item.name for item in fields(report)}
@@ -1178,7 +1398,16 @@ def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> N
             report, git_commit_sha=audit_checkout_sha(),
             strategy_mode="custom" if getattr(config, "strategy", None) else getattr(config, "signal_mode", None),
         )
-    st.session_state.live_decisions = (*records[-19:], (datetime.now(NEW_YORK), report))
+    now = datetime.now(NEW_YORK)
+    st.session_state.live_decisions = (*records[-19:], (now, report))
+    order_id = report.paper_order_id
+    flush_journal_rows({
+        "kind": "decision", "event_id": uuid4().hex, "at": now.isoformat(),
+        "strategy": public_strategy_label(config), "strategy_key": strategy_history_key(config),
+        "order": journal_id(order_id) if order_id else None, "status": report.status,
+        "option_entry": report.status == "SUBMITTED" and not report.share_symbol,
+        "explanation": journal_decision_text(report), "authority": report.authority_status,
+    })
     if report.status == "SUBMISSION_UNCONFIRMED":
         st.session_state.paper_reconciliation_required = True
     if st.session_state.get("paper_connection") == "verified":
@@ -1470,7 +1699,7 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
     protection = st.session_state.setdefault("share_profit_state", {})
     # Poll exits on the fragment's 10-second cadence, independently of entry cycles.
     report = None if cutoff else beta_session.monitor_beta_share_exits(
-        config, protection, option_profit_state=st.session_state.setdefault("option_profit_state", {}),
+        with_journal_settings(config), protection, option_profit_state=st.session_state.setdefault("option_profit_state", {}),
     )
     if report is not None:
         if config.auto_flatten_eod and report.reason == "end_of_day_entry_cutoff":
@@ -1491,6 +1720,7 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
         if report.status in {"TRAILING_PROFIT_EXIT", "TAKE_PROFIT_EXIT", "RISK_STOP_EXIT", "STALE_EXIT_CANCELED"}:
             st.success(f"{report.status} · {report.message}" if advanced_mode() else plain_report(report))
     if report is None or report.status == "HOLD":
+        flush_journal_rows()
         refresh_paper_connection(config, clock=clock)
     if st.session_state.get("paper_connection") != "verified":
         stop_auto_session("Could not verify the paper connection while refreshing telemetry.")
@@ -1587,6 +1817,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         "instrument_mode", "execution_style", "opening_option_cooldown_minutes", "max_daily_stop_losses",
         "option_take_profit_pct", "option_stop_loss_pct", "max_open_option_tranches",
         "option_trailing_activate_pct", "option_trailing_drawdown_pct",
+        "stop_loss_reset_at", "stop_loss_reset_account", "option_tuning", "option_observer",
         "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod",
         "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct",
         "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches",
@@ -1882,7 +2113,61 @@ def render_forward_ledger() -> None:
     } for day in ledger["days"]], hide_index=True, width="stretch")
 
 
+def render_trade_journal() -> None:
+    st.subheader("Trade History")
+    if st.session_state.get("paper_connection") != "verified":
+        st.write("Connect your Alpaca Paper account to see your private trade history.")
+        return
+    if not session_journal().database_url:
+        st.write("This app saves history locally. Streamlit Cloud can clear local files during a restart.")
+    if warning := st.session_state.get("journal_warning"):
+        st.warning(warning)
+    records = st.session_state.get("journal_rows", [])
+    trades = completed_trades(records)
+    events = [row for row in records if row["kind"] in {"decision", "adjustment", "tuning_reset", "stop_reset"}]
+    latest = latest_broker_records(records)
+    events.extend(row for (kind, _), row in latest.items() if kind == "fill")
+    events.extend(
+        {"kind": "retracted", "at": row["reconciled_at"], "strategy": row.get("strategy"),
+         "explanation": "An earlier result was removed because the broker fills could not be matched."}
+        for row in latest.values() if row.get("retracted")
+    )
+    exports = []
+    event_names = {"decision": "Decision", "fill": "Opening fill", "trade": "Completed trade",
+                   "adjustment": "Automatic adjustment", "tuning_reset": "Auto-adjustments reset", "stop_reset": "Stop count reset",
+                   "retracted": "Result withdrawn"}
+    for row in sorted([*events, *trades], key=lambda item: item["at"], reverse=True):
+        exports.append({
+            "Time": row["at"], "Event": event_names[row["kind"]], "Strategy": row.get("strategy"),
+            "Market direction": row.get("direction"), "What happened": row.get("explanation") or row.get("exit_reason"),
+            "Safety review": {"AUTHORIZED": "Approved", "REJECTED": "Rejected"}.get(row.get("authority")),
+            "Contracts": row.get("contracts"), "Opening price": row.get("debit"),
+            "Peak gain (%)": row.get("peak_gain"), "Worst dip (%)": row.get("worst_dip"),
+            "Exit gain (%)": row.get("exit_gain"), "Profit or loss before fees ($)": row.get("net_pnl"),
+        })
+    if exports:
+        csv_output = StringIO()
+        writer = csv.DictWriter(csv_output, fieldnames=list(exports[0]))
+        writer.writeheader()
+        writer.writerows(exports)
+        csv_panel, json_panel = st.columns(2)
+        csv_panel.download_button("Download Trade History (CSV)", csv_output.getvalue(), "trade-history.csv", "text/csv")
+        json_panel.download_button("Download Trade History (JSON)", json.dumps(exports, indent=2),
+                                   "trade-history.json", "application/json")
+        st.dataframe(exports[:30], hide_index=True, width="stretch")
+    else:
+        st.write("New decisions and broker-confirmed option fills will appear here.")
+    st.subheader("What's Working Breakdown")
+    results = trade_breakdown(trades)
+    if results:
+        st.dataframe(results, hide_index=True, width="stretch")
+        st.write("Profit or loss is before fees. Peak gain and worst dip come from prices observed while the app was watching.")
+    else:
+        st.write("This table needs option trades with confirmed opening and closing prices.")
+
+
 def decision_log() -> None:
+    render_trade_journal()
     st.subheader("Paper Decisions")
     recent = st.session_state.get("live_decisions", ())
     if recent:

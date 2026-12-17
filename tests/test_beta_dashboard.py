@@ -22,6 +22,12 @@ from lockean_lite.decision_report import BetaCycleReport
 APP = Path(__file__).resolve().parents[1] / "dashboard" / "app.py"
 
 
+@pytest.fixture(autouse=True)
+def private_test_journal(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCKEAN_JOURNAL_PATH", str(tmp_path / "session_journal.jsonl"))
+    monkeypatch.delenv("LOCKEAN_JOURNAL_DATABASE_URL", raising=False)
+
+
 def control(elements, label):
     return next(element for element in elements if element.label == label)
 
@@ -268,11 +274,12 @@ def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monke
     cycle.assert_not_called()
 
 def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
-    from dataclasses import field, fields, make_dataclass
+    from copy import copy
+    from dataclasses import fields, make_dataclass
     from lockean_lite.beta_session import BetaSessionConfig
 
     legacy_config = make_dataclass("LegacyBetaSessionConfig", [
-        (item.name, item.type, field(default=item.default))
+        (item.name, item.type, copy(item))
         for item in fields(BetaSessionConfig)
         if item.name not in {"signal_mode", "share_position_cap"}
     ])
@@ -640,19 +647,19 @@ def test_option_tuning_keeps_auto_session_armed_and_reaches_next_cycle(monkeypat
     app.session_state["paper_connection"] = "verified"
     app.run()
     assert control(app.slider, "Position Cap").value == 8
-    assert control(app.slider, "Option Take-Profit (%)").value == 12
-    assert control(app.slider, "Option Stop-Loss (%)").value == 15
-    limit = control(app.slider, "Max Open Option Tranches")
+    assert control(app.slider, "Target Profit (%)").value == 12
+    assert control(app.slider, "Stop-Loss (%)").value == 15
+    limit = control(app.slider, "Max Active Spread Groups")
     assert (limit.min, limit.value, limit.max) == (1, 1, 3)
-    assert control(app.slider, "Option Trailing Activation (%)").value == 8
-    assert control(app.slider, "Option Trailing Drawdown (%)").value == 4
+    assert control(app.slider, "Trailing Profit Lock Starts (%)").value == 8
+    assert control(app.slider, "Gain Pullback (percentage points)").value == 4
     control(app.button, "Start Auto-Session").click().run()
     active = app.session_state["active_auto_session"]
     for label, value in (
-        ("Position Cap", 5), ("Opening Option Cooldown (minutes)", 7),
-        ("Option Take-Profit (%)", 22), ("Option Stop-Loss (%)", 13),
-        ("Max Stop-Losses Per Day", 4), ("Max Open Option Tranches", 2),
-        ("Option Trailing Activation (%)", 9), ("Option Trailing Drawdown (%)", 5),
+        ("Position Cap", 5), ("Opening Cooldown (minutes)", 7),
+        ("Target Profit (%)", 22), ("Stop-Loss (%)", 13),
+        ("Max Stop-Losses Per Day", 4), ("Max Active Spread Groups", 2),
+        ("Trailing Profit Lock Starts (%)", 9), ("Gain Pullback (percentage points)", 5),
     ):
         control(app.slider, label).set_value(value).run()
         assert not app.exception
@@ -671,3 +678,44 @@ def test_option_tuning_keeps_auto_session_armed_and_reaches_next_cycle(monkeypat
     control(app.selectbox, "Instrument Mode").select("options_only").run()
     assert not app.exception
     assert "active_auto_session" not in app.session_state
+
+
+
+def test_beginner_tour_and_beta_navigation_guide():
+    app = open_demo()
+    assert not app.exception
+    assert any("New Here? Quick Tour" in item.value for item in app.info)
+    assert any("Where to Find It" in item.value for item in app.markdown)
+    assert any("Review & Download Results" in item.value for item in app.markdown)
+
+
+
+def test_private_trade_history_exports_and_resets(monkeypatch, paper_telemetry_broker, tmp_path):
+    from lockean_lite.trade_journal import TradeJournal, journal_id
+
+    client = paper_telemetry_broker
+    key = journal_id(client.get_account.return_value.id)
+    at = client.get_clock.return_value.timestamp.isoformat()
+    store = TradeJournal(tmp_path / "session_journal.jsonl")
+    store.append(key, [{"kind": "trade", "event_id": "example", "trade": "example", "at": at,
+                        "entry_at": at, "closed_at": at, "net_pnl": "-6", "exit_gain": "-15",
+                        "exit_reason": "Loss limit reached", "direction": "Bearish", "strategy": "Trend Following"}])
+    app = open_demo()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.button, "Refresh Paper Telemetry").click().run()
+    assert not app.exception
+    assert control(app.toggle, "Auto-Adjust Strategy Settings").value is True
+    assert {"Download Trade History (CSV)", "Download Trade History (JSON)"}.issubset(
+        {item.proto.label for item in app.get("download_button")}
+    )
+    assert any("What's Working Breakdown" in item.value for item in app.subheader)
+    table = next(item.value for item in app.dataframe if "Profit or loss before fees ($)" in item.value)
+    assert table["What happened"].tolist() == ["Loss limit reached"]
+    assert table["Profit or loss before fees ($)"].tolist() == ["-6"]
+    control(app.button, "Reset Today's Stop-Loss Counter").click().run()
+    assert not app.exception
+    assert app.session_state["stop_loss_reset_at"] == client.get_clock.return_value.timestamp
+    control(app.button, "Reset Auto-Adjustments").click().run()
+    assert not app.exception
+    assert any(row["kind"] == "tuning_reset" for row in store.read(key))

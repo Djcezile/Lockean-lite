@@ -26,3 +26,7 @@ docs/demo_evidence/*.mp4
 /lite-m*-pytest.txt
 /lite-m*-red.txt
 /lite-m*-sha256.txt
+
+# Private paper trading journal
+/data/session_journal.jsonl
+/.streamlit/secrets.toml

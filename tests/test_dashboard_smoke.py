@@ -20,6 +20,12 @@ from lockean_lite.paper_portfolio_snapshot import create_paper_portfolio_snapsho
 APP = Path(__file__).resolve().parents[1] / "dashboard" / "app.py"
 
 
+@pytest.fixture(autouse=True)
+def private_test_journal(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCKEAN_JOURNAL_PATH", str(tmp_path / "session_journal.jsonl"))
+    monkeypatch.delenv("LOCKEAN_JOURNAL_DATABASE_URL", raising=False)
+
+
 def widget(elements, label):
     return next(element for element in elements if element.label == label)
 
@@ -224,7 +230,7 @@ def test_inline_verification_launches_intraday_chart_in_both_modes(monkeypatch, 
         for key in ("paper_key", "paper_secret", "ai_key"):
             assert app.text_input(key=key).value == "fake-" + key
         assert not any("<h1>Lockean Lite" in row.value for row in app.markdown)
-        assert widget(app.expander, "? Guide & Safety Rules")
+        assert widget(app.expander, "Guide & Safety Rules")
         assert widget(app.selectbox, "Instrument Mode").value == "options_with_sh"
         assert all(len(row.value.split()) <= 8 for row in app.caption)
         spec = chart.call_args.args[0].to_dict()

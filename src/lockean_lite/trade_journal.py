@@ -1,0 +1,409 @@
+"""Account-scoped paper journal, broker reconciliation, and option tuning."""
+from collections import defaultdict, deque
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from statistics import median
+from threading import RLock
+from zoneinfo import ZoneInfo
+
+from alpaca.trading.enums import QueryOrderStatus
+from alpaca.trading.requests import GetOrdersRequest
+
+
+NEW_YORK = ZoneInfo("America/New_York")
+PROTECTED_START = date(2026, 10, 20)
+PROTECTED_END = date(2026, 12, 31)
+_LOCK = RLock()
+_EXIT_REASONS = {
+    "TAKE_PROFIT_EXIT": "Profit target reached",
+    "TRAILING_PROFIT_EXIT": "Gain fell from its peak",
+    "RISK_STOP_EXIT": "Loss limit reached",
+    "EOD_FLATTENED": "Closed near the end of the day",
+    "MANUAL_FLATTENED": "Close requested by the user",
+}
+
+
+def journal_id(value):
+    return sha256(str(value).encode()).hexdigest()
+
+
+class TradeJournal:
+    def __init__(self, path: Path, database_url: str = ""):
+        self.path = path
+        self.database_url = database_url
+
+    @contextmanager
+    def _database(self):
+        import psycopg
+
+        with psycopg.connect(self.database_url, connect_timeout=3, sslmode="verify-full", options="-c statement_timeout=3000") as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS lockean_beta_journal_v1 (
+                account TEXT NOT NULL, event_id TEXT NOT NULL, payload JSONB NOT NULL,
+                PRIMARY KEY (account, event_id))""")
+            yield conn
+
+    def read(self, account):
+        if self.database_url:
+            with self._database() as conn:
+                return [row[0] for row in conn.execute(
+                    "SELECT payload FROM lockean_beta_journal_v1 WHERE account = %s", (account,),
+                )]
+        with _LOCK:
+            return list(self._read_file(account).values())
+
+    def _read_file(self, account):
+        events = {}
+        if self.path.exists():
+            with self.path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and row.get("version") == 1 and row.get("account") == account:
+                        events[row["event_id"]] = row
+        return events
+
+    def append(self, account, events):
+        rows = {event["event_id"]: {**event, "account": account, "version": 1} for event in events}
+        if not rows:
+            return
+        if self.database_url:
+            with self._database() as conn:
+                with conn.cursor() as cursor:
+                    cursor.executemany(
+                        "INSERT INTO lockean_beta_journal_v1 VALUES (%s, %s, %s::jsonb) ON CONFLICT DO NOTHING",
+                        [(account, event_id, json.dumps(row)) for event_id, row in rows.items()],
+                    )
+        with _LOCK:
+            known = self._read_file(account)
+            lines = [json.dumps(row, separators=(",", ":")) for key, row in rows.items() if key not in known]
+            if lines:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
+                with os.fdopen(fd, "a+b") as stream:
+                    # A preceding crash can leave a short last line.
+                    prefix = b""
+                    if stream.seek(0, os.SEEK_END):
+                        stream.seek(-1, os.SEEK_END)
+                        if stream.read(1) != b"\n":
+                            prefix = b"\n"
+                    stream.write(prefix + ("\n".join(lines) + "\n").encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+
+
+def _text(value):
+    return str(getattr(value, "value", value) or "").lower()
+
+
+def _instant(value):
+    try:
+        at = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        return at if at.utcoffset() is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _number(value):
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+@dataclass(frozen=True)
+class OptionFill:
+    key: str
+    long: str
+    short: str
+    opening: bool
+    units: int
+    submitted: datetime | None
+    filled: datetime | None
+    price: Decimal | None
+
+
+def _read_fill(order):
+    if _text(getattr(order, "order_class", None)) != "mleg":
+        return None
+    order_id = getattr(order, "id", None)
+    qty = _number(getattr(order, "filled_qty", None))
+    if not order_id or qty is None or qty <= 0 or qty != qty.to_integral_value():
+        return None
+    order_legs = getattr(order, "legs", None) or ()
+    if len(order_legs) != 2:
+        return None
+    legs = {_text(getattr(leg, "position_intent", None)): leg for leg in order_legs}
+    if set(legs) == {"buy_to_open", "sell_to_open"}:
+        long, short, opening = legs["buy_to_open"], legs["sell_to_open"], True
+    elif set(legs) == {"sell_to_close", "buy_to_close"}:
+        long, short, opening = legs["sell_to_close"], legs["buy_to_close"], False
+    else:
+        return None
+    symbols = [str(getattr(item, "symbol", "")) for item in (long, short)]
+    if not all(len(symbol) == 18 and symbol.startswith("SPY") and symbol[3:9].isdigit()
+               and symbol[9] in "CP" and symbol[10:].isdigit() for symbol in symbols):
+        return None
+    if symbols[0][:10] != symbols[1][:10] or symbols[0] == symbols[1]:
+        return None
+    if (symbols[0][10:] < symbols[1][10:]) != (symbols[0][9] == "C"):
+        return None
+    ratios = [_number(getattr(item, "ratio_qty", None)) for item in (long, short)]
+    leg_sizes = [_number(getattr(item, "filled_qty", None)) for item in (long, short)]
+    if any(ratio is not None and ratio != 1 for ratio in ratios) or any(
+        size is not None and size != qty for size in leg_sizes
+    ):
+        return None
+    price = _number(getattr(order, "filled_avg_price", None))
+    # Prefer confirmed leg fills. A spread entry is a debit and a signed close price is a credit.
+    prices = [_number(getattr(item, "filled_avg_price", None)) for item in (long, short)]
+    if all(value is not None and value > 0 for value in prices) and all(
+        _number(getattr(item, "filled_qty", None)) == qty for item in (long, short)
+    ):
+        price = prices[0] - prices[1]
+    elif price is not None and not opening:
+        price = -price if price <= 0 else None
+    if opening and price is not None and price <= 0:
+        price = None
+    return OptionFill(journal_id(order_id), *symbols, opening, int(qty),
+                      _instant(getattr(order, "submitted_at", None)),
+                      _instant(getattr(order, "filled_at", None)), price)
+
+
+def latest_broker_records(records):
+    revisions = {}
+    for row in records:
+        if row["kind"] not in {"fill", "trade"}:
+            continue
+        key = row["kind"], row["trade"]
+        at = _instant(row.get("reconciled_at") or row["at"])
+        if at and (key not in revisions or at > revisions[key][0]):
+            revisions[key] = (at, row)
+    return {key: value[1] for key, value in revisions.items()}
+
+
+def _broker_revisions(records, results):
+    previous = latest_broker_records(records)
+    seen = {(row["kind"], row["trade"]) for row in results}
+    for key, row in previous.items():
+        if row["kind"] == "trade" and not row.get("retracted") and key not in seen and ("fill", row["trade"]) in seen:
+            # The entry is still in the current broker window, but its close is no longer provable.
+            results.append({**row, "retracted": True})
+    emitted = []
+    now = datetime.now(timezone.utc).isoformat()
+    for row in results:
+        old = previous.get((row["kind"], row["trade"]), {})
+        payload = {k: v for k, v in row.items() if k not in {"event_id", "version", "account", "reconciled_at"}}
+        if old and all(old.get(key) == value for key, value in payload.items()) and bool(old.get("retracted")) == bool(payload.get("retracted")):
+            continue
+        key = journal_id(json.dumps([old.get("event_id"), payload], sort_keys=True))
+        emitted.append({**payload, "reconciled_at": now, "event_id": f"{row['kind']}:{key}"})
+    return emitted
+
+
+def _unmatched_fill(order):
+    legs = (order, *(getattr(order, "legs", None) or ()))
+    if not any((_number(getattr(leg, "filled_qty", None)) or Decimal(0)) > 0 for leg in legs):
+        return None
+    return (
+        {getattr(leg, "symbol", None) for leg in legs},
+        _instant(getattr(order, "filled_at", None)),
+    )
+
+
+def broker_journal_events(client, records):
+    """Rebuild confirmed option entries and closes for locally recorded submissions."""
+    decisions = {row["order"]: row for row in records if row["kind"] == "decision" and row.get("order")}
+    if not any(row.get("option_entry", row["status"] == "SUBMITTED") for row in decisions.values()):
+        return []
+    orders = client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, nested=True))
+    if len(orders) >= 500:
+        raise ValueError("broker_history_incomplete")
+    groups = defaultdict(dict)
+    unmatched = []
+    for order in orders:
+        fill = _read_fill(order)
+        if fill:
+            groups[fill.long, fill.short][fill.key] = fill
+        elif (unknown := _unmatched_fill(order)) is not None:
+            unmatched.append(unknown)
+    output = []
+    for (long, short), by_id in groups.items():
+        fills = list(by_id.values())
+        for fill in fills:
+            decision = decisions.get(fill.key)
+            if fill.opening and fill.filled and decision and decision["status"] == "SUBMITTED":
+                output.append({
+                    "kind": "fill", "event_id": "fill:" + fill.key + (":unpriced" if fill.price is None else ""),
+                    "trade": fill.key,
+                    "at": fill.filled.isoformat(), "contracts": fill.units,
+                    "debit": str(fill.price) if fill.price is not None else None,
+                    "strategy": decision["strategy"], "strategy_key": decision.get("strategy_key"), "direction": "Bullish" if long[9] == "C" else "Bearish",
+                })
+        if any(fill.filled is None for fill in fills):
+            continue
+        fills.sort(key=lambda fill: fill.filled)
+        leg_activity = [at for symbols, at in unmatched if {long, short} & symbols]
+        if any(at is None for at in leg_activity):
+            continue
+        # After an unmatched leg trades, its open lots cannot be assigned to a spread safely.
+        first_unmatched = min(leg_activity, default=None)
+        if first_unmatched is not None:
+            fills = [fill for fill in fills if fill.filled < first_unmatched]
+        # When several entries could share the same close, never guess which lots were filled first.
+        if sum(fill.opening for fill in fills) > 1 and any(
+            before.filled >= (after.filled if after.units == 1 else after.submitted or before.filled)
+            for before, after in zip(fills, fills[1:])
+        ):
+            continue
+        open_entries = deque()
+        for fill in fills:
+            if fill.opening:
+                open_entries.append([fill, fill.units, Decimal(0), []])
+                continue
+            remaining = fill.units
+            if sum(item[1] for item in open_entries) < remaining:
+                open_entries.clear()
+                continue
+            while remaining:
+                entry, units, credit, reasons = open_entries[0]
+                matched = min(remaining, units)
+                remaining -= matched
+                units -= matched
+                credit = credit + fill.price * matched if credit is not None and fill.price is not None else None
+                exit_decision = decisions.get(fill.key, {})
+                reasons.append(_EXIT_REASONS.get(exit_decision.get("status"), "Broker confirmed a close"))
+                if units:
+                    open_entries[0] = [entry, units, credit, reasons]
+                    continue
+                open_entries.popleft()
+                decision = decisions.get(entry.key)
+                if decision is None or decision["status"] != "SUBMITTED":
+                    continue
+                cost = entry.price * entry.units if entry.price is not None else None
+                gain = (credit - cost) if credit is not None and cost is not None else None
+                output.append({
+                    "kind": "trade", "event_id": "trade:" + entry.key + (":unpriced" if gain is None else ""),
+                    "trade": entry.key,
+                    "at": fill.filled.isoformat(), "closed_at": fill.filled.isoformat(),
+                    "entry_at": entry.filled.isoformat(), "contracts": entry.units,
+                    "strategy": decision["strategy"], "strategy_key": decision.get("strategy_key"), "direction": "Bullish" if long[9] == "C" else "Bearish",
+                    "exit_reason": ", ".join(dict.fromkeys(reasons)),
+                    "net_pnl": str(gain * 100) if gain is not None else None,
+                    "exit_gain": str(gain * 100 / cost) if gain is not None else None,
+                })
+    return _broker_revisions(records, output)
+
+
+def completed_trades(records):
+    ranges = defaultdict(list)
+    for row in records:
+        if row["kind"] == "range":
+            ranges[row["trade"]].append(row)
+    latest = latest_broker_records(records)
+    result = []
+    for (kind, _), row in latest.items():
+        if kind != "trade" or row.get("retracted"):
+            continue
+        debit = _number(latest.get(("fill", row["trade"]), {}).get("debit"))
+        start, end = _instant(row["entry_at"]), _instant(row["closed_at"])
+        valid = [sample for sample in ranges[row["trade"]] if start is not None and end is not None
+                 and (at := _instant(sample["at"])) is not None and start <= at <= end]
+        high = low = None
+        if debit and valid:
+            high = (max(Decimal(sample["high_credit"]) for sample in valid) - debit) * 100 / debit
+            low = (min(Decimal(sample["low_credit"]) for sample in valid) - debit) * 100 / debit
+        result.append({**row, "peak_gain": str(high) if high is not None else None,
+                       "worst_dip": str(low) if low is not None else None})
+    return sorted(result, key=lambda row: _instant(row["closed_at"]), reverse=True)
+
+
+@dataclass(frozen=True)
+class OptionTuning:
+    contract_limit: int | None
+    paused: bool
+    target_profit: Decimal | None
+    trailing_activation: Decimal | None
+
+    def __post_init__(self):
+        if self.contract_limit not in (None, 1, 2):
+            raise ValueError("invalid_option_tuning")
+        for value, lower, upper in ((self.target_profit, 8, 20), (self.trailing_activation, 5, 15)):
+            if value is not None and (not isinstance(value, Decimal) or not value.is_finite()
+                                      or not lower <= value <= upper):
+                raise ValueError("invalid_option_tuning")
+
+
+def _eligible(row, now, after):
+    entry, closed = (_instant(row.get(name)) for name in ("entry_at", "closed_at"))
+    return (
+        entry is not None and closed is not None and entry <= closed <= now
+        and now - closed <= timedelta(days=30)
+        and (after is None or closed > after)
+        and (closed.astimezone(NEW_YORK).date() < PROTECTED_START
+             or entry.astimezone(NEW_YORK).date() > PROTECTED_END)
+        and _number(row.get("net_pnl")) is not None
+    )
+
+
+def tune_options(trades, *, now, after=None):
+    """Use confirmed results known at the time of tuning, with bounded changes."""
+    recent = sorted((row for row in trades if _eligible(row, now, after)),
+                    key=lambda row: _instant(row["closed_at"]), reverse=True)[:20]
+    if len(recent) < 8:
+        return {}
+    result = {}
+    for direction in ("Bullish", "Bearish"):
+        rows = [row for row in recent if row["direction"] == direction]
+        if len(rows) < 3:
+            continue
+        pnl = [Decimal(row["net_pnl"]) for row in rows]
+        won = sum(value for value in pnl if value > 0)
+        lost = -sum(value for value in pnl if value < 0)
+        ratio = won / lost if lost else Decimal("Infinity")
+        peaks = [value for row in rows if Decimal(row["net_pnl"]) > 0
+                 and (value := _number(row.get("peak_gain"))) is not None and value > 0]
+        peak = median(peaks).quantize(Decimal(1)) if peaks else None
+        target = min(Decimal(20), max(Decimal(8), peak - 1)) if peak is not None else None
+        activation = min(Decimal(15), max(Decimal(5), peak - 3)) if peak is not None else None
+        if activation is not None:
+            activation = min(activation, target - 1)
+        # Below 0.85 reduce exposure; a deeper loss pauses that direction.
+        fresh = now - _instant(rows[0]["closed_at"]) <= timedelta(days=7)
+        cap = (1 if ratio < Decimal(".70") else 2) if fresh and ratio < Decimal(".85") else None
+        result[direction] = OptionTuning(cap, fresh and ratio < Decimal(".50"), target, activation)
+    return result
+
+
+def trade_breakdown(trades):
+    groups = defaultdict(list)
+    for row in trades:
+        closed = _instant(row["entry_at"])
+        if closed is None or _number(row.get("net_pnl")) is None:
+            continue
+        for label, value in (("Strategy", row["strategy"]), ("Market direction", row["direction"]),
+                             ("Opening hour (Eastern)", closed.astimezone(NEW_YORK).strftime("%I %p"))):
+            groups[label, value].append(row)
+
+    def average(values, prefix, suffix=""):
+        return f"{prefix}{sum(values) / len(values):.2f}{suffix}" if values else "—"
+
+    output = []
+    for (label, value), rows in sorted(groups.items()):
+        pnl = [Decimal(row["net_pnl"]) for row in rows]
+        wins, losses = [p for p in pnl if p > 0], [p for p in pnl if p < 0]
+        peaks = [Decimal(row["peak_gain"]) for row in rows if row.get("peak_gain") is not None]
+        exits = [Decimal(row["exit_gain"]) for row in rows if row.get("exit_gain") is not None]
+        output.append({"Group": label, "Result for": value, "Trades": len(rows),
+                       "Win rate": f"{len(wins) / len(rows):.0%}", "Average win": average(wins, "$"),
+                       "Average loss": average(losses, "$"), "Average peak gain": average(peaks, "", "%"),
+                       "Average exit gain": average(exits, "", "%"), "Profit or loss": f"${sum(pnl):,.2f}"})
+    return output
