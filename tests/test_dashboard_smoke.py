@@ -314,7 +314,7 @@ def test_execution_style_and_pdt_counter_in_paper_workspace(monkeypatch):
     assert widget(app.slider, "Max Stop-Losses Per Day").value == 1
     assert any("Stop-Losses Used Today: 1 / 1" in row.value for row in app.caption)
     cap = widget(app.slider, "Position Cap")
-    assert (cap.value, cap.max) == (10, 25)
+    assert (cap.value, cap.max) == (8, 25)
     widget(app.selectbox, "Execution Style").select("active_scalp").run()
     assert not app.exception
     assert any("Small-Account Protection (< $25k)" in row.value for row in app.markdown)

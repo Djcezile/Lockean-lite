@@ -229,7 +229,8 @@ def test_dashboard_import_prefers_checkout_to_an_older_install(tmp_path, preload
 
     assert process.returncode == 0, process.stderr
 
-def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monkeypatch):
+@pytest.mark.parametrize("cancel_by", ["button", "slider", "upgrade"])
+def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monkeypatch, cancel_by):
     from lockean_lite.paper_portfolio_snapshot import create_paper_portfolio_snapshot
 
     now = datetime.now(timezone.utc)
@@ -254,7 +255,14 @@ def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monke
     assert app.session_state["queued_paper_cycle"] == clock.next_open
     cycle.assert_not_called()
 
-    control(app.button, "Cancel Queued Cycle").click().run()
+    if cancel_by == "slider":
+        control(app.slider, "Position Cap").set_value(9).run()
+    elif cancel_by == "upgrade":
+        del app.session_state["option_trailing_policy_v1"]
+        app.run()
+        assert any("Scheduled actions paused after upgrade" in warning.value for warning in app.warning)
+    else:
+        control(app.button, "Cancel Queued Cycle").click().run()
     assert not app.exception
     assert "queued_paper_cycle" not in app.session_state
     cycle.assert_not_called()
@@ -489,7 +497,7 @@ def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeyp
     monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", monitor)
     client = paper_telemetry_broker
 
-    def decide(config, *, monitor_share_exits, profit_state):
+    def decide(config, *, monitor_share_exits, profit_state, option_profit_state):
         assert monitor_share_exits
         client.get_account.return_value.equity = "100210"
         return BetaCycleReport("HOLD", "test_hold", "No entry.")
@@ -621,3 +629,45 @@ def test_auto_session_keeps_running_after_stop_submission(monkeypatch, paper_tel
     assert not app.exception
     assert cycle.call_count == 2
     assert not app.session_state["active_auto_session"].exit_only
+
+
+
+def test_option_tuning_keeps_auto_session_armed_and_reaches_next_cycle(monkeypatch, paper_telemetry_broker):
+    cycle = Mock(return_value=BetaCycleReport("HOLD", "test_hold", "No entry."))
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", Mock(return_value=None))
+    app = open_demo()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    assert control(app.slider, "Position Cap").value == 8
+    assert control(app.slider, "Option Take-Profit (%)").value == 12
+    assert control(app.slider, "Option Stop-Loss (%)").value == 15
+    limit = control(app.slider, "Max Open Option Tranches")
+    assert (limit.min, limit.value, limit.max) == (1, 1, 3)
+    assert control(app.slider, "Option Trailing Activation (%)").value == 8
+    assert control(app.slider, "Option Trailing Drawdown (%)").value == 4
+    control(app.button, "Start Auto-Session").click().run()
+    active = app.session_state["active_auto_session"]
+    for label, value in (
+        ("Position Cap", 5), ("Opening Option Cooldown (minutes)", 7),
+        ("Option Take-Profit (%)", 22), ("Option Stop-Loss (%)", 13),
+        ("Max Stop-Losses Per Day", 4), ("Max Open Option Tranches", 2),
+        ("Option Trailing Activation (%)", 9), ("Option Trailing Drawdown (%)", 5),
+    ):
+        control(app.slider, label).set_value(value).run()
+        assert not app.exception
+        assert app.session_state["active_auto_session"] == active
+
+    paper_telemetry_broker.get_clock.return_value.timestamp += timedelta(seconds=active.cadence_seconds)
+    app.run()
+    assert not app.exception
+    assert cycle.call_count == 2
+    settings = cycle.call_args.args[0]
+    assert (settings.max_position_cap, settings.opening_option_cooldown_minutes) == (5, 7)
+    assert (settings.option_take_profit_pct, settings.option_stop_loss_pct) == (22, 13)
+    assert (settings.max_daily_stop_losses, settings.max_open_option_tranches) == (4, 2)
+    assert (settings.option_trailing_activate_pct, settings.option_trailing_drawdown_pct) == (9, 5)
+
+    control(app.selectbox, "Instrument Mode").select("options_only").run()
+    assert not app.exception
+    assert "active_auto_session" not in app.session_state

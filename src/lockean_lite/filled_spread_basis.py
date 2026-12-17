@@ -1,5 +1,5 @@
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -32,6 +32,7 @@ class SpreadBasisRecoveryResult:
         tuple[Decimal, ...],
     ]
     diagnostics: SpreadBasisRecoveryDiagnostics
+    open_lot_order_ids: dict[frozenset[str], tuple[str | None, ...]] = field(default_factory=dict)
 
 
 def _decimal(value) -> Decimal:
@@ -125,9 +126,42 @@ def _entry_debit(order) -> tuple[Decimal, bool, bool]:
     return Decimal("0"), filled_avg_missing, False
 
 
+def _verified_fill_times(rows):
+    """Use broker fill order where FIFO can change which entry IDs survive."""
+    by_structure = defaultdict(list)
+    for order, structure, purpose, reason in rows:
+        if reason is None and _integral_filled_units(order) > 0:
+            by_structure[structure].append((order, purpose))
+
+    verified = {}
+    ambiguous = set()
+    for structure, events in by_structure.items():
+        if sum(purpose == "entry" for _, purpose in events) < 2 or not any(
+            purpose == "exit" for _, purpose in events
+        ):
+            continue
+        ranges = []
+        for order, _ in events:
+            end = getattr(order, "filled_at", None)
+            # A multi-contract order may have partially filled anytime before its last fill.
+            start = end if _integral_filled_units(order) == 1 else getattr(order, "submitted_at", None)
+            if any(not isinstance(t, datetime) or t.utcoffset() is None for t in (start, end)) or start > end:
+                break
+            ranges.append((start, end, order))
+        ranges.sort(key=lambda event: event[1])
+        if len(ranges) != len(events) or any(
+            earlier[1] >= later[0] for earlier, later in zip(ranges, ranges[1:])
+        ):
+            ambiguous.add(structure)
+        else:
+            verified.update((id(order), end) for _, end, order in ranges)
+    return verified, ambiguous
+
+
 def recover_open_spread_entry_basis(
     *,
     trading_client,
+    verify_tranche_chronology: bool = False,
 ) -> SpreadBasisRecoveryResult:
     """Recover remaining open debit lots and explain the recovery path.
 
@@ -135,6 +169,9 @@ def recover_open_spread_entry_basis(
     legs, reconstructs exact two-leg MLEG structures, and consumes filled
     closing lots FIFO. Any structure with incomplete history is omitted so
     callers can fail closed rather than invent an entry basis.
+
+    Beta tranche tracking requests fill-time ordering. If surviving entry IDs
+    cannot be proved, only legacy cost basis is returned for those structures.
     """
 
     orders = trading_client.get_orders(
@@ -145,12 +182,9 @@ def recover_open_spread_entry_basis(
         )
     )
 
-    ordered = sorted(
-        orders,
-        key=lambda order: _normalize_datetime(
-            getattr(order, "submitted_at", None)
-        ),
-    )
+    rows = [(order, *_classify_mleg_order(order)) for order in orders]
+    verified, ambiguous = _verified_fill_times(rows) if verify_tranche_chronology else ({}, set())
+    rows.sort(key=lambda row: verified.get(id(row[0]), _normalize_datetime(getattr(row[0], "submitted_at", None))))
 
     lots = defaultdict(list)
     complete = defaultdict(lambda: True)
@@ -164,9 +198,7 @@ def recover_open_spread_entry_basis(
     limit_price_fallback_entries = 0
     fifo_underflow_structures: set[frozenset[str]] = set()
 
-    for order in ordered:
-        structure, purpose, reason = _classify_mleg_order(order)
-
+    for order, structure, purpose, reason in rows:
         if reason == "position_intent_missing":
             missing_position_intent_orders += 1
             if structure is not None:
@@ -205,8 +237,9 @@ def recover_open_spread_entry_basis(
                 # fail-closed even when a later entry looks valid.
                 continue
 
+            order_id = getattr(order, "id", None)
             for _ in range(units):
-                lots[structure].append(price)
+                lots[structure].append((price, str(order_id) if order_id else None))
             continue
 
         exit_orders_recognized += 1
@@ -220,14 +253,17 @@ def recover_open_spread_entry_basis(
 
     recovered = {}
     open_lots_by_structure = {}
+    open_lot_order_ids = {}
     for structure, remaining_lots in lots.items():
         if not complete[structure] or not remaining_lots:
             continue
-        immutable_lots = tuple(remaining_lots)
-        open_lots_by_structure[structure] = immutable_lots
+        prices, order_ids = zip(*remaining_lots)
+        if verify_tranche_chronology and structure not in ambiguous:
+            open_lot_order_ids[structure] = order_ids
+        open_lots_by_structure[structure] = prices
         recovered[structure] = (
-            sum(immutable_lots, start=Decimal("0"))
-            / Decimal(len(immutable_lots))
+            sum(prices, start=Decimal("0"))
+            / Decimal(len(prices))
         )
 
     diagnostics = SpreadBasisRecoveryDiagnostics(
@@ -257,6 +293,7 @@ def recover_open_spread_entry_basis(
         basis_by_structure=recovered,
         open_lots_by_structure=open_lots_by_structure,
         diagnostics=diagnostics,
+        open_lot_order_ids=open_lot_order_ids,
     )
 
 

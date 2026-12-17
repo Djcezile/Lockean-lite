@@ -160,6 +160,7 @@ _HOLD_MESSAGES = {
     "option_natural_debit_invalid": "The natural debit does not fit the spread width and price buffer.",
     "no_shares_to_flatten": "No managed shares or spreads to close.",
     "pending_open_order": "An open order blocks entry. No AI request was sent.",
+    "option_tranche_limit_reached": "The account already holds the allowed number of open option entries.",
     "spread_close_pending": "A pending order needs reconciliation. Check open positions.",
     "market_closed": "Alpaca reports that the market is closed.",
     "post_exit_cooldown": "New entries are paused after a recent paper share exit.",
@@ -177,7 +178,7 @@ class BetaSessionConfig:
     alpaca_secret: str = field(default="", repr=False)
     openai_key: str = field(default="", repr=False)
     symbol: str = "SPY"
-    max_position_cap: int = 10
+    max_position_cap: int = 8
     daily_loss_halt: Decimal = Decimal("750")
     alpaca_base_url: str = field(default=PAPER_ALPACA_URL, repr=False)
     maximum_allowed_loss: Decimal = Decimal("150")
@@ -195,8 +196,11 @@ class BetaSessionConfig:
     new_entry_cutoff_minutes: int = 30
     max_tranches: int = 2
     instrument_mode: str = "options_with_sh"
-    option_take_profit_pct: Decimal = Decimal("35")
-    option_stop_loss_pct: Decimal = Decimal("25")
+    option_take_profit_pct: Decimal = Decimal("12")
+    option_stop_loss_pct: Decimal = Decimal("15")
+    max_open_option_tranches: int = 1
+    option_trailing_activate_pct: Decimal = Decimal("8")
+    option_trailing_drawdown_pct: Decimal = Decimal("4")
     execution_style: str = "auto"
     max_daily_stop_losses: int | None = None
     opening_option_cooldown_minutes: int = 5
@@ -227,14 +231,24 @@ class ExecutionProfile:
 def execution_profile(config, equity: Decimal) -> ExecutionProfile:
     if not equity.is_finite() or equity < 0 or config.execution_style not in EXECUTION_STYLES:
         raise ValueError("invalid_execution_profile")
+    option_take, option_stop, _, _ = _option_profit_levels(config)
     if equity >= PDT_EQUITY_THRESHOLD and config.execution_style != "pdt_swing":
-        return ExecutionProfile(False, Decimal(18), Decimal(15), Decimal(".0050"), Decimal(".0045"),
+        return ExecutionProfile(False, option_take, option_stop, Decimal(".0050"), Decimal(".0045"),
                                 Decimal(".0025"), Decimal(".0015"), 180,
                                 _stop_loss_limit(config, default=3))
     take, trail = _share_profit_levels(config)
-    return ExecutionProfile(True, Decimal(config.option_take_profit_pct), Decimal(config.option_stop_loss_pct),
+    return ExecutionProfile(True, option_take, option_stop,
                             take, None, Decimal(".005"), trail, max(900, config.post_exit_cooldown_seconds),
                             _stop_loss_limit(config, default=1))
+
+
+def _option_profit_levels(config):
+    rates = (config.option_take_profit_pct, config.option_stop_loss_pct,
+             config.option_trailing_activate_pct, config.option_trailing_drawdown_pct)
+    if not all(isinstance(rate, (int, Decimal)) and type(rate) is not bool
+               and Decimal(rate).is_finite() and 0 < rate <= 100 for rate in rates):
+        raise ValueError("invalid_profit_protection")
+    return tuple(Decimal(rate) for rate in rates)
 
 
 def _stop_loss_limit(config, *, default):
@@ -870,16 +884,42 @@ def _flatten_shares(trading, *, config, symbols=PAPER_SHARE_SYMBOLS, action: str
     )
 
 
-def managed_spy_spreads(trading, snapshot):
-    if not any(p.symbol != "SPY" and _has_symbol(p, "SPY") for p in getattr(snapshot, "positions", ())):
+def _spy_option_symbols(snapshot):
+    return {p.symbol for p in getattr(snapshot, "positions", ())
+            if p.symbol != "SPY" and _has_symbol(p, "SPY") and p.qty != 0}
+
+
+def managed_spy_spreads(trading, snapshot, *, history=None):
+    if not _spy_option_symbols(snapshot):
         return ()
-    history = recover_open_spread_entry_basis(trading_client=trading)
+    if history is None:
+        history = recover_open_spread_entry_basis(trading_client=trading, verify_tranche_chronology=True)
     state = identify_history_reconciled_debit_spreads(snapshot=snapshot, recovery_result=history)
     # Never close netted-away legs of overlapping structures.
     quantities = {p.symbol: p.qty for p in snapshot.positions}
     return tuple(spread for spread in state.spreads if spread.underlying == "SPY"
                  and quantities.get(spread.long_symbol, 0) >= spread.contracts
                  and quantities.get(spread.short_symbol, 0) <= -spread.contracts)
+
+
+def _option_tranche_reason(trading, snapshot, limit):
+    symbols = _spy_option_symbols(snapshot)
+    if not symbols:
+        return "spread_inventory_unreconciled" if snapshot.managed_spreads else None
+
+    history = recover_open_spread_entry_basis(trading_client=trading, verify_tranche_chronology=True)
+    spreads = managed_spy_spreads(trading, snapshot, history=history)
+    if {symbol for spread in spreads for symbol in (spread.long_symbol, spread.short_symbol)} != symbols:
+        return "spread_inventory_unreconciled"
+
+    entry_ids = set()
+    for spread in spreads:
+        structure = frozenset((spread.long_symbol, spread.short_symbol))
+        lot_order_ids = history.open_lot_order_ids.get(structure, ())
+        if len(lot_order_ids) != spread.contracts or None in lot_order_ids:
+            return "spread_inventory_unreconciled"
+        entry_ids.update(lot_order_ids)
+    return "option_tranche_limit_reached" if len(entry_ids) >= limit else None
 
 
 def _open_orders(trading):
@@ -929,7 +969,8 @@ def _close_quote(trading, options, spread):
 
 def _submit_vertical_close(trading, config, spread, credit, action, oldest):
     strategy = {"EOD_FLATTENED": "option_eod", "MANUAL_FLATTENED": "option_manual",
-                "RISK_STOP_EXIT": "option_stop_loss", "TAKE_PROFIT_EXIT": "option_take_profit"}[action]
+                "RISK_STOP_EXIT": "option_stop_loss", "TAKE_PROFIT_EXIT": "option_take_profit",
+                "TRAILING_PROFIT_EXIT": "option_take_profit"}[action]
     expiration = datetime.strptime(spread.expiration_code, "%y%m%d").date()
     proposal = TradeProposal(str(uuid4()), "SPY", strategy, spread.contracts, (
         OptionLeg(spread.option_type, spread.long_strike, expiration, "sell"),
@@ -961,7 +1002,7 @@ def _submit_vertical_close(trading, config, spread, credit, action, oldest):
     if not result.submitted:
         return _hold(result.reason)
     return BetaCycleReport(
-        action, strategy + "_submitted",
+        action, "option_trailing_profit_submitted" if action == "TRAILING_PROFIT_EXIT" else strategy + "_submitted",
         f"Submitted close for {spread.contracts} SPY {spread.option_type} spread(s). Verify fills in broker orders.",
         result.execution_proof.broker_order_id if result.execution_proof else None,
         authority_status="AUTHORIZED", receipt_fingerprint=receipt.proposal_fingerprint,
@@ -995,11 +1036,37 @@ def _stale_spread_exit(order, spread, stale_before):
     )
 
 
-def _monitor_options(trading, config, resources, action=None):
+@dataclass(frozen=True)
+class OptionProfitState:
+    peak_return_pct: Decimal
+    activated: bool
+    exit_triggered: bool
+
+
+OptionProfitKey = tuple[frozenset[str], frozenset[str], Decimal]
+
+
+def _option_trailing_trigger(state, identity, change, activate, drawdown):
+    previous = state.get(identity)
+    peak = max(previous.peak_return_pct, change) if previous else change
+    activated = peak >= activate or bool(previous and previous.activated)
+    triggered = bool(previous and previous.exit_triggered) or (activated and peak - change >= drawdown)
+    state[identity] = OptionProfitState(peak, activated, triggered)
+    return "TRAILING_PROFIT_EXIT" if triggered else None
+
+
+def _monitor_options(trading, config, resources, action=None, *, profit_state=None):
+    if profit_state is None:
+        profit_state = {}
     snapshot = read_live_paper_portfolio_snapshot(trading_client=trading)
-    if not any(p.symbol != "SPY" and _has_symbol(p, "SPY") for p in getattr(snapshot, "positions", ())):
+    symbols = _spy_option_symbols(snapshot)
+    for key in tuple(profit_state):
+        if not key[0] <= symbols:
+            del profit_state[key]
+    if not symbols:
         return None
-    spreads = managed_spy_spreads(trading, snapshot)
+    history = recover_open_spread_entry_basis(trading_client=trading, verify_tranche_chronology=True)
+    spreads = managed_spy_spreads(trading, snapshot, history=history)
     if not spreads:
         return _hold("spread_inventory_unreconciled", "Check unmatched SPY option legs in Alpaca Paper.")
     timeout = config.stale_exit_cancel_seconds
@@ -1030,6 +1097,7 @@ def _monitor_options(trading, config, resources, action=None):
     resources.callback(_close_client, options._session.close)
     configure_beta_alpaca_timeouts(options)
     profile = _read_execution_profile(config, trading.get_account())
+    _, _, activate, drawdown = _option_profit_levels(config)
     candidates = []
     issue = None
     for spread in spreads:
@@ -1045,6 +1113,14 @@ def _monitor_options(trading, config, resources, action=None):
         change = (credit - basis) * 100 / basis
         trigger = action
         if trigger is None:
+            structure = frozenset((spread.long_symbol, spread.short_symbol))
+            order_ids = history.open_lot_order_ids.get(structure, ())
+            if order_ids and None not in order_ids:
+                identity = (structure, frozenset(order_ids), basis)
+                for key in tuple(profit_state):
+                    if key[0] == structure and key != identity:
+                        del profit_state[key]
+                trigger = _option_trailing_trigger(profit_state, identity, change, activate, drawdown)
             if change <= -profile.option_stop:
                 trigger = "RISK_STOP_EXIT"
             elif change >= profile.option_take:
@@ -1402,7 +1478,8 @@ def _monitor_share_exits(
 
 
 def monitor_beta_share_exits(
-    config: BetaSessionConfig, profit_state: dict[str, ShareProfitState],
+    config: BetaSessionConfig, profit_state: dict[str, ShareProfitState], *,
+    option_profit_state: dict[OptionProfitKey, OptionProfitState] | None = None,
 ) -> BetaCycleReport | None:
     """Evaluate share and option exits between decisions, with no entry path."""
     if not config.alpaca_key.strip() or not config.alpaca_secret.strip():
@@ -1421,7 +1498,7 @@ def monitor_beta_share_exits(
             configure_beta_alpaca_timeouts(stock)
             report = _monitor_share_exits(trading, stock, now, config, profit_state)
             if report is None or report.status == "HOLD":
-                report = _monitor_options(trading, config, resources) or report
+                report = _monitor_options(trading, config, resources, profit_state=option_profit_state) or report
             if market.reason == "new_entry_cutoff" and (
                 report is None or report.reason in {"share_close_pending_order", "spread_close_pending"}
             ):
@@ -1708,6 +1785,7 @@ def run_single_beta_cycle(
     config: BetaSessionConfig, *, completed_through: date | None = None,
     expiration: date | None = None, eod_only: bool = False, monitor_share_exits: bool = False,
     profit_state: dict[str, ShareProfitState] | None = None,
+    option_profit_state: dict[OptionProfitKey, OptionProfitState] | None = None,
 ) -> BetaCycleReport:
     """Evaluate one SPY paper entry using explicit credentials and no scheduler."""
     if not all(isinstance(value, str) and value.strip() for value in (
@@ -1758,9 +1836,12 @@ def run_single_beta_cycle(
         take_profit_rate, _ = _share_profit_levels(config)
     except (ArithmeticError, ValueError):
         return _hold("invalid_profit_protection", "Select a valid take-profit and trailing stop percentage.")
-    if not all(isinstance(rate, (int, Decimal)) and type(rate) is not bool and Decimal(rate).is_finite() and 0 < rate <= 100
-               for rate in (config.option_take_profit_pct, config.option_stop_loss_pct)):
+    try:
+        _option_profit_levels(config)
+    except ValueError:
         return _hold("invalid_profit_protection")
+    if type(config.max_open_option_tranches) is not int or not 1 <= config.max_open_option_tranches <= 3:
+        return _hold("invalid_option_tranche_limit", "Select an option tranche limit from 1 to 3.")
     if type(config.stale_entry_cancel_seconds) is not int or config.stale_entry_cancel_seconds <= 0:
         return _hold("invalid_stale_entry_timeout", "The stale entry cutoff must be a positive number of seconds.")
     if (
@@ -1799,7 +1880,9 @@ def run_single_beta_cycle(
                     trading, stock, clock_time, config, profit_state if profit_state is not None else {},
                 )
                 if exit_report is None or exit_report.status == "HOLD":
-                    exit_report = _monitor_options(trading, config, resources) or exit_report
+                    exit_report = _monitor_options(
+                        trading, config, resources, profit_state=option_profit_state,
+                    ) or exit_report
                 if exit_report is not None:
                     return exit_report
             if not market.allowed:
@@ -1889,7 +1972,10 @@ def run_single_beta_cycle(
             level = getattr(trading.get_account(), "options_trading_level", None)
             no_options = snapshot.options_buying_power <= 0 or (level is not None and int(level) < 3)
             force_sh = fallback and (no_options or bool(held & {"SPY", "SH"}))
-
+            if config.instrument_mode == "options_only":
+                reason = _option_tranche_reason(trading, snapshot, config.max_open_option_tranches)
+                if reason:
+                    return _hold(reason)
 
             def inference_block():
                 held = {pos.symbol for pos in getattr(snapshot, "positions", ())}
@@ -2001,6 +2087,9 @@ def run_single_beta_cycle(
                     raise _BearishSignal("Bearish SPY signal, no eligible put spread.")
                 if no_options:
                     raise ValueError("options_level_insufficient")
+                reason = _option_tranche_reason(trading, snapshot, config.max_open_option_tranches)
+                if reason:
+                    raise ValueError(reason)
                 now = retry_clock(trading.get_clock).timestamp
                 cooling, spread_cap = opening_option_limits(config, now)
                 if cooling:
@@ -2141,10 +2230,15 @@ def run_single_beta_cycle(
                         select_fresh=fresh_candidates if quotes and not no_options else None,
                     )
             def recheck_spy_entry():
+                if sized is not None and _open_orders(trading):
+                    return PortfolioEntryDecision(False, "pending_open_order")
                 gate = recheck_entry()
                 if not gate.allowed:
                     return gate
                 if sized is not None:
+                    reason = _option_tranche_reason(trading, snapshot, config.max_open_option_tranches)
+                    if reason:
+                        return PortfolioEntryDecision(False, reason)
                     if not quote_check(sized):
                         return PortfolioEntryDecision(False, "option_quote_invalid")
                     now = retry_clock(trading.get_clock).timestamp

@@ -1247,11 +1247,11 @@ def test_no_inference_for_locked_share_inventory(beta, mode, tranches, floor):
     ("put", "SPY240105P00475000", "SPY240105P00470000"),
 ])
 @pytest.mark.parametrize("bid,eod,expected,style", [
-    ("2.35", False, "TAKE_PROFIT_EXIT", "pdt_swing"),
-    ("1.75", False, "RISK_STOP_EXIT", "pdt_swing"),
+    ("2.12", False, "TAKE_PROFIT_EXIT", "pdt_swing"),
+    ("1.85", False, "RISK_STOP_EXIT", "pdt_swing"),
     ("2.00", True, "EOD_FLATTENED", "pdt_swing"),
     ("2.00", False, None, "pdt_swing"),
-    ("2.176", False, "TAKE_PROFIT_EXIT", "active_scalp"),
+    ("2.12", False, "TAKE_PROFIT_EXIT", "active_scalp"),
     ("1.85", False, "RISK_STOP_EXIT", "active_scalp"),
     ("0.99", True, "EOD_FLATTENED", "active_scalp"),
 ])
@@ -1314,7 +1314,7 @@ def test_monitor_reconciled_option_close(beta, monkeypatch, kind, long, short, b
 
 @pytest.mark.parametrize("bearish", [True, False])
 @pytest.mark.parametrize("small", [True, False])
-@pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise", "opening", "trend_block", "trend_flip", "quote_ages"])
+@pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise", "opening", "trend_block", "trend_flip", "quote_ages", "tranche_appears"])
 def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, small, mode):
     import json
 
@@ -1390,6 +1390,8 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     def resolve(request):
         if mode == "budget_rise":
             client.get_account.return_value.cash = "100"
+        if mode == "tranche_appears":
+            option_tranche_inventory(beta, 1)
         return SimpleNamespace(option_contracts=[
             SimpleNamespace(symbol=sym, tradable=True, underlying_symbol="SPY", expiration_date=expiry,
                             type=kind, strike_price=k) for sym, k in zip(symbols, strikes)])
@@ -1401,6 +1403,10 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
         assert module.bear_put_trend_block.call_count == (1 if mode == "trend_block" else 2)
         if mode == "trend_block":
             client.get_option_contracts.assert_not_called()
+        client.submit_order.assert_not_called()
+        return
+    if mode == "tranche_appears":
+        assert result.reason == "option_tranche_limit_reached"
         client.submit_order.assert_not_called()
         return
     if mode in ("stale", "budget_rise") or (mode == "quote_ages" and bearish):
@@ -1486,7 +1492,7 @@ def test_active_scalp_profile_and_low_equity_override():
     assert small.pdt_limited and small.cooldown_seconds == 900
     active = execution_profile(config(), Decimal("25000"))
     assert not active.pdt_limited and active.cooldown_seconds == 180
-    assert (active.option_take, active.option_stop) == (18, 15)
+    assert (active.option_take, active.option_stop) == (12, 15)
     assert (active.share_take, active.share_stop, active.share_ratchet, active.share_trail) == tuple(
         map(Decimal, ("0.0050", "0.0045", "0.0025", "0.0015"))
     )
@@ -1806,4 +1812,162 @@ def test_opening_cooldown_can_be_disabled_without_removing_opening_cap():
     assert opening_option_limits(config(), start + timedelta(minutes=4)) == (True, 1)
     assert opening_option_limits(config(), start + timedelta(minutes=5)) == (False, 1)
     assert opening_option_limits(config(opening_option_cooldown_minutes=0), start) == (False, 1)
-    assert opening_option_limits(config(), start + timedelta(minutes=15)) == (False, 10)
+    assert opening_option_limits(config(), start + timedelta(minutes=15)) == (False, 8)
+
+
+
+def option_tranche_inventory(beta, tranches):
+    module, _, _, client = beta
+    long, short = "SPY240105C00470000", "SPY240105C00475000"
+    positions = [SimpleNamespace(symbol=long, qty=Decimal(2 * tranches)),
+                 SimpleNamespace(symbol=short, qty=Decimal(-2 * tranches))]
+    snapshot = module.read_live_paper_portfolio_snapshot.return_value
+    snapshot.positions = positions
+    snapshot.managed_spreads = 2 * tranches
+    entries = [
+        SimpleNamespace(id=f"entry-{i}", order_class="mleg", filled_qty="2", filled_avg_price="1.00",
+                        submitted_at=NOW - timedelta(minutes=10) + timedelta(seconds=2 * i),
+                        filled_at=NOW - timedelta(minutes=10) + timedelta(seconds=2 * i + 1),
+                        legs=[SimpleNamespace(symbol=long, position_intent="buy_to_open"),
+                              SimpleNamespace(symbol=short, position_intent="sell_to_open")])
+        for i in range(tranches)
+    ]
+    client.get_orders.side_effect = lambda *, filter: entries if filter.status == "closed" else []
+    return long, short, entries
+
+
+@pytest.mark.parametrize("tranches,limit,expected", [
+    (1, None, "option_tranche_limit_reached"),
+    (1, 2, "agent_declined_trade"),
+    (2, 2, "option_tranche_limit_reached"),
+    (2, 3, "agent_declined_trade"),
+])
+def test_option_tranche_limit_counts_open_orders_not_contracts_or_unique_strikes(beta, tranches, limit, expected):
+    _, _, cycle, client = beta
+    option_tranche_inventory(beta, tranches)
+    settings = {} if limit is None else {"max_open_option_tranches": limit}
+    assert run(config(instrument_mode="options_only", **settings)).reason == expected
+    assert cycle.called == (expected == "agent_declined_trade")
+    client.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("peak,pullback", [("1.10", "1.06"), ("1.15", "1.11")])
+def test_option_trailing_exit_uses_peak_percentage_points_and_signed_close(beta, peak, pullback):
+    module, _, cycle, client = beta
+    configure_mock_share_positions(beta, [])
+    long, short, _ = option_tranche_inventory(beta, 1)
+    options = module.OptionHistoricalDataClient.return_value
+
+    def observe(credit):
+        options.get_option_latest_quote.return_value = {
+            long: SimpleNamespace(symbol=long, bid_price=str(1 + Decimal(credit)), ask_price="2.50", timestamp=NOW),
+            short: SimpleNamespace(symbol=short, bid_price=".99", ask_price="1", timestamp=NOW),
+        }
+        return module.monitor_beta_share_exits(config(option_take_profit_pct=Decimal(20)), {}, option_profit_state=state)
+
+    state = {}
+    assert observe("1.07") is None
+    assert observe(peak) is None
+    assert observe(Decimal(pullback) + Decimal(".01")) is None
+    client.submit_order.assert_not_called()
+    report = observe(pullback)
+    assert report.status == "TRAILING_PROFIT_EXIT"
+    assert report.authority_status == "AUTHORIZED" and len(report.receipt_fingerprint) == 64
+    order = client.submit_order.call_args.kwargs["order_data"]
+    assert (order.qty, order.limit_price) == (2, -float(pullback))
+    assert order.client_order_id.startswith("lockean-tp-call-")
+    cycle.assert_not_called()
+
+
+
+def test_unreconciled_option_inventory_blocks_new_tranches(beta):
+    module, _, cycle, client = beta
+    long, _, _ = option_tranche_inventory(beta, 1)
+    module.read_live_paper_portfolio_snapshot.return_value.positions = [
+        SimpleNamespace(symbol=long, qty=Decimal(2)),
+    ]
+    assert run(config(instrument_mode="options_only")).reason == "spread_inventory_unreconciled"
+    cycle.assert_not_called()
+    client.submit_order.assert_not_called()
+
+
+def test_closed_option_tranche_releases_capacity(beta):
+    module, _, cycle, client = beta
+    long, short, entries = option_tranche_inventory(beta, 2)
+    snapshot = module.read_live_paper_portfolio_snapshot.return_value
+    snapshot.managed_spreads = 2
+    snapshot.positions[0].qty = Decimal(2)
+    snapshot.positions[1].qty = Decimal(-2)
+    entries.append(SimpleNamespace(
+        id="external-close", order_class="mleg", filled_qty="2",
+        submitted_at=NOW - timedelta(minutes=5), filled_at=NOW - timedelta(minutes=4),
+        legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close"),
+              SimpleNamespace(symbol=short, position_intent="buy_to_close")],
+    ))
+    assert run(config(instrument_mode="options_only", max_open_option_tranches=2)).reason == "agent_declined_trade"
+    cycle.assert_called_once()
+    client.submit_order.assert_not_called()
+
+
+def test_trailing_option_exit_reprices_after_stale_cancel_without_reusing_peak_on_reopen(beta):
+    module, _, _, client = beta
+    configure_mock_share_positions(beta, [])
+    long, short, entries = option_tranche_inventory(beta, 1)
+    orders = []
+    client.get_orders.side_effect = lambda *, filter: entries if filter.status == "closed" else orders
+    options = module.OptionHistoricalDataClient.return_value
+
+    def observe(credit):
+        options.get_option_latest_quote.return_value = {
+            long: SimpleNamespace(symbol=long, bid_price=str(1 + Decimal(credit)), ask_price="2.50", timestamp=NOW),
+            short: SimpleNamespace(symbol=short, bid_price=".99", ask_price="1", timestamp=NOW),
+        }
+        return module.monitor_beta_share_exits(config(), {}, option_profit_state=state)
+
+    state = {}
+    assert observe("1.10") is None
+    assert observe("1.06").status == "TRAILING_PROFIT_EXIT"
+    stale = SimpleNamespace(
+        id="stale-exit", order_class="mleg", type="limit", status="new",
+        submitted_at=NOW - timedelta(seconds=31), filled_qty="0",
+        legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close", filled_qty="0"),
+              SimpleNamespace(symbol=short, position_intent="buy_to_close", filled_qty="0")],
+    )
+    orders.append(stale)
+    client.get_order_by_id.return_value = stale
+    assert observe("1.07").status == "STALE_EXIT_CANCELED"
+    client.cancel_order_by_id.assert_called_once_with(stale.id)
+    orders.clear()
+    assert observe("1.07").status == "TRAILING_PROFIT_EXIT"
+    assert client.submit_order.call_args.kwargs["order_data"].limit_price == -1.07
+
+    entries[0].id = "new-entry-after-close"
+    assert observe("1.02") is None
+    assert len(state) == 1
+    assert client.submit_order.call_count == 2
+
+
+
+@pytest.mark.parametrize("has_fill_time, expected", [
+    (True, "option_tranche_limit_reached"),
+    (False, "spread_inventory_unreconciled"),
+])
+def test_option_tranches_use_fill_order_and_require_unambiguous_history(beta, has_fill_time, expected):
+    module, _, cycle, client = beta
+    long, short, entries = option_tranche_inventory(beta, 2)
+    # The one-contract entry was submitted first but executed after the two-contract entry.
+    entries[0].filled_qty = "1"
+    entries[0].filled_at = NOW - timedelta(minutes=8) if has_fill_time else None
+    entries.append(SimpleNamespace(
+        id="external-close", order_class="mleg", filled_qty="1",
+        submitted_at=NOW - timedelta(minutes=5), filled_at=NOW - timedelta(minutes=4),
+        legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close"),
+              SimpleNamespace(symbol=short, position_intent="buy_to_close")],
+    ))
+    snapshot = module.read_live_paper_portfolio_snapshot.return_value
+    snapshot.managed_spreads = 2
+    snapshot.positions[0].qty = Decimal(2)
+    snapshot.positions[1].qty = Decimal(-2)
+    assert run(config(instrument_mode="options_only", max_open_option_tranches=2)).reason == expected
+    cycle.assert_not_called()
+    client.submit_order.assert_not_called()

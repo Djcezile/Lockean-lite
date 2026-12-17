@@ -342,6 +342,7 @@ PLAIN_DECISIONS = {
     "small_account_cash_limit": "The spread exceeds the available swing cash budget.",
     "option_quote_invalid": "Fresh two-sided option quotes are required.",
     "spread_quote_unavailable": "No executable close credit. Check outstanding options in Alpaca.",
+    "option_tranche_limit_reached": "The account already holds the allowed number of open option entries.",
     "spread_close_pending": "An order is already open on a spread leg. Check broker fills.",
     "spread_inventory_unreconciled": "Open options could not be matched to fills. Check Alpaca.",
     "pending_open_order": "An order is still open. Further entries are paused.",
@@ -833,7 +834,7 @@ def reset_cycle_scheduling() -> None:
 
 def clear_paper_session() -> None:
     reset_cycle_scheduling()
-    for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_day_trade_status", "paper_daily_stop_losses", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "live_decisions", "backtest_result"):
+    for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_day_trade_status", "paper_daily_stop_losses", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "option_profit_state", "live_decisions", "backtest_result"):
         st.session_state.pop(name, None)
 
 
@@ -896,7 +897,7 @@ def execution_style_changed() -> None:
 
 def set_daily_stop_limit(widget_key):
     st.session_state.daily_stop_limit_override = st.session_state[widget_key]
-    reset_cycle_scheduling()
+    cancel_queued_cycle()
 
 
 def sidebar_controls() -> BetaSessionConfig:
@@ -928,14 +929,14 @@ def sidebar_controls() -> BetaSessionConfig:
             reset_cycle_scheduling()
             st.session_state.daily_loss_slider_v2 = True
         proposal_loss = st.slider(
-            "Per-Proposal Max Loss", 25, 5000, 150, step=5, format="$%d", on_change=reset_cycle_scheduling,
+            "Per-Proposal Max Loss", 25, 5000, 150, step=5, format="$%d", on_change=cancel_queued_cycle,
             help="Caps total debit for a spread or principal for a share entry.",
         )
-        daily_loss = st.slider("Daily Loss Halt", 50, 10000, 750, step=50, format="$%d", on_change=reset_cycle_scheduling)
+        daily_loss = st.slider("Daily Loss Halt", 50, 10000, 750, step=50, format="$%d", on_change=cancel_queued_cycle)
         if not st.session_state.get("share_profit_controls_v1"):
             reset_cycle_scheduling()
             st.session_state.share_profit_controls_v1 = True
-        take_profit = st.slider("Take-Profit (%)", 0.5, 5.0, 1.5, step=0.1, on_change=reset_cycle_scheduling)
+        take_profit = st.slider("Take-Profit (%)", 0.5, 5.0, 1.5, step=0.1, on_change=cancel_queued_cycle)
         allow_short = st.toggle(
             "Allow Short Selling (Long + Short)",
             value=True, on_change=reset_cycle_scheduling,
@@ -967,19 +968,32 @@ def sidebar_controls() -> BetaSessionConfig:
                 help="Counts confirmed stop exits. Daily Loss Halt still applies independently.",
             )
             opening_cooldown = st.slider(
-                "Opening Option Cooldown (minutes)", 0, 10, 5, on_change=reset_cycle_scheduling,
+                "Opening Option Cooldown (minutes)", 0, 10, 5, on_change=cancel_queued_cycle,
                 help="New option spreads pause after 9:30 a.m. ET. Zero skips the pause. "
                      "Before 9:45 a.m. ET, new entries use a total spread cap of one contract.",
             )
-            option_take = st.slider("Option Take-Profit (%)", 1, 100, 35, on_change=reset_cycle_scheduling)
-            option_stop = st.slider("Option Stop-Loss (%)", 1, 100, 25, on_change=reset_cycle_scheduling)
+            option_take = st.slider("Option Take-Profit (%)", 1, 100, 12, on_change=cancel_queued_cycle)
+            option_stop = st.slider("Option Stop-Loss (%)", 1, 100, 15, on_change=cancel_queued_cycle)
+            option_tranches = st.slider(
+                "Max Open Option Tranches", 1, 3, 1, on_change=cancel_queued_cycle,
+                help="Each filled opening order counts as one tranche, even if it contains several contracts.",
+            )
+            option_activate = st.slider(
+                "Option Trailing Activation (%)", 1, 100, 8, on_change=cancel_queued_cycle,
+                help="Starts tracking the profit lock once the spread reaches this observed gain.",
+            )
+            option_drawdown = st.slider(
+                "Option Trailing Drawdown (%)", 1, 100, 4, on_change=cancel_queued_cycle,
+                help="Requests a close when the gain falls this many percentage points from its peak. "
+                     "The fill price can differ from the observed exit threshold.",
+            )
             spread_cap = getattr(beta_session, "MAX_BETA_CONTRACTS", 5)
             position_cap = st.slider(
-                "Position Cap", 1, spread_cap, min(10, spread_cap), on_change=reset_cycle_scheduling, help="Maximum managed option spreads.",
+                "Position Cap", 1, spread_cap, min(8, spread_cap), on_change=cancel_queued_cycle, help="Maximum total option spread contracts.",
             )
-            share_cap = st.slider("SH Share Position Cap", 1, 1000, 250, on_change=reset_cycle_scheduling)
+            share_cap = st.slider("SH Share Position Cap", 1, 1000, 250, on_change=cancel_queued_cycle)
             trailing_stop = st.slider(
-                "Trailing Stop (%)", 0.2, 2.0, 0.4, step=0.1, on_change=reset_cycle_scheduling,
+                "Trailing Stop (%)", 0.2, 2.0, 0.4, step=0.1, on_change=cancel_queued_cycle,
                 help="Activates at a 0.5% observed gain. The stop floor then follows the highest observed price.",
             )
             require_trend = st.toggle(
@@ -999,6 +1013,12 @@ def sidebar_controls() -> BetaSessionConfig:
         if hasattr(config, "instrument_mode"):
             config = replace(config, instrument_mode=instrument, option_take_profit_pct=Decimal(option_take),
                              option_stop_loss_pct=Decimal(option_stop))
+        if hasattr(config, "max_open_option_tranches"):
+            config = replace(
+                config, max_open_option_tranches=option_tranches,
+                option_trailing_activate_pct=Decimal(option_activate),
+                option_trailing_drawdown_pct=Decimal(option_drawdown),
+            )
         if hasattr(config, "execution_style"):
             config = replace(config, execution_style=style)
         if hasattr(config, "opening_option_cooldown_minutes"):
@@ -1121,6 +1141,7 @@ def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True,
                 report = run_single_beta_cycle(
                     config, monitor_share_exits=True,
                     profit_state=st.session_state.setdefault("share_profit_state", {}),
+                    option_profit_state=st.session_state.setdefault("option_profit_state", {}),
                 )
             else:
                 report = run_single_beta_cycle(config)
@@ -1448,7 +1469,9 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
 
     protection = st.session_state.setdefault("share_profit_state", {})
     # Poll exits on the fragment's 10-second cadence, independently of entry cycles.
-    report = None if cutoff else beta_session.monitor_beta_share_exits(config, protection)
+    report = None if cutoff else beta_session.monitor_beta_share_exits(
+        config, protection, option_profit_state=st.session_state.setdefault("option_profit_state", {}),
+    )
     if report is not None:
         if config.auto_flatten_eod and report.reason == "end_of_day_entry_cutoff":
             st.session_state.active_auto_session = replace(session, eod_poll=now)
@@ -1547,7 +1570,9 @@ def position_lifecycle_guide() -> None:
             "for the broker to clear the position and order before a later cycle can enter the other side.\n"
             "4. **Intraday exits.** Auto-Session monitors the ATR loss stop and your take-profit target. "
             "After a 0.5% observed gain, the floor rises to at least two cents above entry and follows "
-            "the observed peak. Prices can move past these levels before a tick or fill.\n"
+            "the observed peak on share positions. For option spreads, the trailing lock watches the "
+            "executable spread credit and requests a close after the gain pulls back from its peak. "
+            "Prices can move past these levels before a tick or fill.\n"
             "5. **End-of-day or manual exit.** New entries stop 30 minutes before the scheduled close, "
             "usually 3:30 PM ET. With Auto-Session active, the app checks for SPY and SH "
             "shares and managed debit spreads five minutes before the scheduled close, usually 3:55 PM ET. You can also click "
@@ -1558,7 +1583,15 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"instrument_mode", "execution_style", "opening_option_cooldown_minutes", "max_daily_stop_losses", "option_take_profit_pct", "option_stop_loss_pct", "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
+    required_fields = {
+        "instrument_mode", "execution_style", "opening_option_cooldown_minutes", "max_daily_stop_losses",
+        "option_take_profit_pct", "option_stop_loss_pct", "max_open_option_tranches",
+        "option_trailing_activate_pct", "option_trailing_drawdown_pct",
+        "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod",
+        "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct",
+        "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches",
+    }
+    if not required_fields.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -1914,6 +1947,13 @@ if not st.session_state.get("daily_stop_budget_v1"):
         st.warning("Scheduled actions paused after upgrade. Review Max Stop-Losses Per Day before restarting.")
     reset_cycle_scheduling()
     st.session_state.daily_stop_budget_v1 = True
+
+# Existing schedules were armed before the option exit policy changed.
+if not st.session_state.get("option_trailing_policy_v1"):
+    if st.session_state.get("active_auto_session") or st.session_state.get("queued_paper_cycle"):
+        st.warning("Scheduled actions paused after upgrade. Review option tranche and exit settings before restarting.")
+    reset_cycle_scheduling()
+    st.session_state.option_trailing_policy_v1 = True
 
 if on_welcome():
     reset_cycle_scheduling()
