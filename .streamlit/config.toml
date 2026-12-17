@@ -4,7 +4,16 @@ primaryColor = "#3B82F6"
 backgroundColor = "#0B1220"
 secondaryBackgroundColor = "#131C2E"
 textColor = "#F1F5F9"
-font = "sans serif"
+# Give canvas-rendered tables the same numeric glyphs as the dashboard.
+font = "'Lockean Numerals', Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400..700&display=swap, sans-serif"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400..700&display=swap, monospace"
+
+[[theme.fontFaces]]
+family = "Lockean Numerals"
+url = "https://fonts.gstatic.com/l/font?kit=tDbv2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8yKwBNntkaToggR7BYXHKPxDcwg&skey=48ad01c60053c2ae&v=v24"
+style = "normal"
+weight = "400 700"
+unicodeRange = "U+0030-0039"
 
 [server]
 headless = true

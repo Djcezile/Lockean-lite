@@ -98,6 +98,8 @@ GREEN = "#10B981"
 RED = "#EF4444"
 AMBER = "#F59E0B"
 BG = "#0B1220"
+UI_FONT = "Inter, system-ui, sans-serif"
+NUMERIC_FONT = "'JetBrains Mono', ui-monospace, monospace"
 
 st.markdown(
     f"""
@@ -105,7 +107,11 @@ st.markdown(
       :root {{ --canvas:{BG}; --card:{PANEL}; --border:{LINE}; --accent:{BLUE};
               --positive:{GREEN}; --caution:{AMBER}; --negative:{RED};
               --ink:{INK}; --muted:{MUTED}; --loss-tint:rgba(239,68,68,0.12); }}
-      .stApp {{ background:var(--canvas); color:var(--ink); }}
+      .stApp {{ background:var(--canvas); color:var(--ink); font-variant-numeric:tabular-nums; }}
+      .card .value, .mono, [data-testid="stMetricValue"], [data-testid="stMetricDelta"],
+      #vg-tooltip-element td.value {{
+        font-family:{NUMERIC_FONT}; font-variant-numeric:tabular-nums;
+      }}
       div[data-testid="stVerticalBlockBorderWrapper"] {{ border-color:var(--border); }}
       .card.loss {{ background:var(--loss-tint); }}
       .flow {{ display:flex; flex-wrap:wrap; gap:12px; margin-top:16px; font-weight:600; }}
@@ -143,17 +149,24 @@ st.markdown(
       .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px;
         padding:14px 16px; min-height:102px; }}
       .label {{ color:{MUTED}; font-size:.7rem; letter-spacing:.08em; text-transform:uppercase; }}
-      .value {{ color:{INK}; font-size:1.7rem; font-weight:700; margin-top:5px; line-height:1.1; }}
+      .card .value {{ color:{INK}; font-size:1.7rem; font-weight:700; margin-top:5px; line-height:1.1; }}
       .sub {{ color:{MUTED}; font-size:.76rem; margin-top:6px; }}
       .section {{ color:{MUTED}; font-size:.72rem; letter-spacing:.12em; text-transform:uppercase;
         font-weight:700; margin:22px 0 8px; }}
       .proof {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:13px 15px; }}
-      .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
       div[data-testid="stDataFrame"] {{ border:1px solid {LINE}; border-radius:10px; overflow:hidden; }}
     </style>
     """,
     unsafe_allow_html=True,
 )
+
+
+def chart_typography(chart):
+    return chart.configure_axis(labelFont=NUMERIC_FONT, titleFont=UI_FONT)
+
+
+def numeric_columns(*names):
+    return {name: st.column_config.TextColumn(alignment="right") for name in names}
 
 
 def money(value: Decimal, *, signed: bool = False) -> str:
@@ -410,7 +423,7 @@ def verified_session_explorer() -> None:
         y=alt.Y("cumulative:Q", title=None, axis=alt.Axis(format="$,.2f")),
         tooltip=["date:O", alt.Tooltip("cumulative:Q", format="$,.2f", title="Recorded sum")],
     )
-    st.altair_chart(curve.properties(height=190), width="stretch")
+    st.altair_chart(chart_typography(curve.properties(height=190)), width="stretch")
     days = {day["date"]: day for day in ledger["days"]}
     with st.container(border=True):
         selected = st.selectbox("Verified paper session", list(days), key="verified_date")
@@ -567,8 +580,8 @@ def intraday_chart(snapshot, refreshed):
     ).add_params(hover)
     st.markdown("**Intraday Equity & Day P&L**")
     st.caption("Dashed line marks prior equity (last_equity).")
-    st.altair_chart((area("gain", GREEN) + area("loss", RED) + reference + line + dots).properties(
-        height=220), width="stretch")
+    chart = (area("gain", GREEN) + area("loss", RED) + reference + line + dots).properties(height=220)
+    st.altair_chart(chart_typography(chart), width="stretch")
 
 
 SIMPLE_EXECUTION_STYLES = {
@@ -632,7 +645,11 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
                 estimate = state.quantity * max(current_prices[symbol], state.entry)
                 row["Remaining Risk Budget ($)"] = money(max(Decimal(0), config.maximum_allowed_loss - estimate))
             protection_rows.append(row)
-        st.dataframe(protection_rows, hide_index=True, width="stretch")
+        st.dataframe(
+            protection_rows, hide_index=True, width="stretch",
+            column_config=numeric_columns("Stop Floor", "Trailing Peak", "Take-Profit Target",
+                                          "Active Tranches", "Remaining Risk Budget ($)"),
+        )
         st.caption("Authority checks combined principal at the limit.")
 
     if not advanced_mode() and protection.keys() & open_symbols:
@@ -714,6 +731,8 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
             position_rows,
             width="stretch",
             hide_index=True,
+            column_config=numeric_columns("Qty", "Market Value", "Cost Basis", "Current Price",
+                                          "Unrealized P&L", "Return"),
         )
     else:
         st.info("No open paper positions.")
@@ -727,7 +746,8 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
                  if key == "Class" else value for key, value in row.items()}
                 for row in rows
             ]
-        st.dataframe(rows, width="stretch", hide_index=True)
+        st.dataframe(rows, width="stretch", hide_index=True,
+                     column_config=numeric_columns("Time", "Qty", "Limit", "Filled Avg"))
     else:
         st.caption("No recent paper orders.")
 
@@ -1725,7 +1745,7 @@ def backtest_sandbox(config: BetaSessionConfig) -> None:
         ).mark_rule(color=MUTED, strokeDash=[4, 4], opacity=0.65).encode(
             y=alt.Y("equity:Q", scale=alt.Scale(zero=False)),
         )
-        st.altair_chart(equity_line + initial_cash_line, width="stretch")
+        st.altair_chart(chart_typography(equity_line + initial_cash_line), width="stretch")
         st.subheader("Simulated Trade Fills")
         if summary["trade_log"]:
             st.dataframe(summary["trade_log"], hide_index=True)
