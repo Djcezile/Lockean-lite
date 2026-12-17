@@ -52,7 +52,7 @@ def test_switch_to_advanced_preserves_controls_and_reveals_recorded_details():
     position = SimpleNamespace(symbol="SH", qty="2", asset_class="us_equity",
                                current_price="34.50", unrealized_pl="-12.50")
     account = SimpleNamespace(status="ACTIVE", equity="99875", last_equity="100000")
-    snapshot = create_paper_portfolio_snapshot(account=account, positions=[position])
+    snapshot = create_paper_portfolio_snapshot(account=account, positions=[position, SimpleNamespace(symbol="SPY261218P00670000", qty="1", asset_class="us_option")])
     clock = SimpleNamespace(is_open=True, next_close=instant + timedelta(hours=5))
     rejected = BetaCycleReport(
         "HOLD", "inverse_etf_exposure_conflict", "Raw explanation", authority_status="REJECTED",
@@ -65,7 +65,7 @@ def test_switch_to_advanced_preserves_controls_and_reveals_recorded_details():
     )
     app = demo()
     app.session_state["paper_connection"] = "verified"
-    app.session_state["paper_telemetry"] = (snapshot, clock, [{"Status": "filled"}], instant)
+    app.session_state["paper_telemetry"] = (snapshot, clock, [{"Status": "filled", "Symbol": "SPY261218P00670000", "Class": "mleg"}], instant)
     app.session_state["share_profit_state"] = {"SH": ShareProfitState(
         instant.date(), Decimal("34.10"), Decimal(2), Decimal("34.60"),
         Decimal("0.68"), Decimal("34.20"), Decimal("35"), active_tranches=2,
@@ -79,6 +79,13 @@ def test_switch_to_advanced_preserves_controls_and_reveals_recorded_details():
     assert any("Day P&L" in unescape(row.value) and "$-125.00" in row.value for row in app.markdown)
     assert not any("ADX 16.4" in str(table.value) for table in app.dataframe)
 
+    assert sum("SPY Dec 18 $670 Put" in str(table.value) for table in app.dataframe) == 2
+    assert all("SPY261218P00670000" not in str(table.value) for table in app.dataframe)
+    assert any("Inverse S&P 500 Fund" in str(table.value) for table in app.dataframe)
+    assert any("Active Option Spreads" in row.value for row in app.markdown)
+    assert "Small-Account Protection (< $25k)" in widget(app.selectbox, "Execution Style").options
+    assert "Automatic Market Adaptation (Recommended)" in widget(app.selectbox, "Strategy Selector").options
+
     widget(app.slider, "SH Share Position Cap").set_value(300)
     widget(app.selectbox, "Strategy Selector").select("momentum_breakout").run()
     app.radio(key="experience_mode").set_value("Advanced Mode").run()
@@ -90,7 +97,10 @@ def test_switch_to_advanced_preserves_controls_and_reveals_recorded_details():
     assert any({"Stop Floor", "Trailing Peak", "Active Tranches", "Remaining Risk Budget ($)"} <= cols
                for cols in columns)
     assert any({"Symbol", "Unrealized P&L", "Current Price"} <= cols for cols in columns)
-    assert {"Status"} in columns
+    assert {"Status", "Symbol", "Class"} in columns
+    assert sum("SPY261218P00670000" in str(table.value) for table in app.dataframe) == 2
+    assert "Active Intraday Scalp" in widget(app.selectbox, "Execution Style").options
+    assert "Momentum Breakout" in widget(app.selectbox, "Strategy Selector").options
     raw, = [table.value for table in app.dataframe if "receipt_fingerprint" in table.value.columns]
     assert "inverse_etf_exposure_conflict" in raw["reason"].tolist()
     assert "a" * 64 in raw["receipt_fingerprint"].tolist()
@@ -307,11 +317,11 @@ def test_execution_style_and_pdt_counter_in_paper_workspace(monkeypatch):
     assert (cap.value, cap.max) == (10, 25)
     widget(app.selectbox, "Execution Style").select("active_scalp").run()
     assert not app.exception
-    assert any("PDT-Safe Mode (< $25k)" in row.value for row in app.markdown)
+    assert any("Small-Account Protection (< $25k)" in row.value for row in app.markdown)
     client.get_account.return_value.equity = "25000"
     widget(app.button, "Refresh Paper Telemetry").click().run()
     assert not app.exception
-    assert any("Active Intraday Scalp ($25k+)" in row.value for row in app.markdown)
+    assert any("Active Day-Trading Mode ($25k+)" in row.value for row in app.markdown)
     assert any("Day trades remaining: no Lockean limit." in row.value for row in app.caption)
     slider = widget(app.slider, "Max Stop-Losses Per Day")
     assert (slider.value, slider.min, slider.max) == (3, 1, 5)

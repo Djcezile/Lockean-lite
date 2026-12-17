@@ -525,7 +525,7 @@ def test_auto_session_refreshes_kpis_positions_and_orders_between_cycles(monkeyp
                          ("Unrealized P&L", "+$1.25")]:
         assert any(escape(label) in item.value and value in item.value for item in app.markdown)
     assert any("LOCKEAN SESSION CONTROLS" in item.value for item in app.markdown)
-    assert any("Symbol" in table.value and "Fund for market declines" in table.value["Symbol"].tolist() for table in app.dataframe)
+    assert any("Symbol" in table.value and "SH · Inverse S&P 500 Fund (profits when market drops)" in table.value["Symbol"].tolist() for table in app.dataframe)
     assert any("Status" in table.value and "filled" in table.value["Status"].tolist() for table in app.dataframe)
 
 

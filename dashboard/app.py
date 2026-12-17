@@ -186,6 +186,29 @@ def tile(label: str, value: str, sub: str = "", colour: str = INK) -> str:
     )
 
 
+SIMPLE_SH = "SH · Inverse S&P 500 Fund (profits when market drops)"
+_SIMPLE_INSTRUMENT = re.compile(r"\b(?:([A-Z][A-Z0-9]{0,5})(\d{6})([CP])(\d{8})|SH)\b")
+
+
+def instrument_text(value: str) -> str:
+    if advanced_mode():
+        return value
+
+    def humanize(match):
+        if match.group() == "SH":
+            return SIMPLE_SH
+        root, expiry, kind, strike = match.groups()
+        try:
+            expires = datetime.strptime("20" + expiry, "%Y%m%d")
+        except ValueError:
+            return match.group()
+        price = Decimal(strike) / 1000
+        amount = format(price, ",.3f").rstrip("0").rstrip(".")
+        return f"{root} {expires:%b} {expires.day} ${amount} {'Call' if kind == 'C' else 'Put'}"
+
+    return _SIMPLE_INSTRUMENT.sub(humanize, value)
+
+
 def order_rows(client) -> list[dict[str, str]]:
     try:
         request = GetOrdersRequest(
@@ -217,6 +240,9 @@ def order_rows(client) -> list[dict[str, str]]:
             {
                 "Time": created_text,
                 "Order": order_id[:8] if order_id else "—",
+                "Symbol": " / ".join(
+                    leg.symbol for leg in (getattr(order, "legs", None) or ()) if getattr(leg, "symbol", None)
+                ) or getattr(order, "symbol", None) or "—",
                 "Class": class_text or "—",
                 "Status": status_text or "—",
                 "Qty": str(getattr(order, "qty", "—")),
@@ -322,7 +348,9 @@ def plain_report(report: BetaCycleReport) -> str:
         "STALE_EXIT_CANCELED": "Alpaca accepted a stale option exit cancellation. The next tick reassesses the spread.",
         "STALE_ORDER_CANCELED": "An entry order sat unfilled. Check the broker for its cancellation status.",
     }
-    return actions.get(report.status) or plain_decision(report.reason)
+    message = actions.get(report.status) or plain_decision(report.reason)
+    symbol = getattr(report, "share_symbol", None)
+    return instrument_text(f"{message} {symbol}" if symbol == "SH" and not advanced_mode() else message)
 
 
 def authority_summary() -> None:
@@ -543,9 +571,16 @@ def intraday_chart(snapshot, refreshed):
         height=220), width="stretch")
 
 
+SIMPLE_EXECUTION_STYLES = {
+    "auto": "Auto-Detect by Account Equity",
+    "pdt_swing": "Small-Account Protection (< $25k)",
+    "active_scalp": "Active Day-Trading Mode ($25k+)",
+}
+
+
 def render_execution_profile(config, snapshot):
     with st.container(border=True):
-        st.markdown("**Account Tier / PDT Status**")
+        st.markdown("**Account Tier / PDT Status**" if advanced_mode() else "**Account Tier**")
         try:
             profile = beta_session.execution_profile(config, snapshot.equity)
         except (AttributeError, ValueError, ArithmeticError):
@@ -553,13 +588,16 @@ def render_execution_profile(config, snapshot):
         else:
             if profile.pdt_limited:
                 tier = "PDT-Safe Mode (< $25k)" if snapshot.equity < beta_session.PDT_EQUITY_THRESHOLD else "PDT-Safe Swing (selected)"
+                if not advanced_mode():
+                    tier = (SIMPLE_EXECUTION_STYLES["pdt_swing"] if snapshot.equity < beta_session.PDT_EQUITY_THRESHOLD
+                            else "Small-Account Protection (selected)")
                 st.write(tier)
                 status = st.session_state.get("paper_day_trade_status")
                 st.caption("Day trades remaining: unknown" if status is None else
                            f"Day trades remaining: {status.remaining} of 3")
                 st.caption("Lockean policy across five exchange sessions.")
             else:
-                st.write("Active Intraday Scalp ($25k+)")
+                st.write("Active Intraday Scalp ($25k+)" if advanced_mode() else SIMPLE_EXECUTION_STYLES["active_scalp"])
                 st.caption("Day trades remaining: no Lockean limit.")
             if hasattr(profile, "max_daily_stop_losses"):
                 count = st.session_state.get("paper_daily_stop_losses")
@@ -600,7 +638,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
     if not advanced_mode() and protection.keys() & open_symbols:
         for symbol, state in protection.items():
             if symbol in open_symbols:
-                st.caption(f"{symbol} floor {money(state.stop_floor)} · Target {money(state.target_price)}")
+                st.caption(f"{instrument_text(symbol)} floor {money(state.stop_floor)} · Target {money(state.target_price)}")
 
     cols = st.columns(4)
     cards = [
@@ -633,7 +671,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
         with col:
             st.markdown(tile(*card), unsafe_allow_html=True)
 
-    shares = [f"{pos.qty} {pos.symbol}" for pos in snapshot.positions if pos.symbol in ("SPY", "SH")]
+    shares = [f"{pos.qty} {instrument_text(pos.symbol)}" for pos in snapshot.positions if pos.symbol in ("SPY", "SH")]
     units = st.session_state.get("managed_units", 0 if not snapshot.managed_spreads else None)
     cols = st.columns(4)
     cards = [
@@ -646,7 +684,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
             INK,
         ),
         (
-            "Managed Spreads",
+            "Managed Spreads" if advanced_mode() else "Active Option Spreads",
             f"{units} / {config.max_position_cap}" if units is not None else "Unverified",
             "SPY spread units" + (" · Shares: " + ", ".join(shares) if shares else ""),
             BLUE,
@@ -663,7 +701,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
         for position in snapshot.positions:
             position_rows.append(
                 {
-                    "Symbol": position.symbol if advanced_mode() or position.symbol != "SH" else "Fund for market declines",
+                    "Symbol": instrument_text(position.symbol),
                     "Qty": str(position.qty),
                     "Market Value": money(position.market_value),
                     "Cost Basis": money(position.cost_basis),
@@ -682,6 +720,13 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
 
     st.markdown('<div class="section">RECENT ALPACA BROKER ORDERS</div>', unsafe_allow_html=True)
     if rows:
+        if not advanced_mode():
+            rows = [
+                {key: instrument_text(value) if key == "Symbol" else
+                 {"mleg": "Multi-leg option order", "oco": "Linked orders", "oto": "Conditional order"}.get(value, value)
+                 if key == "Class" else value for key, value in row.items()}
+                for row in rows
+            ]
         st.dataframe(rows, width="stretch", hide_index=True)
     else:
         st.caption("No recent paper orders.")
@@ -839,13 +884,17 @@ def sidebar_controls() -> BetaSessionConfig:
         key, secret, openai_key = credential_inputs()
         labels = {"options_with_sh": "Options Spreads (with SH ETF Fallback)",
                   "options_only": "Options Spreads Only", "shares_only": "ETF Shares Only (SPY / SH)"}
-        instrument = st.selectbox("Instrument Mode", tuple(labels), format_func=labels.__getitem__,
+        if not advanced_mode():
+            labels["options_with_sh"] = "Option Spreads with Inverse Fund Fallback"
+            labels["shares_only"] = "Fund Shares Only (SPY or SH)"
+        instrument = st.selectbox("Instrument Mode", tuple(labels), format_func=labels.__getitem__, key="instrument_mode_selector",
                                   on_change=reset_cycle_scheduling)
         styles = getattr(beta_session, "EXECUTION_STYLES", None)
         style = "auto"
         if styles:
             style = st.selectbox(
-                "Execution Style", tuple(styles), format_func=styles.__getitem__, on_change=execution_style_changed,
+                "Execution Style", tuple(styles), format_func=(styles if advanced_mode() else SIMPLE_EXECUTION_STYLES).__getitem__,
+                key="execution_style_selector", on_change=execution_style_changed,
                 help="Equity below $25,000 always uses Lockean’s five-session day-trade limit.",
             )
         st.subheader("Risk Limits")
@@ -1139,12 +1188,18 @@ STRATEGY_PLAYBOOK = {
 
 
 PLAIN_STRATEGIES = {
-    "auto_regime": "Adapt to market conditions",
-    "baseline_rule": "Follow the trend",
-    "rsi_mean_reversion": "Watch for a rebound or reversal",
-    "momentum_breakout": "Follow a breakout",
+    "auto_regime": "Automatic Market Adaptation (Recommended)",
+    "baseline_rule": "Trend Following",
+    "rsi_mean_reversion": "Bounce & Pullback Reversal",
+    "momentum_breakout": "Breakout Momentum",
     "ai_provider": "Use an AI recommendation",
 }
+
+def displayed_strategy_name(name):
+    if advanced_mode():
+        return name
+    return next((PLAIN_STRATEGIES[key] for key, label in STRATEGY_LABELS.items() if label == name), name)
+
 
 PLAIN_ADAPTIVE_GUIDE = (
     "Checks whether prices are trending, moving sideways, or moving more sharply than usual. "
@@ -1166,7 +1221,10 @@ def render_strategy_guide(config: BetaSessionConfig) -> None:
         st.markdown(f"{summary}\n\n**Best Market:** {market}  \n**Watch Out For:** {caution}")
         short_enabled = (getattr(config, "allow_short", False) and (strategy is None or strategy.allow_short)
                          and not getattr(config, "require_profit_first_trend", False))
-        st.caption("Bearish signals use put spreads or SH." if short_enabled else "Long-only signals enabled.")
+        if short_enabled:
+            st.caption("Bearish signals use puts or SH." if advanced_mode() else "Bearish signals use puts or inverse funds.")
+        else:
+            st.caption("Long-only signals enabled.")
         if strategy:
             st.text(f"Custom strategy: {strategy.strategy_name}")
         if strategy and advanced_mode():
@@ -1189,34 +1247,35 @@ def select_strategy(config: BetaSessionConfig) -> BetaSessionConfig:
         reset_cycle_scheduling()
         st.session_state.adaptive_strategy_selector_v1 = True
     saved = st.session_state.setdefault("saved_strategies", {})
-    labels = {**STRATEGY_LABELS, **{key: f"Custom · {item.strategy_name}" for key, item in saved.items()}}
+    preset_labels = STRATEGY_LABELS if advanced_mode() else PLAIN_STRATEGIES
+    labels = {**preset_labels, **{key: f"Custom · {item.strategy_name}" for key, item in saved.items()}}
     selector, builder = st.columns([3, 2])
     mode = selector.selectbox(
-        "Strategy Selector", tuple(labels), format_func=labels.__getitem__,
+        "Strategy Selector", tuple(labels), format_func=labels.__getitem__, key="strategy_selector",
         on_change=reset_cycle_scheduling,
         help="This selection applies to the live paper cycle and the historical sandbox.",
     )
     with builder.expander("Create Custom Strategy (Guided Builder)"):
         with st.expander("Beginner Cheat Sheet: Which Template Should I Pick?"):
             st.markdown(
-                "- **SMA Trend Crossover:** Ride a steady trend, like staying on a moving walkway.\n"
-                "- **RSI Mean Reversion:** Look for a price that may snap back like a stretched rubber band.\n"
-                "- **Momentum Breakout:** Wait for price to break out of its recent range, then follow the move."
+                f"- **{preset_labels['baseline_rule']}:** Ride a steady trend, like staying on a moving walkway.\n"
+                f"- **{preset_labels['rsi_mean_reversion']}:** Look for a price that may snap back like a stretched rubber band.\n"
+                f"- **{preset_labels['momentum_breakout']}:** Wait for price to break out of its recent range, then follow the move."
             )
         st.write("Start with a built-in rule, adjust its parameters, then save it for this browser session.")
         name = st.text_input("Strategy name", max_chars=60)
-        rule = st.selectbox("Base rule", ("baseline_rule", "rsi_mean_reversion", "momentum_breakout"), format_func=STRATEGY_LABELS.__getitem__)
+        rule = st.selectbox("Base rule", ("baseline_rule", "rsi_mean_reversion", "momentum_breakout"), format_func=preset_labels.__getitem__, key="custom_base_rule")
         second = None
         exit_rsi = 55
         if rule == "baseline_rule":
             st.caption("A shorter average reacts faster to changes.")
-            first = st.slider("Fast SMA bars", 1, 199, 5)
+            first = st.slider("Fast SMA bars" if advanced_mode() else "Short average window", 1, 199, 5, key="fast_average_window")
             st.caption("Left reacts faster. Right smooths more noise.")
-            second = st.slider("Slow SMA bars", 2, 200, 20)
+            second = st.slider("Slow SMA bars" if advanced_mode() else "Long average window", 2, 200, 20, key="slow_average_window")
             st.caption("Left tracks price. Right follows longer trends.")
         elif rule == "rsi_mean_reversion":
-            st.caption("RSI compares recent gains with losses.")
-            first = st.slider("RSI period", 1, 200, 14)
+            st.caption("Compares recent gains with losses.")
+            first = st.slider("RSI period" if advanced_mode() else "Gain and loss lookback", 1, 200, 14, key="rebound_lookback")
             st.caption("Left responds faster. Right averages more moves.")
             second = st.slider("Oversold entry threshold", 1, 49, 30)
             st.caption("Left requires deeper drops. Right enters sooner.")
@@ -1369,7 +1428,7 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
             st.rerun()
         reason = auto_session_breaker(session, market_open=True, report=report)
         if report.reason.startswith(("spread_", "pdt_")):
-            st.warning(report.message)
+            st.warning(instrument_text(report.message))
         if report.status != "HOLD" or reason:
             record_paper_report(config, report)
         if reason:
@@ -1643,7 +1702,7 @@ def backtest_sandbox(config: BetaSessionConfig) -> None:
     backtest = st.session_state.get("backtest_result")
     if backtest:
         label, symbol, result = backtest
-        st.caption(f"{symbol} · {label} · {result.strategy_name}")
+        st.caption(f"{symbol} · {label} · {displayed_strategy_name(result.strategy_name)}")
         metrics = st.columns(3)
         metrics[0].metric("Total Return", f"{result.total_return_pct:.2f}%")
         metrics[1].metric("Max Drawdown", f"{result.max_drawdown_pct:.2f}%")
@@ -1790,7 +1849,7 @@ def decision_log() -> None:
     backtest = st.session_state.get("backtest_result")
     if backtest:
         _, symbol, result = backtest
-        st.caption(f"{symbol} · {result.strategy_name}")
+        st.caption(f"{symbol} · {displayed_strategy_name(result.strategy_name)}")
         rows = result.to_dict()["decisions"]
         for row in rows:
             row["authority"] = (
