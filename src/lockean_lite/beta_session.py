@@ -16,7 +16,9 @@ from zoneinfo import ZoneInfo
 
 from alpaca.data.historical import OptionHistoricalDataClient, StockHistoricalDataClient
 from alpaca.data.enums import DataFeed
-from alpaca.data.requests import OptionLatestQuoteRequest, StockBarsRequest, StockLatestQuoteRequest
+from alpaca.data.requests import (
+    OptionLatestQuoteRequest, StockBarsRequest, StockLatestQuoteRequest, StockLatestTradeRequest,
+)
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.enums import OrderSide, QueryOrderStatus
 from alpaca.trading.requests import GetCalendarRequest, GetOrderByIdRequest, GetOrdersRequest
@@ -133,6 +135,9 @@ _ACCOUNT_LOCKS = tuple(Lock() for _ in range(64))
 _HOLD_MESSAGES = {
     "portfolio_spread_limit_reached": "The account has reached its open or pending position cap.",
     "stop_loss_exit_pending": "New entries pause while a stop-loss exit is open.",
+    "opening_option_entry_cooldown": "New option spreads are paused during the opening cooldown.",
+    "bullish_intraday_put_block": "Bear put blocked because SPY is above its session VWAP and its 5-minute EMA is rising.",
+    "intraday_put_guard_unavailable": "Bear put held because current SPY trend data is unavailable.",
     STOP_LOSS_HALT_REASON: "Session entry halted after confirmed stop-loss",
     "beta_share_stop_entry_halt": "Session entry halted after a paper share stop. Check broker orders for fills.",
     "daily_loss_limit_reached": "The account has reached its daily loss halt.",
@@ -194,6 +199,7 @@ class BetaSessionConfig:
     option_stop_loss_pct: Decimal = Decimal("25")
     execution_style: str = "auto"
     max_daily_stop_losses: int | None = None
+    opening_option_cooldown_minutes: int = 5
 
 
 PDT_EQUITY_THRESHOLD = Decimal("25000")
@@ -557,6 +563,73 @@ def _session_stop_loss_reason(trading_client, now: datetime, profile: ExecutionP
         return STOP_LOSS_HALT_REASON
     if state.pending:
         return "stop_loss_exit_pending"
+    return None
+
+
+def _regular_open(now: datetime) -> datetime:
+    if now.utcoffset() is None:
+        raise ValueError("invalid_opening_clock")
+    return now.astimezone(NEW_YORK).replace(hour=9, minute=30, second=0, microsecond=0)
+
+
+def opening_option_limits(config: BetaSessionConfig, now: datetime) -> tuple[bool, int]:
+    elapsed = now - _regular_open(now)
+    cooling = timedelta(0) <= elapsed < timedelta(minutes=config.opening_option_cooldown_minutes)
+    if timedelta(0) <= elapsed < timedelta(minutes=15):
+        return cooling, 1
+    return cooling, config.max_position_cap
+
+
+def bear_put_trend_block(stock, now: datetime) -> str | None:
+    """Veto puts using a fresh IEX trade and completed regular-session bars."""
+    unavailable = "intraday_put_guard_unavailable"
+    start = _regular_open(now)
+    minute = timedelta(minutes=1)
+    if now < start + 6 * minute:
+        return unavailable
+
+    try:
+        response = stock.get_stock_bars(StockBarsRequest(
+            symbol_or_symbols="SPY", timeframe=TimeFrame.Minute, start=start,
+            end=now, feed=DataFeed.IEX,
+        ))
+        completed = {}
+        for bar in response.data.get("SPY", ()):
+            at = bar.timestamp
+            if at.utcoffset() is not None and start <= at <= now - minute:
+                completed[at] = bar
+        ordered = sorted(completed)
+        if (len(ordered) < 6 or ordered[0] != start or now - ordered[-1] > 3 * minute
+                or any(other - at != minute for at, other in zip(ordered, ordered[1:]))):
+            return unavailable
+
+        closes = []
+        total_volume = Decimal(0)
+        total_value = Decimal(0)
+        for at in ordered:
+            bar = completed[at]
+            close, vwap, volume = map(lambda value: Decimal(str(value)), (bar.close, bar.vwap, bar.volume))
+            if not all(value.is_finite() and value > 0 for value in (close, vwap, volume)):
+                return unavailable
+            closes.append(close)
+            total_volume += volume
+            total_value += vwap * volume
+
+        trade = stock.get_stock_latest_trade(StockLatestTradeRequest(symbol_or_symbols="SPY", feed=DataFeed.IEX)).get("SPY")
+        if (trade is None or trade.symbol != "SPY" or trade.timestamp.utcoffset() is None
+                or trade.timestamp < start or not -timedelta(seconds=5) <= now-trade.timestamp <= 2*minute):
+            return unavailable
+        price = Decimal(str(trade.price))
+        if not price.is_finite() or price <= 0:
+            return unavailable
+    except Exception:
+        return unavailable
+
+    ema = sum(closes[:5], Decimal(0)) / 5
+    for close in closes[5:]:
+        previous, ema = ema, ema + (close - ema) / 3
+    if price > total_value / total_volume and ema > previous:
+        return "bullish_intraday_put_block"
     return None
 
 
@@ -1677,6 +1750,8 @@ def run_single_beta_cycle(
         _stop_loss_limit(config, default=1)
     except ValueError:
         return _hold("invalid_max_daily_stop_losses", "Select a daily stop-loss limit from 1 to 5.")
+    if type(config.opening_option_cooldown_minutes) is not int or not 0 <= config.opening_option_cooldown_minutes <= 10:
+        return _hold("invalid_opening_option_cooldown")
     if config.execution_style not in EXECUTION_STYLES:
         return _hold("invalid_execution_profile")
     try:
@@ -1744,6 +1819,8 @@ def run_single_beta_cycle(
                 return _hold(pdt.reason)
             if _entry_cooldown_active(trading, clock_time, profile.cooldown_seconds):
                 return _hold("post_exit_cooldown")
+            if config.instrument_mode == "options_only" and opening_option_limits(config, clock_time)[0]:
+                return _hold("opening_option_entry_cooldown")
             if strategy is None and not has_openai:
                 return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
 
@@ -1812,7 +1889,7 @@ def run_single_beta_cycle(
             level = getattr(trading.get_account(), "options_trading_level", None)
             no_options = snapshot.options_buying_power <= 0 or (level is not None and int(level) < 3)
             force_sh = fallback and (no_options or bool(held & {"SPY", "SH"}))
-            remaining = config.max_position_cap - snapshot.managed_spreads
+
 
             def inference_block():
                 held = {pos.symbol for pos in getattr(snapshot, "positions", ())}
@@ -1886,8 +1963,9 @@ def run_single_beta_cycle(
                 nonlocal quotes
                 quotes = chain
 
-            def quote_check(proposal):
-                now = retry_clock(trading.get_clock).timestamp
+            def quote_check(proposal, now=None):
+                if now is None:
+                    now = retry_clock(trading.get_clock).timestamp
                 for leg in proposal.legs:
                     matches = [q for q in quotes if (q.underlying_symbol, q.option_type, q.expiration, q.strike)
                                == ("SPY", leg.option_type, leg.expiration, leg.strike)]
@@ -1923,6 +2001,15 @@ def run_single_beta_cycle(
                     raise _BearishSignal("Bearish SPY signal, no eligible put spread.")
                 if no_options:
                     raise ValueError("options_level_insufficient")
+                now = retry_clock(trading.get_clock).timestamp
+                cooling, spread_cap = opening_option_limits(config, now)
+                if cooling:
+                    raise ValueError("opening_option_entry_cooldown")
+                if bearish:
+                    reason = bear_put_trend_block(stock, now)
+                    if reason:
+                        raise ValueError(reason)
+                remaining = spread_cap - snapshot.managed_spreads
                 if spot is None:
                     raise ValueError("spy_reference_price_unavailable")
                 fresh = fresh_candidates(proposal.legs[0].option_type)
@@ -2060,8 +2147,16 @@ def run_single_beta_cycle(
                 if sized is not None:
                     if not quote_check(sized):
                         return PortfolioEntryDecision(False, "option_quote_invalid")
-                    if snapshot.managed_spreads + sized.contracts > config.max_position_cap:
+                    now = retry_clock(trading.get_clock).timestamp
+                    cooling, spread_cap = opening_option_limits(config, now)
+                    if cooling:
+                        return PortfolioEntryDecision(False, "opening_option_entry_cooldown")
+                    if snapshot.managed_spreads + sized.contracts > spread_cap:
                         return PortfolioEntryDecision(False, "portfolio_spread_limit_reached")
+                    if sized.strategy == "bear_put_spread":
+                        reason = bear_put_trend_block(stock, now)
+                        if reason:
+                            return PortfolioEntryDecision(False, reason)
                     if trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True)):
                         return PortfolioEntryDecision(False, "pending_open_order")
                     if any(pos.symbol == "SPY" for pos in snapshot.positions):
@@ -2087,6 +2182,13 @@ def run_single_beta_cycle(
                     report = _flatten_shares(trading, config=config, symbols=(INVERSE_ETF_SYMBOL,), action="SIGNAL_FLIP_EXIT")
                     if report.reason != "no_shares_to_flatten":
                         raise _ShareExitReport(report)
+                if exposure.allowed and sized is not None:
+                    market, submit_time = _market_entry_check(
+                        trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes,
+                    )
+                    if market.allowed and not quote_check(sized, submit_time):
+                        return PortfolioEntryDecision(False, "option_quote_invalid")
+                    return market
                 return exposure
 
             try:

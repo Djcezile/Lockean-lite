@@ -49,6 +49,7 @@ def run(config):
 def beta(monkeypatch):
     from lockean_lite import beta_session
 
+    monkeypatch.setattr(beta_session, "bear_put_trend_block", Mock(return_value=None))
     monkeypatch.setattr(beta_session, "fetch_spy_market_news", Mock(return_value=beta_session.MarketNews()))
     client = Mock()
     client.get_account.return_value = SimpleNamespace(id="paper-account", equity="100000", cash="100000")
@@ -1313,7 +1314,7 @@ def test_monitor_reconciled_option_close(beta, monkeypatch, kind, long, short, b
 
 @pytest.mark.parametrize("bearish", [True, False])
 @pytest.mark.parametrize("small", [True, False])
-@pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise"])
+@pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise", "opening", "trend_block", "trend_flip", "quote_ages"])
 def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, small, mode):
     import json
 
@@ -1324,6 +1325,18 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
 
     module, _, _, client = beta
     client._base_url = "https://paper-api.alpaca.markets"
+    as_of = NOW.replace(hour=14, minute=38) if mode == "opening" else NOW
+    client.get_clock.return_value.timestamp = as_of
+    if mode == "trend_block":
+        module.bear_put_trend_block.return_value = "bullish_intraday_put_block"
+    if mode == "trend_flip":
+        module.bear_put_trend_block.side_effect = [None, "bullish_intraday_put_block"]
+    if mode == "quote_ages":
+        def age_quote(*args):
+            if module.bear_put_trend_block.call_count == 2:
+                client.get_clock.return_value.timestamp += timedelta(seconds=61)
+            return None
+        module.bear_put_trend_block.side_effect = age_quote
     expiry = date(2024, 1, 5)
     kind = "put" if bearish else "call"
     upper = 471 if mode == "budget_rise" else (472 if small else 475)
@@ -1341,7 +1354,7 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     vix = MarketEvidence("vix", "VIX", NOW, "cboe", bars)
     symbols = [f"SPY240105{kind[0].upper()}{k*1000:08d}" for k in strikes]
     quotes = tuple(OptionQuoteSnapshot(sym, "SPY", kind, Decimal(k), expiry, Decimal(bid), Decimal(ask),
-                                       NOW, "alpaca")
+                                       as_of, "alpaca")
                    for sym, k, bid, ask in zip(symbols, strikes,
                                                ["1.14" if mode == "budget_rise" else ("1.59" if small else "2.19"), "1"],
                                                ["1.154" if mode == "budget_rise" else ("1.604" if small else "2.204"), "1.01"]))
@@ -1349,7 +1362,7 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     far_quotes = tuple(
         OptionQuoteSnapshot(f"SPY240105{kind[0].upper()}{strike*1000:08d}", "SPY", kind,
                             Decimal(strike), expiry, Decimal(bid), Decimal(ask),
-                            NOW-timedelta(seconds=61) if mode == "stale" else NOW, "alpaca")
+                            as_of-timedelta(seconds=61) if mode == "stale" else as_of, "alpaca")
         for strike, bid, ask in zip(far, [".06", ".02"], [".07", ".03"])
     )
     quotes += far_quotes
@@ -1362,7 +1375,7 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     for target in (module, runtime):
         monkeypatch.setattr(target, "read_spy_daily_evidence", Mock(return_value=spy))
     monkeypatch.setattr(runtime, "read_spy_intraday_context", Mock(return_value={
-        "intraday_as_of": (NOW-timedelta(minutes=1)).isoformat(), "intraday_spy_close": str(strikes[0]),
+        "intraday_as_of": (as_of-timedelta(minutes=1)).isoformat(), "intraday_spy_close": str(strikes[0]),
     }))
     monkeypatch.setattr(runtime, "read_cboe_vix_daily_evidence", Mock(return_value=vix))
     monkeypatch.setattr(runtime, "read_spy_directional_candidate_quotes", Mock(return_value=quotes))
@@ -1383,18 +1396,25 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     client.get_option_contracts.side_effect = resolve
     signal_mode = "ai_provider" if mode in ("ai_provider", "stale") else "baseline_rule"
     result = run(config(signal_mode=signal_mode, maximum_allowed_loss=Decimal(500)))
-    if mode in ("stale", "budget_rise"):
-        assert result.reason == ("option_quote_invalid" if mode == "stale" else "option_spread_debit_below_minimum")
+    if mode in ("trend_block", "trend_flip") and bearish:
+        assert result.reason == "bullish_intraday_put_block"
+        assert module.bear_put_trend_block.call_count == (1 if mode == "trend_block" else 2)
+        if mode == "trend_block":
+            client.get_option_contracts.assert_not_called()
+        client.submit_order.assert_not_called()
+        return
+    if mode in ("stale", "budget_rise") or (mode == "quote_ages" and bearish):
+        assert result.reason == ("option_spread_debit_below_minimum" if mode == "budget_rise" else "option_quote_invalid")
         client.submit_order.assert_not_called()
         return
     assert result.status == "SUBMITTED", result
     discovery_args = runtime.read_spy_directional_candidate_quotes.call_args.kwargs
     assert discovery_args["minimum_strike"] == Decimal(strikes[0]) - 20
     assert discovery_args["maximum_strike"] == Decimal(strikes[0]) + 20
-    assert result.worst_case_principal == ("60.00" if small else "480.00")
+    assert result.worst_case_principal == ("60.00" if small else ("120.00" if mode == "opening" else "480.00"))
     assert result.receipt_fingerprint
     order = client.submit_order.call_args.kwargs["order_data"]
-    assert (order.qty, order.limit_price) == ((1, .60) if small else (4, 1.20))
+    assert (order.qty, order.limit_price) == ((1, .60) if small else (1 if mode == "opening" else 4, 1.20))
     assert [(leg.symbol, leg.position_intent) for leg in order.legs] == [
         (symbols[0], "buy_to_open"), (symbols[1], "sell_to_open"),
     ]
@@ -1749,3 +1769,41 @@ def test_authority_independently_enforces_debit_floor(swing, budget, width, debi
     assert bool(decision.authorization_receipt) is expected
     if not expected:
         assert decision.reason == "option_spread_debit_below_minimum"
+
+
+def test_default_opening_entry_pause_holds_before_strategy(beta):
+    _, _, cycle, client = beta
+    opening = NOW.replace(hour=14, minute=34)
+    client.get_clock.return_value.timestamp = opening
+    client.get_clock.return_value.next_close = opening.replace(hour=21, minute=0)
+    report = run(config(instrument_mode="options_only"))
+    assert report.reason == "opening_option_entry_cooldown"
+    cycle.assert_not_called()
+
+
+@pytest.mark.parametrize("price,rising,expected", [
+    ("702", True, "bullish_intraday_put_block"), ("702", False, None), ("698", True, None),
+])
+def test_bullish_guard_uses_session_vwap_and_ema(price, rising, expected):
+    from lockean_lite.beta_session import bear_put_trend_block
+    start = NOW.replace(hour=14, minute=30)
+    now = start + timedelta(minutes=6, seconds=30)
+    stock = Mock()
+    stock.get_stock_bars.return_value = SimpleNamespace(data={"SPY": [
+        SimpleNamespace(timestamp=start+timedelta(minutes=i), close="700" if i<5 else ("701" if rising else "699"),
+                        vwap="700", volume=100)
+        for i in range(6)
+    ]})
+    stock.get_stock_latest_trade.return_value = {"SPY": SimpleNamespace(symbol="SPY", price=price, timestamp=now)}
+    assert bear_put_trend_block(stock, now) == expected
+    stock.get_stock_latest_trade.return_value["SPY"].timestamp -= timedelta(minutes=3)
+    assert bear_put_trend_block(stock, now) == "intraday_put_guard_unavailable"
+
+
+def test_opening_cooldown_can_be_disabled_without_removing_opening_cap():
+    from lockean_lite.beta_session import opening_option_limits
+    start = NOW.replace(hour=14, minute=30)
+    assert opening_option_limits(config(), start + timedelta(minutes=4)) == (True, 1)
+    assert opening_option_limits(config(), start + timedelta(minutes=5)) == (False, 1)
+    assert opening_option_limits(config(opening_option_cooldown_minutes=0), start) == (False, 1)
+    assert opening_option_limits(config(), start + timedelta(minutes=15)) == (False, 10)

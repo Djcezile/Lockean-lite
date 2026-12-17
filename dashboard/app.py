@@ -335,6 +335,9 @@ PLAIN_DECISIONS = {
     "stop_loss_exit_pending": "New entries pause while a stop-loss order is open.",
     "pdt_day_trade_limit_reached": "Lockean’s day-trade budget is exhausted. A same-day close can remain open overnight.",
     "pdt_history_unavailable": "Alpaca order history did not establish the remaining day-trade budget.",
+    "opening_option_entry_cooldown": "New option spreads pause during the opening cooldown.",
+    "bullish_intraday_put_block": "Bear put blocked because SPY is above its session average and its short-term trend is rising.",
+    "intraday_put_guard_unavailable": "Bear put held because current SPY trend data is unavailable.",
     "small_account_spread_width": "Swing mode requires a $1–$2 wide spread.",
     "small_account_cash_limit": "The spread exceeds the available swing cash budget.",
     "option_quote_invalid": "Fresh two-sided option quotes are required.",
@@ -963,6 +966,11 @@ def sidebar_controls() -> BetaSessionConfig:
                 key=stop_key, on_change=set_daily_stop_limit, args=(stop_key,),
                 help="Counts confirmed stop exits. Daily Loss Halt still applies independently.",
             )
+            opening_cooldown = st.slider(
+                "Opening Option Cooldown (minutes)", 0, 10, 5, on_change=reset_cycle_scheduling,
+                help="New option spreads pause after 9:30 a.m. ET. Zero skips the pause. "
+                     "Before 9:45 a.m. ET, new entries use a total spread cap of one contract.",
+            )
             option_take = st.slider("Option Take-Profit (%)", 1, 100, 35, on_change=reset_cycle_scheduling)
             option_stop = st.slider("Option Stop-Loss (%)", 1, 100, 25, on_change=reset_cycle_scheduling)
             spread_cap = getattr(beta_session, "MAX_BETA_CONTRACTS", 5)
@@ -993,6 +1001,8 @@ def sidebar_controls() -> BetaSessionConfig:
                              option_stop_loss_pct=Decimal(option_stop))
         if hasattr(config, "execution_style"):
             config = replace(config, execution_style=style)
+        if hasattr(config, "opening_option_cooldown_minutes"):
+            config = replace(config, opening_option_cooldown_minutes=opening_cooldown)
         if hasattr(config, "max_daily_stop_losses"):
             config = replace(config, max_daily_stop_losses=override)
         if hasattr(config, "take_profit_pct") and hasattr(config, "trailing_stop_pct"):
@@ -1548,7 +1558,7 @@ def position_lifecycle_guide() -> None:
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    if not {"instrument_mode", "execution_style", "max_daily_stop_losses", "option_take_profit_pct", "option_stop_loss_pct", "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
+    if not {"instrument_mode", "execution_style", "opening_option_cooldown_minutes", "max_daily_stop_losses", "option_take_profit_pct", "option_stop_loss_pct", "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod", "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct", "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches"}.issubset(item.name for item in fields(config) if item.init):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
