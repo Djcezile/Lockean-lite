@@ -1,0 +1,2666 @@
+{
+  "assumptions": {
+    "benchmark": "SPY buy-and-hold from the first OOS observation to the last OOS close, with no dividends or costs.",
+    "cost_model": {
+      "broker": "0.05",
+      "crossing": "0.5",
+      "exchange": "0.02",
+      "regulatory_sell": "0.03"
+    },
+    "costed": "Cross the chosen fraction of the quoted width from the midpoint per leg. Fees are assumptions, not fee schedules.",
+    "execution": "Decisions use completed observations. Each leg must have a quote available strictly after the order decision.",
+    "geometry": "Baseline spread exits use 25% stop, 30% target, 8% trailing activation and a 4-point pullback or a time limit. Diagnostic horizons do not affect selection within a day.",
+    "midpoint": "No crossing, fees or adverse-selection charge. The passive order eligibility and lottery still apply.",
+    "observations": "Routing uses the existing deterministic intraday signal implementation. VWAP uses volume-weighted typical prices.",
+    "passive": "Pending inside-quote orders can fill only after a qualifying later snapshot and a deterministic lottery. Exits cross any remaining size. The adverse-selection charge applies only to modeled passive fills, using opposite price-move signs for buys and sales.",
+    "path": "Fixed position sizing, one position at a time. Drawdown includes observed open-position marks.",
+    "ratios": "Annualized daily Sharpe and Sortino at 252 sessions, zero risk-free rate. Undefined ratios are blank.",
+    "simulation": {
+      "adverse_multiplier": "0.35",
+      "capital": "10000",
+      "hold_bars": 6,
+      "max_debit": "150",
+      "miss_probability": "0.25",
+      "partial_probability": "0.45",
+      "seed": 27,
+      "stop_pct": "25",
+      "target_pct": "30",
+      "trailing_activation": "8",
+      "trailing_pullback": "4"
+    },
+    "split": {
+      "anchored": true,
+      "embargo_sessions": 1,
+      "test_size": 6,
+      "train_size": 12
+    },
+    "training": "Select variants on IS costed net profit only. Pooled IS metrics reuse overlapping training sessions."
+  },
+  "colossian": {
+    "limitation": "Alpaca Paper does not model queue position and its eligibility and partial-fill rules differ from this experiment. Top-of-book snapshots cannot establish a resting order's actual fill probability.",
+    "modeled_adverse_selection_charge": 218.372,
+    "modeled_net_profit": -541.252,
+    "modeled_orders": {
+      "directional_signals": 1205,
+      "directional_signals_correct": 671,
+      "passive_entry_budget_rejected": 5,
+      "passive_entry_full": 17,
+      "passive_entry_partial": 30,
+      "passive_entry_posted": 1205,
+      "passive_entry_unfilled": 1153,
+      "passive_exit_crossed_remainder": 47,
+      "passive_exit_posted": 47
+    },
+    "source": "https://docs.alpaca.markets/us/docs/paper-trading",
+    "status": "VIABILITY UNKNOWN"
+  },
+  "evidence": {
+    "cutoff_exclusive": "2026-10-20",
+    "first_session": "2026-01-05",
+    "last_session": "2026-03-03",
+    "manifest_sha256": null,
+    "normalized_inputs_sha256": "b77054b7dac6830d66f1002373c8d9e0b1d2d9b817a33f127c6100f4ba046c21",
+    "options_profitability": "UNKNOWN",
+    "provider_fill_viability": "UNKNOWN",
+    "sessions": 42,
+    "source_sha256": {
+      "research/__init__.py": "73c764ac65a850c0a132ff034480ea312a72ec360ad8a3f8a651ac8c9c46d140",
+      "research/audit_baseline.py": "fd5a995e90459cf3d96ed882832ec0a1e6a09938ed5e174cdecc299909e3bc50",
+      "research/candidates.py": "01e83a945a2c625aeaef197a37c41f58480b884905ea410bc5d2e9752388f62f",
+      "research/evaluator.py": "0b349a842a96c52be077de890d36a01518a2fa3a2e8d5d4987daa9c6fa0699d5",
+      "research/inputs.py": "e150cd91aa5a952c64a8a1d97cb39c961f7560571d8e76fb20c12332f1c05913",
+      "research/run_study.py": "26780a4664635b75359d2d2fbc44af9c007ccc88644e90ebc659136def720fb5",
+      "src/lockean_lite/backtest_runner.py": "9b3c6879596f684b66144ed3589a708c6e081186ff278e3951d74bcd9706e26b",
+      "src/lockean_lite/market_evidence.py": "b457bac0d69979706619a946de973c421d797cf6545e899cfb1cd031e438d148",
+      "src/lockean_lite/trade_journal.py": "69aa525454e5a617b6b7e53d43c93f53f8f1d5a23bf90595c8fb0b08524f1f51"
+    },
+    "type": "SYNTHETIC_ONLY"
+  },
+  "journal": {
+    "average_observed_dip_pct": null,
+    "average_observed_peak_pct": null,
+    "confirmed_priced_trades": 0,
+    "decisions": {},
+    "direction": {},
+    "exit_reasons": {},
+    "observed_dips": 0,
+    "observed_peaks": 0,
+    "option_execution_friction": "UNKNOWN_FROM_JOURNAL",
+    "pnl_before_fees": null,
+    "status": "NO_APPROVED_JOURNAL_INPUT"
+  },
+  "roadmap": [
+    {
+      "assignment": "Assign a reviewer to confirm intraday SPY and synchronized option quote coverage, exchange session dates, usage rights, retention, and a separate approved input manifest.",
+      "milestone": "Inventory pre-cutoff data and rights",
+      "week": "Week 1"
+    },
+    {
+      "assignment": "Reconcile approved journal slices, audit both sides of every spread, and stress fees, half- and full-width crossing, and quote gaps. Preserve timestamps and source digests.",
+      "milestone": "Audit fills and cost assumptions",
+      "week": "Week 2"
+    },
+    {
+      "assignment": "Freeze candidate grids, cutoffs, and the primary cost scenario before viewing a fresh approved test set. Compare directional accuracy, exit timing, market regimes, and passive-fill sensitivity.",
+      "milestone": "Freeze and run the walk-forward design",
+      "week": "Week 3"
+    },
+    {
+      "assignment": "Have an independent reviewer reproduce the run, assess adverse selection and missed fills, and document each rejection. Any separate paper-only validation requires Founder approval and its own protocol.",
+      "milestone": "Review the evidence and decide",
+      "week": "Week 4"
+    }
+  ],
+  "schema": "lockean.offline.profitability.v1",
+  "spy_buy_and_hold": {
+    "max_drawdown_dollars": 161.76646587146448,
+    "max_drawdown_pct": 1.606385928772333,
+    "net_profit": 42.08720628715044,
+    "return_pct": 0.42087206287150436,
+    "sharpe": 0.4102545376970209,
+    "sortino": 0.5145143253367311
+  },
+  "strategies": [
+    {
+      "costed": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": -4.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.6,
+          "average_mae_pct": 0.0,
+          "average_mfe_pct": 4.505793226381462,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.5,
+              "net": -110.72,
+              "trades": 8
+            },
+            "trend": {
+              "directional_accuracy": 1.0,
+              "net": -30.68,
+              "trades": 2
+            }
+          },
+          "directional_accuracy": 0.6,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Stop loss": 10
+          },
+          "implementation_shortfall": 163.4,
+          "matched_trade_midpoint_pnl": 22.0,
+          "order_simulation": {
+            "directional_signals": 10,
+            "directional_signals_correct": 6,
+            "vertical_entry_filled": 10
+          }
+        },
+        "in_sample": {
+          "expectancy": -13.6525,
+          "fold_metrics": [
+            {
+              "expectancy": -13.59,
+              "max_drawdown_dollars": 54.36,
+              "max_drawdown_pct": 0.5436,
+              "net_profit": -54.36,
+              "profit_factor": 0.0,
+              "sharpe": -10.665304220739666,
+              "sortino": -8.85282979132433,
+              "trades": 4,
+              "trades_per_day": 0.3333333333333333
+            },
+            {
+              "expectancy": -13.34,
+              "max_drawdown_dollars": 94.38,
+              "max_drawdown_pct": 0.9438,
+              "net_profit": -93.38,
+              "profit_factor": 0.0,
+              "sharpe": -10.514522347250388,
+              "sortino": -8.766026140906767,
+              "trades": 7,
+              "trades_per_day": 0.3888888888888889
+            },
+            {
+              "expectancy": -13.895555555555555,
+              "max_drawdown_dollars": 125.06,
+              "max_drawdown_pct": 1.2506,
+              "net_profit": -125.06,
+              "profit_factor": 0.0,
+              "sharpe": -10.682761895004873,
+              "sortino": -8.862806363072485,
+              "trades": 9,
+              "trades_per_day": 0.375
+            },
+            {
+              "expectancy": -13.673333333333334,
+              "max_drawdown_dollars": 165.08,
+              "max_drawdown_pct": 1.6508,
+              "net_profit": -164.08,
+              "profit_factor": 0.0,
+              "sharpe": -11.373810824615187,
+              "sortino": -9.245633358263904,
+              "trades": 12,
+              "trades_per_day": 0.4
+            }
+          ],
+          "net_profit": -436.88,
+          "profit_factor": 0.0,
+          "trades": 32,
+          "trades_per_day": 0.38095238095238093,
+          "worst_fold_drawdown_dollars": 165.08,
+          "worst_fold_drawdown_pct": 1.6508
+        },
+        "out_of_sample": {
+          "expectancy": -14.14,
+          "max_drawdown_dollars": 141.4,
+          "max_drawdown_pct": 1.414,
+          "net_profit": -141.4,
+          "profit_factor": 0.0,
+          "sharpe": -11.747346406106576,
+          "sortino": -9.442949347960909,
+          "trades": 10,
+          "trades_per_day": 0.4166666666666667,
+          "vs_auto_regime_dollars": 2381.0,
+          "vs_spy_dollars": -183.48720628715046
+        },
+        "retention": null
+      },
+      "costed_minus_midpoint_oos_net": -169.4,
+      "folds": [
+        {
+          "selected": "expansion 1.25\u00d7",
+          "testing": [
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20"
+          ]
+        },
+        {
+          "selected": "expansion 1.25\u00d7",
+          "testing": [
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28"
+          ]
+        },
+        {
+          "selected": "expansion 1.25\u00d7",
+          "testing": [
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13",
+            "2026-02-16"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05"
+          ]
+        },
+        {
+          "selected": "expansion 1.25\u00d7",
+          "testing": [
+            "2026-02-17",
+            "2026-02-18",
+            "2026-02-19",
+            "2026-02-20",
+            "2026-02-23",
+            "2026-02-24"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06",
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13"
+          ]
+        }
+      ],
+      "gate": {
+        "eligible": false,
+        "evidence_note": "A numerical screen cannot establish execution or promotion eligibility.",
+        "failures": [
+          "OOS net profit must be positive",
+          "OOS profit factor is below 1.30 or unavailable",
+          "Fewer than 30 OOS trades",
+          "OOS/IS expectancy retention is below 60% or unavailable"
+        ],
+        "numeric_pass": false,
+        "retention": null,
+        "status": "REJECTED FOR LIVE/PAPER PROMOTION"
+      },
+      "midpoint": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 2.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.6,
+          "average_mae_pct": -2.2478991596638656,
+          "average_mfe_pct": 8.591354723707665,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.5,
+              "net": 20.0,
+              "trades": 8
+            },
+            "trend": {
+              "directional_accuracy": 1.0,
+              "net": 8.0,
+              "trades": 2
+            }
+          },
+          "directional_accuracy": 0.6,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Time limit": 8,
+            "Trailing profit": 2
+          },
+          "implementation_shortfall": 0.0,
+          "matched_trade_midpoint_pnl": 28.0,
+          "order_simulation": {
+            "directional_signals": 10,
+            "directional_signals_correct": 6,
+            "vertical_entry_filled": 10
+          }
+        },
+        "in_sample": {
+          "expectancy": 3.8125,
+          "fold_metrics": [
+            {
+              "expectancy": 4.25,
+              "max_drawdown_dollars": 3.0,
+              "max_drawdown_pct": 0.029940119760479042,
+              "net_profit": 17.0,
+              "profit_factor": 6.666666666666667,
+              "sharpe": 6.8106860248795265,
+              "sortino": 26.00961397100888,
+              "trades": 4,
+              "trades_per_day": 0.3333333333333333
+            },
+            {
+              "expectancy": 4.285714285714286,
+              "max_drawdown_dollars": 5.0,
+              "max_drawdown_pct": 0.04987033712347896,
+              "net_profit": 30.0,
+              "profit_factor": 6.0,
+              "sharpe": 7.898852804431251,
+              "sortino": 37.45098353263316,
+              "trades": 7,
+              "trades_per_day": 0.3888888888888889
+            },
+            {
+              "expectancy": 3.4444444444444446,
+              "max_drawdown_dollars": 5.0,
+              "max_drawdown_pct": 0.04987033712347896,
+              "net_profit": 31.0,
+              "profit_factor": 4.444444444444445,
+              "sharpe": 6.527534624262034,
+              "sortino": 23.714401699006608,
+              "trades": 9,
+              "trades_per_day": 0.375
+            },
+            {
+              "expectancy": 3.6666666666666665,
+              "max_drawdown_dollars": 6.0,
+              "max_drawdown_pct": 0.059796691249750844,
+              "net_profit": 44.0,
+              "profit_factor": 4.666666666666667,
+              "sharpe": 6.804260110155427,
+              "sortino": 24.569145854484862,
+              "trades": 12,
+              "trades_per_day": 0.4
+            }
+          ],
+          "net_profit": 122.0,
+          "profit_factor": 5.066666666666666,
+          "trades": 32,
+          "trades_per_day": 0.38095238095238093,
+          "worst_fold_drawdown_dollars": 6.0,
+          "worst_fold_drawdown_pct": 0.059796691249750844
+        },
+        "out_of_sample": {
+          "expectancy": 2.8,
+          "max_drawdown_dollars": 6.0,
+          "max_drawdown_pct": 0.05989817310572028,
+          "net_profit": 28.0,
+          "profit_factor": 3.3333333333333335,
+          "sharpe": 5.70260531205528,
+          "sortino": 17.481599447103665,
+          "trades": 10,
+          "trades_per_day": 0.4166666666666667,
+          "vs_auto_regime_dollars": -76.0,
+          "vs_spy_dollars": -14.087206287150437
+        },
+        "retention": 0.7344262295081967
+      },
+      "strategy": "VWAP / Opening-Range Breakout"
+    },
+    {
+      "costed": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 73.0,
+          "adverse_selection_charge": 218.372,
+          "all_attempted_directional_signal_accuracy": 0.5568464730290457,
+          "average_mae_pct": -0.2398525213131992,
+          "average_mfe_pct": 7.5155655072881435,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.75,
+              "net": -126.696,
+              "trades": 8
+            },
+            "trend": {
+              "directional_accuracy": 0.9743589743589743,
+              "net": -414.556,
+              "trades": 39
+            }
+          },
+          "directional_accuracy": 0.9361702127659575,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Crossed remaining contracts": 47
+          },
+          "implementation_shortfall": 628.88,
+          "matched_trade_midpoint_pnl": 306.0,
+          "order_simulation": {
+            "directional_signals": 1205,
+            "directional_signals_correct": 671,
+            "passive_entry_budget_rejected": 5,
+            "passive_entry_full": 17,
+            "passive_entry_partial": 30,
+            "passive_entry_posted": 1205,
+            "passive_entry_unfilled": 1153,
+            "passive_exit_crossed_remainder": 47,
+            "passive_exit_posted": 47
+          }
+        },
+        "in_sample": {
+          "expectancy": -11.617407185628743,
+          "fold_metrics": [
+            {
+              "expectancy": -12.898041666666666,
+              "max_drawdown_dollars": 317.553,
+              "max_drawdown_pct": 3.17553,
+              "net_profit": -309.553,
+              "profit_factor": 0.0,
+              "sharpe": -16.88335018666481,
+              "sortino": -11.56518392245951,
+              "trades": 24,
+              "trades_per_day": 2.0
+            },
+            {
+              "expectancy": -11.705485714285714,
+              "max_drawdown_dollars": 421.961,
+              "max_drawdown_pct": 4.21961,
+              "net_profit": -409.692,
+              "profit_factor": 0.0,
+              "sharpe": -14.825436738289845,
+              "sortino": -10.835070849615922,
+              "trades": 35,
+              "trades_per_day": 1.9444444444444444
+            },
+            {
+              "expectancy": -11.4408125,
+              "max_drawdown_dollars": 553.159,
+              "max_drawdown_pct": 5.53159,
+              "net_profit": -549.159,
+              "profit_factor": 0.0,
+              "sharpe": -16.31314010052432,
+              "sortino": -11.37688242567889,
+              "trades": 48,
+              "trades_per_day": 2.0
+            },
+            {
+              "expectancy": -11.19505,
+              "max_drawdown_dollars": 681.703,
+              "max_drawdown_pct": 6.81703,
+              "net_profit": -671.703,
+              "profit_factor": 0.0,
+              "sharpe": -15.716257095974008,
+              "sortino": -11.168601655432592,
+              "trades": 60,
+              "trades_per_day": 2.0
+            }
+          ],
+          "net_profit": -1940.107,
+          "profit_factor": 0.0,
+          "trades": 167,
+          "trades_per_day": 1.9880952380952381,
+          "worst_fold_drawdown_dollars": 681.703,
+          "worst_fold_drawdown_pct": 6.81703
+        },
+        "out_of_sample": {
+          "expectancy": -11.516,
+          "max_drawdown_dollars": 550.252,
+          "max_drawdown_pct": 5.50252,
+          "net_profit": -541.252,
+          "profit_factor": 0.0,
+          "sharpe": -16.875994546873297,
+          "sortino": -11.562818804259729,
+          "trades": 47,
+          "trades_per_day": 1.9583333333333333,
+          "vs_auto_regime_dollars": 1981.1480000000001,
+          "vs_spy_dollars": -583.3392062871504
+        },
+        "retention": null
+      },
+      "costed_minus_midpoint_oos_net": -847.252,
+      "folds": [
+        {
+          "selected": "inside quote 30%",
+          "testing": [
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20"
+          ]
+        },
+        {
+          "selected": "inside quote 30%",
+          "testing": [
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28"
+          ]
+        },
+        {
+          "selected": "inside quote 30%",
+          "testing": [
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13",
+            "2026-02-16"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05"
+          ]
+        },
+        {
+          "selected": "inside quote 30%",
+          "testing": [
+            "2026-02-17",
+            "2026-02-18",
+            "2026-02-19",
+            "2026-02-20",
+            "2026-02-23",
+            "2026-02-24"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06",
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13"
+          ]
+        }
+      ],
+      "gate": {
+        "eligible": false,
+        "evidence_note": "A numerical screen cannot establish execution or promotion eligibility.",
+        "failures": [
+          "OOS net profit must be positive",
+          "OOS profit factor is below 1.30 or unavailable",
+          "OOS/IS expectancy retention is below 60% or unavailable"
+        ],
+        "numeric_pass": false,
+        "retention": null,
+        "status": "REJECTED FOR LIVE/PAPER PROMOTION"
+      },
+      "midpoint": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 73.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.5568464730290457,
+          "average_mae_pct": -0.2398525213131992,
+          "average_mfe_pct": 7.5155655072881435,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.75,
+              "net": 30.0,
+              "trades": 8
+            },
+            "trend": {
+              "directional_accuracy": 0.9743589743589743,
+              "net": 276.0,
+              "trades": 39
+            }
+          },
+          "directional_accuracy": 0.9361702127659575,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Crossed remaining contracts": 47
+          },
+          "implementation_shortfall": 0.0,
+          "matched_trade_midpoint_pnl": 306.0,
+          "order_simulation": {
+            "directional_signals": 1205,
+            "directional_signals_correct": 671,
+            "passive_entry_budget_rejected": 5,
+            "passive_entry_full": 17,
+            "passive_entry_partial": 30,
+            "passive_entry_posted": 1205,
+            "passive_entry_unfilled": 1153,
+            "passive_exit_crossed_remainder": 47,
+            "passive_exit_posted": 47
+          }
+        },
+        "in_sample": {
+          "expectancy": 7.377245508982036,
+          "fold_metrics": [
+            {
+              "expectancy": 7.375,
+              "max_drawdown_dollars": 12.0,
+              "max_drawdown_pct": 0.11816838995568685,
+              "net_profit": 177.0,
+              "profit_factor": "Infinity",
+              "sharpe": 19.500224489169,
+              "sortino": null,
+              "trades": 24,
+              "trades_per_day": 2.0
+            },
+            {
+              "expectancy": 7.8,
+              "max_drawdown_dollars": 12.0,
+              "max_drawdown_pct": 0.11816838995568685,
+              "net_profit": 273.0,
+              "profit_factor": "Infinity",
+              "sharpe": 18.383302015295833,
+              "sortino": null,
+              "trades": 35,
+              "trades_per_day": 1.9444444444444444
+            },
+            {
+              "expectancy": 7.208333333333333,
+              "max_drawdown_dollars": 12.0,
+              "max_drawdown_pct": 0.11816838995568685,
+              "net_profit": 346.0,
+              "profit_factor": 174.0,
+              "sharpe": 18.23552564112106,
+              "sortino": 569.834516590272,
+              "trades": 48,
+              "trades_per_day": 2.0
+            },
+            {
+              "expectancy": 7.266666666666667,
+              "max_drawdown_dollars": 12.0,
+              "max_drawdown_pct": 0.11816838995568685,
+              "net_profit": 436.0,
+              "profit_factor": 219.0,
+              "sharpe": 18.823027510045527,
+              "sortino": 639.4387492059677,
+              "trades": 60,
+              "trades_per_day": 2.0
+            }
+          ],
+          "net_profit": 1232.0,
+          "profit_factor": 309.0,
+          "trades": 167,
+          "trades_per_day": 1.9880952380952381,
+          "worst_fold_drawdown_dollars": 12.0,
+          "worst_fold_drawdown_pct": 0.11816838995568685
+        },
+        "out_of_sample": {
+          "expectancy": 6.51063829787234,
+          "max_drawdown_dollars": 10.0,
+          "max_drawdown_pct": 0.09954210631096955,
+          "net_profit": 306.0,
+          "profit_factor": 31.6,
+          "sharpe": 17.79465429015544,
+          "sortino": 352.5669105007502,
+          "trades": 47,
+          "trades_per_day": 1.9583333333333333,
+          "vs_auto_regime_dollars": 202.0,
+          "vs_spy_dollars": 263.9127937128496
+        },
+        "retention": 0.8825297043382149
+      },
+      "strategy": "Passive Single-Leg Spread Capture"
+    },
+    {
+      "costed": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 17.5,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.3465346534653465,
+          "average_mae_pct": -2.885715371975694,
+          "average_mfe_pct": 2.327880837869739,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.5555555555555556,
+              "net": -465.18,
+              "trades": 27
+            },
+            "trend": {
+              "directional_accuracy": 0.4166666666666667,
+              "net": -402.16,
+              "trades": 24
+            }
+          },
+          "directional_accuracy": 0.49019607843137253,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Stop loss": 51
+          },
+          "implementation_shortfall": 834.34,
+          "matched_trade_midpoint_pnl": -33.0,
+          "order_simulation": {
+            "directional_signals": 101,
+            "directional_signals_correct": 35,
+            "no_eligible_contract": 50,
+            "vertical_entry_filled": 51
+          }
+        },
+        "in_sample": {
+          "expectancy": -16.817777777777778,
+          "fold_metrics": [
+            {
+              "expectancy": -16.82,
+              "max_drawdown_dollars": 420.5,
+              "max_drawdown_pct": 4.205,
+              "net_profit": -420.5,
+              "profit_factor": 0.0,
+              "sharpe": -24.969421849094896,
+              "sortino": -13.39638498766265,
+              "trades": 25,
+              "trades_per_day": 2.0833333333333335
+            },
+            {
+              "expectancy": -16.82717948717949,
+              "max_drawdown_dollars": 656.26,
+              "max_drawdown_pct": 6.5626,
+              "net_profit": -656.26,
+              "profit_factor": 0.0,
+              "sharpe": -27.53559566836036,
+              "sortino": -13.752736542043609,
+              "trades": 39,
+              "trades_per_day": 2.1666666666666665
+            },
+            {
+              "expectancy": -16.81058823529412,
+              "max_drawdown_dollars": 857.34,
+              "max_drawdown_pct": 8.5734,
+              "net_profit": -857.34,
+              "profit_factor": 0.0,
+              "sharpe": -25.810636008912695,
+              "sortino": -13.52175149568965,
+              "trades": 51,
+              "trades_per_day": 2.125
+            },
+            {
+              "expectancy": -16.81692307692308,
+              "max_drawdown_dollars": 1093.1,
+              "max_drawdown_pct": 10.931,
+              "net_profit": -1093.1,
+              "profit_factor": 0.0,
+              "sharpe": -27.193232185038553,
+              "sortino": -13.709477442782694,
+              "trades": 65,
+              "trades_per_day": 2.1666666666666665
+            }
+          ],
+          "net_profit": -3027.2,
+          "profit_factor": 0.0,
+          "trades": 180,
+          "trades_per_day": 2.142857142857143,
+          "worst_fold_drawdown_dollars": 1093.1,
+          "worst_fold_drawdown_pct": 10.931
+        },
+        "out_of_sample": {
+          "expectancy": -17.006666666666668,
+          "max_drawdown_dollars": 867.34,
+          "max_drawdown_pct": 8.6734,
+          "net_profit": -867.34,
+          "profit_factor": 0.0,
+          "sharpe": -26.33160426540335,
+          "sortino": -13.595040274953604,
+          "trades": 51,
+          "trades_per_day": 2.125,
+          "vs_auto_regime_dollars": 1655.06,
+          "vs_spy_dollars": -909.4272062871505
+        },
+        "retention": null
+      },
+      "costed_minus_midpoint_oos_net": -827.34,
+      "folds": [
+        {
+          "selected": "2.0 standard deviations",
+          "testing": [
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20"
+          ]
+        },
+        {
+          "selected": "2.0 standard deviations",
+          "testing": [
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28"
+          ]
+        },
+        {
+          "selected": "2.0 standard deviations",
+          "testing": [
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13",
+            "2026-02-16"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05"
+          ]
+        },
+        {
+          "selected": "2.0 standard deviations",
+          "testing": [
+            "2026-02-17",
+            "2026-02-18",
+            "2026-02-19",
+            "2026-02-20",
+            "2026-02-23",
+            "2026-02-24"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06",
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13"
+          ]
+        }
+      ],
+      "gate": {
+        "eligible": false,
+        "evidence_note": "A numerical screen cannot establish execution or promotion eligibility.",
+        "failures": [
+          "OOS net profit must be positive",
+          "OOS profit factor is below 1.30 or unavailable",
+          "OOS drawdown is above 8%",
+          "OOS/IS expectancy retention is below 60% or unavailable"
+        ],
+        "numeric_pass": false,
+        "retention": null,
+        "status": "REJECTED FOR LIVE/PAPER PROMOTION"
+      },
+      "midpoint": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 8.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.30952380952380953,
+          "average_mae_pct": -8.630838467165944,
+          "average_mfe_pct": 5.216391104095242,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.625,
+              "net": -4.0,
+              "trades": 16
+            },
+            "trend": {
+              "directional_accuracy": 0.3333333333333333,
+              "net": -36.0,
+              "trades": 18
+            }
+          },
+          "directional_accuracy": 0.47058823529411764,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Time limit": 31,
+            "Trailing profit": 3
+          },
+          "implementation_shortfall": 0.0,
+          "matched_trade_midpoint_pnl": -40.0,
+          "order_simulation": {
+            "directional_signals": 84,
+            "directional_signals_correct": 26,
+            "no_eligible_contract": 50,
+            "vertical_entry_filled": 34
+          }
+        },
+        "in_sample": {
+          "expectancy": -1.25,
+          "fold_metrics": [
+            {
+              "expectancy": -1.1764705882352942,
+              "max_drawdown_dollars": 29.0,
+              "max_drawdown_pct": 0.29,
+              "net_profit": -20.0,
+              "profit_factor": 0.5833333333333334,
+              "sharpe": -4.3985535144439964,
+              "sortino": -5.069667768137521,
+              "trades": 17,
+              "trades_per_day": 1.4166666666666667
+            },
+            {
+              "expectancy": -1.3461538461538463,
+              "max_drawdown_dollars": 38.5,
+              "max_drawdown_pct": 0.385,
+              "net_profit": -35.0,
+              "profit_factor": 0.5512820512820513,
+              "sharpe": -5.523778809430879,
+              "sortino": -6.239576721611621,
+              "trades": 26,
+              "trades_per_day": 1.4444444444444444
+            },
+            {
+              "expectancy": -1.1764705882352942,
+              "max_drawdown_dollars": 49.0,
+              "max_drawdown_pct": 0.49,
+              "net_profit": -40.0,
+              "profit_factor": 0.5833333333333334,
+              "sharpe": -4.398543464097922,
+              "sortino": -5.069658748873287,
+              "trades": 34,
+              "trades_per_day": 1.4166666666666667
+            },
+            {
+              "expectancy": -1.2790697674418605,
+              "max_drawdown_dollars": 58.5,
+              "max_drawdown_pct": 0.585,
+              "net_profit": -55.0,
+              "profit_factor": 0.5634920634920635,
+              "sharpe": -5.049960780629507,
+              "sortino": -5.755595736616984,
+              "trades": 43,
+              "trades_per_day": 1.4333333333333333
+            }
+          ],
+          "net_profit": -150.0,
+          "profit_factor": 0.5689655172413793,
+          "trades": 120,
+          "trades_per_day": 1.4285714285714286,
+          "worst_fold_drawdown_dollars": 58.5,
+          "worst_fold_drawdown_pct": 0.585
+        },
+        "out_of_sample": {
+          "expectancy": -1.1764705882352942,
+          "max_drawdown_dollars": 45.0,
+          "max_drawdown_pct": 0.4498200719712115,
+          "net_profit": -40.0,
+          "profit_factor": 0.5833333333333334,
+          "sharpe": -4.4010458720743575,
+          "sortino": -5.071736322560593,
+          "trades": 34,
+          "trades_per_day": 1.4166666666666667,
+          "vs_auto_regime_dollars": -144.0,
+          "vs_spy_dollars": -82.08720628715044
+        },
+        "retention": null
+      },
+      "strategy": "VWAP Standard-Deviation Reversion"
+    },
+    {
+      "costed": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 323.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.3206751054852321,
+          "average_mae_pct": -3.487775481461182,
+          "average_mfe_pct": 2.011170222863001,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.3225806451612903,
+              "net": -430.54,
+              "trades": 31
+            },
+            "trend": {
+              "directional_accuracy": 0.09523809523809523,
+              "net": -1523.56,
+              "trades": 84
+            }
+          },
+          "directional_accuracy": 0.1565217391304348,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Stop loss": 97,
+            "Time limit": 18
+          },
+          "implementation_shortfall": 1881.1,
+          "matched_trade_midpoint_pnl": -73.0,
+          "order_simulation": {
+            "directional_signals": 237,
+            "directional_signals_correct": 76,
+            "vertical_entry_filled": 115,
+            "vertical_entry_rejected": 122
+          }
+        },
+        "in_sample": {
+          "expectancy": -16.996565656565657,
+          "fold_metrics": [
+            {
+              "expectancy": -17.39263157894737,
+              "max_drawdown_dollars": 992.38,
+              "max_drawdown_pct": 9.9238,
+              "net_profit": -991.38,
+              "profit_factor": 0.0,
+              "sharpe": -22.789995578508194,
+              "sortino": -13.025944596178427,
+              "trades": 57,
+              "trades_per_day": 4.75
+            },
+            {
+              "expectancy": -16.9009756097561,
+              "max_drawdown_dollars": 1388.88,
+              "max_drawdown_pct": 13.8888,
+              "net_profit": -1385.88,
+              "profit_factor": 0.0,
+              "sharpe": -21.46383595422385,
+              "sortino": -12.76307651306686,
+              "trades": 82,
+              "trades_per_day": 4.555555555555555
+            },
+            {
+              "expectancy": -17.064137931034484,
+              "max_drawdown_dollars": 1980.44,
+              "max_drawdown_pct": 19.8044,
+              "net_profit": -1979.44,
+              "profit_factor": 0.0,
+              "sharpe": -22.710913542273797,
+              "sortino": -13.01112636576115,
+              "trades": 116,
+              "trades_per_day": 4.833333333333333
+            },
+            {
+              "expectancy": -16.83645390070922,
+              "max_drawdown_dollars": 2376.94,
+              "max_drawdown_pct": 23.7694,
+              "net_profit": -2373.94,
+              "profit_factor": 0.0,
+              "sharpe": -21.835527522774157,
+              "sortino": -12.839930656804812,
+              "trades": 141,
+              "trades_per_day": 4.7
+            }
+          ],
+          "net_profit": -6730.64,
+          "profit_factor": 0.0,
+          "trades": 396,
+          "trades_per_day": 4.714285714285714,
+          "worst_fold_drawdown_dollars": 2376.94,
+          "worst_fold_drawdown_pct": 23.7694
+        },
+        "out_of_sample": {
+          "expectancy": -16.992173913043477,
+          "max_drawdown_dollars": 1963.1,
+          "max_drawdown_pct": 19.631,
+          "net_profit": -1954.1,
+          "profit_factor": 0.0,
+          "sharpe": -22.88078738981231,
+          "sortino": -13.042829406978084,
+          "trades": 115,
+          "trades_per_day": 4.791666666666667,
+          "vs_auto_regime_dollars": 568.3000000000002,
+          "vs_spy_dollars": -1996.1872062871503
+        },
+        "retention": null
+      },
+      "costed_minus_midpoint_oos_net": -1799.1,
+      "folds": [
+        {
+          "selected": "built-in 10",
+          "testing": [
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20"
+          ]
+        },
+        {
+          "selected": "built-in 10",
+          "testing": [
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28"
+          ]
+        },
+        {
+          "selected": "built-in 10",
+          "testing": [
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13",
+            "2026-02-16"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05"
+          ]
+        },
+        {
+          "selected": "built-in 10",
+          "testing": [
+            "2026-02-17",
+            "2026-02-18",
+            "2026-02-19",
+            "2026-02-20",
+            "2026-02-23",
+            "2026-02-24"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06",
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13"
+          ]
+        }
+      ],
+      "gate": {
+        "eligible": false,
+        "evidence_note": "A numerical screen cannot establish execution or promotion eligibility.",
+        "failures": [
+          "OOS net profit must be positive",
+          "OOS profit factor is below 1.30 or unavailable",
+          "OOS drawdown is above 8%",
+          "OOS/IS expectancy retention is below 60% or unavailable"
+        ],
+        "numeric_pass": false,
+        "retention": null,
+        "status": "REJECTED FOR LIVE/PAPER PROMOTION"
+      },
+      "midpoint": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 0.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.39215686274509803,
+          "average_mae_pct": -6.116196455411578,
+          "average_mfe_pct": 2.6939980191865085,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.7857142857142857,
+              "net": 62.0,
+              "trades": 28
+            },
+            "trend": {
+              "directional_accuracy": 0.24324324324324326,
+              "net": -217.0,
+              "trades": 74
+            }
+          },
+          "directional_accuracy": 0.39215686274509803,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Scheduled close": 2,
+            "Time limit": 100
+          },
+          "implementation_shortfall": 0.0,
+          "matched_trade_midpoint_pnl": -155.0,
+          "order_simulation": {
+            "directional_signals": 102,
+            "directional_signals_correct": 40,
+            "vertical_entry_filled": 102
+          }
+        },
+        "in_sample": {
+          "expectancy": -1.3907103825136613,
+          "fold_metrics": [
+            {
+              "expectancy": -1.5961538461538463,
+              "max_drawdown_dollars": 94.0,
+              "max_drawdown_pct": 0.939060939060939,
+              "net_profit": -83.0,
+              "profit_factor": 0.37593984962406013,
+              "sharpe": -7.40067041768345,
+              "sortino": -7.291822363247836,
+              "trades": 52,
+              "trades_per_day": 4.333333333333333
+            },
+            {
+              "expectancy": -1.16875,
+              "max_drawdown_dollars": 124.0,
+              "max_drawdown_pct": 1.2387612387612388,
+              "net_profit": -93.5,
+              "profit_factor": 0.4732394366197183,
+              "sharpe": -5.652424048471482,
+              "sortino": -5.918417518600933,
+              "trades": 80,
+              "trades_per_day": 4.444444444444445
+            },
+            {
+              "expectancy": -1.5631067961165048,
+              "max_drawdown_dollars": 172.0,
+              "max_drawdown_pct": 1.7182817182817183,
+              "net_profit": -161.0,
+              "profit_factor": 0.3831417624521073,
+              "sharpe": -7.3141758603197315,
+              "sortino": -7.242333088085111,
+              "trades": 103,
+              "trades_per_day": 4.291666666666667
+            },
+            {
+              "expectancy": -1.3091603053435115,
+              "max_drawdown_dollars": 202.0,
+              "max_drawdown_pct": 2.017982017982018,
+              "net_profit": -171.5,
+              "profit_factor": 0.4386252045826514,
+              "sharpe": -6.265530248348628,
+              "sortino": -6.435393443908808,
+              "trades": 131,
+              "trades_per_day": 4.366666666666666
+            }
+          ],
+          "net_profit": -509.0,
+          "profit_factor": 0.41961231470923605,
+          "trades": 366,
+          "trades_per_day": 4.357142857142857,
+          "worst_fold_drawdown_dollars": 202.0,
+          "worst_fold_drawdown_pct": 2.017982017982018
+        },
+        "out_of_sample": {
+          "expectancy": -1.5196078431372548,
+          "max_drawdown_dollars": 170.0,
+          "max_drawdown_pct": 1.6993202718912435,
+          "net_profit": -155.0,
+          "profit_factor": 0.39215686274509803,
+          "sharpe": -7.194188560998461,
+          "sortino": -7.170989266094008,
+          "trades": 102,
+          "trades_per_day": 4.25,
+          "vs_auto_regime_dollars": -259.0,
+          "vs_spy_dollars": -197.08720628715042
+        },
+        "retention": null
+      },
+      "strategy": "Momentum"
+    },
+    {
+      "costed": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 42.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.2192513368983957,
+          "average_mae_pct": -3.0736261513964007,
+          "average_mfe_pct": 0.3909530998161222,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.2857142857142857,
+              "net": -228.76,
+              "trades": 14
+            },
+            "trend": {
+              "directional_accuracy": 0.38181818181818183,
+              "net": -1909.4,
+              "trades": 110
+            }
+          },
+          "directional_accuracy": 0.3709677419354839,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Stop loss": 124
+          },
+          "implementation_shortfall": 2027.16,
+          "matched_trade_midpoint_pnl": -111.0,
+          "order_simulation": {
+            "directional_signals": 374,
+            "directional_signals_correct": 82,
+            "no_eligible_contract": 250,
+            "vertical_entry_filled": 124
+          }
+        },
+        "in_sample": {
+          "expectancy": -17.29852534562212,
+          "fold_metrics": [
+            {
+              "expectancy": -17.243225806451612,
+              "max_drawdown_dollars": 1069.08,
+              "max_drawdown_pct": 10.6908,
+              "net_profit": -1069.08,
+              "profit_factor": 0.0,
+              "sharpe": -43.53531619185445,
+              "sortino": -14.913968073434424,
+              "trades": 62,
+              "trades_per_day": 5.166666666666667
+            },
+            {
+              "expectancy": -17.372258064516128,
+              "max_drawdown_dollars": 1615.62,
+              "max_drawdown_pct": 16.1562,
+              "net_profit": -1615.62,
+              "profit_factor": 0.0,
+              "sharpe": -42.53543641001059,
+              "sortino": -14.872515239510609,
+              "trades": 93,
+              "trades_per_day": 5.166666666666667
+            },
+            {
+              "expectancy": -17.243225806451612,
+              "max_drawdown_dollars": 2138.16,
+              "max_drawdown_pct": 21.3816,
+              "net_profit": -2138.16,
+              "profit_factor": 0.0,
+              "sharpe": -42.89623576362105,
+              "sortino": -14.887767543572917,
+              "trades": 124,
+              "trades_per_day": 5.166666666666667
+            },
+            {
+              "expectancy": -17.320645161290322,
+              "max_drawdown_dollars": 2684.7,
+              "max_drawdown_pct": 26.847,
+              "net_profit": -2684.7,
+              "profit_factor": 0.0,
+              "sharpe": -41.73445766441383,
+              "sortino": -14.837408900787633,
+              "trades": 155,
+              "trades_per_day": 5.166666666666667
+            }
+          ],
+          "net_profit": -7507.56,
+          "profit_factor": 0.0,
+          "trades": 434,
+          "trades_per_day": 5.166666666666667,
+          "worst_fold_drawdown_dollars": 2684.7,
+          "worst_fold_drawdown_pct": 26.847
+        },
+        "out_of_sample": {
+          "expectancy": -17.243225806451612,
+          "max_drawdown_dollars": 2138.16,
+          "max_drawdown_pct": 21.3816,
+          "net_profit": -2138.16,
+          "profit_factor": 0.0,
+          "sharpe": -43.93373955615851,
+          "sortino": -14.929793665017762,
+          "trades": 124,
+          "trades_per_day": 5.166666666666667,
+          "vs_auto_regime_dollars": 384.24000000000024,
+          "vs_spy_dollars": -2180.24720628715
+        },
+        "retention": null
+      },
+      "costed_minus_midpoint_oos_net": -2271.16,
+      "folds": [
+        {
+          "selected": "built-in 14/30/55",
+          "testing": [
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20"
+          ]
+        },
+        {
+          "selected": "built-in 14/30/55",
+          "testing": [
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28"
+          ]
+        },
+        {
+          "selected": "built-in 14/30/55",
+          "testing": [
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13",
+            "2026-02-16"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05"
+          ]
+        },
+        {
+          "selected": "built-in 14/30/55",
+          "testing": [
+            "2026-02-17",
+            "2026-02-18",
+            "2026-02-19",
+            "2026-02-20",
+            "2026-02-23",
+            "2026-02-24"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06",
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13"
+          ]
+        }
+      ],
+      "gate": {
+        "eligible": false,
+        "evidence_note": "A numerical screen cannot establish execution or promotion eligibility.",
+        "failures": [
+          "OOS net profit must be positive",
+          "OOS profit factor is below 1.30 or unavailable",
+          "OOS drawdown is above 8%",
+          "OOS/IS expectancy retention is below 60% or unavailable"
+        ],
+        "numeric_pass": false,
+        "retention": null,
+        "status": "REJECTED FOR LIVE/PAPER PROMOTION"
+      },
+      "midpoint": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 20.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.26490066225165565,
+          "average_mae_pct": -7.1778079326558215,
+          "average_mfe_pct": 11.37367689072871,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.4,
+              "net": -18.0,
+              "trades": 10
+            },
+            "trend": {
+              "directional_accuracy": 0.7142857142857143,
+              "net": 151.0,
+              "trades": 56
+            }
+          },
+          "directional_accuracy": 0.6666666666666666,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Profit target": 2,
+            "Stop loss": 4,
+            "Time limit": 52,
+            "Trailing profit": 8
+          },
+          "implementation_shortfall": 0.0,
+          "matched_trade_midpoint_pnl": 133.0,
+          "order_simulation": {
+            "directional_signals": 302,
+            "directional_signals_correct": 80,
+            "no_eligible_contract": 236,
+            "vertical_entry_filled": 66
+          }
+        },
+        "in_sample": {
+          "expectancy": 1.7844827586206897,
+          "fold_metrics": [
+            {
+              "expectancy": 1.9848484848484849,
+              "max_drawdown_dollars": 20.0,
+              "max_drawdown_pct": 0.19891590829976627,
+              "net_profit": 65.5,
+              "profit_factor": 2.2476190476190476,
+              "sharpe": 6.319763234351208,
+              "sortino": 10.722570014415336,
+              "trades": 33,
+              "trades_per_day": 2.75
+            },
+            {
+              "expectancy": 1.5,
+              "max_drawdown_dollars": 20.0,
+              "max_drawdown_pct": 0.19891590829976627,
+              "net_profit": 75.0,
+              "profit_factor": 1.8522727272727273,
+              "sharpe": 4.877028374404324,
+              "sortino": 7.86195625164131,
+              "trades": 50,
+              "trades_per_day": 2.7777777777777777
+            },
+            {
+              "expectancy": 2.0,
+              "max_drawdown_dollars": 20.0,
+              "max_drawdown_pct": 0.19891590829976627,
+              "net_profit": 132.0,
+              "profit_factor": 2.257142857142857,
+              "sharpe": 6.365056282118419,
+              "sortino": 10.804200491372669,
+              "trades": 66,
+              "trades_per_day": 2.75
+            },
+            {
+              "expectancy": 1.7048192771084338,
+              "max_drawdown_dollars": 20.0,
+              "max_drawdown_pct": 0.19891590829976627,
+              "net_profit": 141.5,
+              "profit_factor": 2.00711743772242,
+              "sharpe": 5.489805315045272,
+              "sortino": 9.04572091777584,
+              "trades": 83,
+              "trades_per_day": 2.7666666666666666
+            }
+          ],
+          "net_profit": 414.0,
+          "profit_factor": 2.0725388601036268,
+          "trades": 232,
+          "trades_per_day": 2.761904761904762,
+          "worst_fold_drawdown_dollars": 20.0,
+          "worst_fold_drawdown_pct": 0.19891590829976627
+        },
+        "out_of_sample": {
+          "expectancy": 2.015151515151515,
+          "max_drawdown_dollars": 20.0,
+          "max_drawdown_pct": 0.19905449116695695,
+          "net_profit": 133.0,
+          "profit_factor": 2.2666666666666666,
+          "sharpe": 6.405945000934918,
+          "sortino": 10.877863604690324,
+          "trades": 66,
+          "trades_per_day": 2.75,
+          "vs_auto_regime_dollars": 29.0,
+          "vs_spy_dollars": 90.91279371284956
+        },
+        "retention": 1.1292636510027814
+      },
+      "strategy": "RSI"
+    },
+    {
+      "costed": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 250.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.6299212598425197,
+          "average_mae_pct": -0.6969819433791865,
+          "average_mfe_pct": 1.2846325550242617,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.09090909090909091,
+              "net": -1405.92,
+              "trades": 88
+            },
+            "trend": {
+              "directional_accuracy": 0.5,
+              "net": -1116.48,
+              "trades": 72
+            }
+          },
+          "directional_accuracy": 0.275,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Stop loss": 140,
+            "Time limit": 20
+          },
+          "implementation_shortfall": 2614.4,
+          "matched_trade_midpoint_pnl": 92.0,
+          "order_simulation": {
+            "directional_signals": 508,
+            "directional_signals_correct": 320,
+            "vertical_entry_filled": 160,
+            "vertical_entry_rejected": 348
+          }
+        },
+        "in_sample": {
+          "expectancy": -15.633233082706766,
+          "fold_metrics": [
+            {
+              "expectancy": -15.765,
+              "max_drawdown_dollars": 1261.2,
+              "max_drawdown_pct": 12.612,
+              "net_profit": -1261.2,
+              "profit_factor": 0.0,
+              "sharpe": -18.743221865400823,
+              "sortino": -12.113645011982333,
+              "trades": 80,
+              "trades_per_day": 6.666666666666667
+            },
+            {
+              "expectancy": -15.43433962264151,
+              "max_drawdown_dollars": 1647.04,
+              "max_drawdown_pct": 16.4704,
+              "net_profit": -1636.04,
+              "profit_factor": 0.0,
+              "sharpe": -17.01118706586103,
+              "sortino": -11.606027418123139,
+              "trades": 106,
+              "trades_per_day": 5.888888888888889
+            },
+            {
+              "expectancy": -15.765,
+              "max_drawdown_dollars": 2522.4,
+              "max_drawdown_pct": 25.224,
+              "net_profit": -2522.4,
+              "profit_factor": 0.0,
+              "sharpe": -18.611746230569047,
+              "sortino": -12.077934038857602,
+              "trades": 160,
+              "trades_per_day": 6.666666666666667
+            },
+            {
+              "expectancy": -15.576559139784946,
+              "max_drawdown_dollars": 2908.24,
+              "max_drawdown_pct": 29.0824,
+              "net_profit": -2897.24,
+              "profit_factor": 0.0,
+              "sharpe": -17.62328257732869,
+              "sortino": -11.794917204214654,
+              "trades": 186,
+              "trades_per_day": 6.2
+            }
+          ],
+          "net_profit": -8316.88,
+          "profit_factor": 0.0,
+          "trades": 532,
+          "trades_per_day": 6.333333333333333,
+          "worst_fold_drawdown_dollars": 2908.24,
+          "worst_fold_drawdown_pct": 29.0824
+        },
+        "out_of_sample": {
+          "expectancy": -15.765,
+          "max_drawdown_dollars": 2531.4,
+          "max_drawdown_pct": 25.314,
+          "net_profit": -2522.4,
+          "profit_factor": 0.0,
+          "sharpe": -18.686730250818023,
+          "sortino": -12.098354579171485,
+          "trades": 160,
+          "trades_per_day": 6.666666666666667,
+          "vs_auto_regime_dollars": 0.0,
+          "vs_spy_dollars": -2564.4872062871505
+        },
+        "retention": null
+      },
+      "costed_minus_midpoint_oos_net": -2626.4,
+      "folds": [
+        {
+          "selected": "built-in",
+          "testing": [
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20"
+          ]
+        },
+        {
+          "selected": "built-in",
+          "testing": [
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28"
+          ]
+        },
+        {
+          "selected": "built-in",
+          "testing": [
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13",
+            "2026-02-16"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05"
+          ]
+        },
+        {
+          "selected": "built-in",
+          "testing": [
+            "2026-02-17",
+            "2026-02-18",
+            "2026-02-19",
+            "2026-02-20",
+            "2026-02-23",
+            "2026-02-24"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06",
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13"
+          ]
+        }
+      ],
+      "gate": {
+        "eligible": false,
+        "evidence_note": "A numerical screen cannot establish execution or promotion eligibility.",
+        "failures": [
+          "OOS net profit must be positive",
+          "OOS profit factor is below 1.30 or unavailable",
+          "OOS drawdown is above 8%",
+          "OOS/IS expectancy retention is below 60% or unavailable"
+        ],
+        "numeric_pass": false,
+        "retention": null,
+        "status": "REJECTED FOR LIVE/PAPER PROMOTION"
+      },
+      "midpoint": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 0.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.5970149253731343,
+          "average_mae_pct": -2.88596501534951,
+          "average_mfe_pct": 4.0156779490936465,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.38461538461538464,
+              "net": -34.0,
+              "trades": 52
+            },
+            "trend": {
+              "directional_accuracy": 0.7317073170731707,
+              "net": 138.0,
+              "trades": 82
+            }
+          },
+          "directional_accuracy": 0.5970149253731343,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Scheduled close": 2,
+            "Time limit": 132
+          },
+          "implementation_shortfall": 0.0,
+          "matched_trade_midpoint_pnl": 104.0,
+          "order_simulation": {
+            "directional_signals": 134,
+            "directional_signals_correct": 80,
+            "vertical_entry_filled": 134
+          }
+        },
+        "in_sample": {
+          "expectancy": 0.9191489361702128,
+          "fold_metrics": [
+            {
+              "expectancy": 0.7761194029850746,
+              "max_drawdown_dollars": 26.0,
+              "max_drawdown_pct": 0.2579876959714229,
+              "net_profit": 52.0,
+              "profit_factor": 1.6265060240963856,
+              "sharpe": 6.670789939239715,
+              "sortino": 10.873761796776087,
+              "trades": 67,
+              "trades_per_day": 5.583333333333333
+            },
+            {
+              "expectancy": 1.108910891089109,
+              "max_drawdown_dollars": 26.0,
+              "max_drawdown_pct": 0.2579876959714229,
+              "net_profit": 112.0,
+              "profit_factor": 2.056603773584906,
+              "sharpe": 10.182021070397795,
+              "sortino": 18.88495617047028,
+              "trades": 101,
+              "trades_per_day": 5.611111111111111
+            },
+            {
+              "expectancy": 0.7761194029850746,
+              "max_drawdown_dollars": 26.0,
+              "max_drawdown_pct": 0.2579876959714229,
+              "net_profit": 104.0,
+              "profit_factor": 1.6265060240963856,
+              "sharpe": 6.670706362489416,
+              "sortino": 10.873559594201083,
+              "trades": 134,
+              "trades_per_day": 5.583333333333333
+            },
+            {
+              "expectancy": 0.9761904761904762,
+              "max_drawdown_dollars": 26.0,
+              "max_drawdown_pct": 0.2579876959714229,
+              "net_profit": 164.0,
+              "profit_factor": 1.8677248677248677,
+              "sharpe": 8.677586610731568,
+              "sortino": 15.217402054175553,
+              "trades": 168,
+              "trades_per_day": 5.6
+            }
+          ],
+          "net_profit": 432.0,
+          "profit_factor": 1.7941176470588236,
+          "trades": 470,
+          "trades_per_day": 5.595238095238095,
+          "worst_fold_drawdown_dollars": 26.0,
+          "worst_fold_drawdown_pct": 0.2579876959714229
+        },
+        "out_of_sample": {
+          "expectancy": 0.7761194029850746,
+          "max_drawdown_dollars": 26.0,
+          "max_drawdown_pct": 0.2584493041749503,
+          "net_profit": 104.0,
+          "profit_factor": 1.6265060240963856,
+          "sharpe": 6.665438918247124,
+          "sortino": 10.854196460553272,
+          "trades": 134,
+          "trades_per_day": 5.583333333333333,
+          "vs_auto_regime_dollars": 0.0,
+          "vs_spy_dollars": 61.91279371284956
+        },
+        "retention": 0.8443891652846877
+      },
+      "strategy": "Auto-Regime"
+    },
+    {
+      "costed": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 326.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.6065573770491803,
+          "average_mae_pct": -2.976580817177009,
+          "average_mfe_pct": 1.4855104551296217,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.3333333333333333,
+              "net": -2489.04,
+              "trades": 156
+            },
+            "trend": {
+              "directional_accuracy": 0.19148936170212766,
+              "net": -1767.96,
+              "trades": 94
+            }
+          },
+          "directional_accuracy": 0.28,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Stop loss": 220,
+            "Time limit": 30
+          },
+          "implementation_shortfall": 4089.0,
+          "matched_trade_midpoint_pnl": -168.0,
+          "order_simulation": {
+            "directional_signals": 610,
+            "directional_signals_correct": 370,
+            "vertical_entry_filled": 250,
+            "vertical_entry_rejected": 360
+          }
+        },
+        "in_sample": {
+          "expectancy": -16.911090047393365,
+          "fold_metrics": [
+            {
+              "expectancy": -17.028,
+              "max_drawdown_dollars": 2128.5,
+              "max_drawdown_pct": 21.285,
+              "net_profit": -2128.5,
+              "profit_factor": 0.0,
+              "sharpe": -19.031880645352068,
+              "sortino": -12.190531956303381,
+              "trades": 125,
+              "trades_per_day": 10.416666666666666
+            },
+            {
+              "expectancy": -16.741162790697675,
+              "max_drawdown_dollars": 2890.48,
+              "max_drawdown_pct": 28.9048,
+              "net_profit": -2879.48,
+              "profit_factor": 0.0,
+              "sharpe": -17.203220337273596,
+              "sortino": -11.666463952416496,
+              "trades": 172,
+              "trades_per_day": 9.555555555555555
+            },
+            {
+              "expectancy": -17.028,
+              "max_drawdown_dollars": 4257.0,
+              "max_drawdown_pct": 42.57,
+              "net_profit": -4257.0,
+              "profit_factor": 0.0,
+              "sharpe": -18.575492201562646,
+              "sortino": -12.068009559855001,
+              "trades": 250,
+              "trades_per_day": 10.416666666666666
+            },
+            {
+              "expectancy": -16.861885521885522,
+              "max_drawdown_dollars": 5018.98,
+              "max_drawdown_pct": 50.1898,
+              "net_profit": -5007.98,
+              "profit_factor": 0.0,
+              "sharpe": -17.386226329611638,
+              "sortino": -11.723051040494282,
+              "trades": 297,
+              "trades_per_day": 9.9
+            }
+          ],
+          "net_profit": -14272.96,
+          "profit_factor": 0.0,
+          "trades": 844,
+          "trades_per_day": 10.047619047619047,
+          "worst_fold_drawdown_dollars": 5018.98,
+          "worst_fold_drawdown_pct": 50.1898
+        },
+        "out_of_sample": {
+          "expectancy": -17.028,
+          "max_drawdown_dollars": 4266.0,
+          "max_drawdown_pct": 42.66,
+          "net_profit": -4257.0,
+          "profit_factor": 0.0,
+          "sharpe": -18.70621087675651,
+          "sortino": -12.10363644677653,
+          "trades": 250,
+          "trades_per_day": 10.416666666666666,
+          "vs_auto_regime_dollars": -1734.6,
+          "vs_spy_dollars": -4299.08720628715
+        },
+        "retention": null
+      },
+      "costed_minus_midpoint_oos_net": -4217.0,
+      "folds": [
+        {
+          "selected": "built-in 5/20",
+          "testing": [
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20"
+          ]
+        },
+        {
+          "selected": "built-in 5/20",
+          "testing": [
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28"
+          ]
+        },
+        {
+          "selected": "built-in 5/20",
+          "testing": [
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13",
+            "2026-02-16"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05"
+          ]
+        },
+        {
+          "selected": "built-in 5/20",
+          "testing": [
+            "2026-02-17",
+            "2026-02-18",
+            "2026-02-19",
+            "2026-02-20",
+            "2026-02-23",
+            "2026-02-24"
+          ],
+          "training": [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12",
+            "2026-01-13",
+            "2026-01-14",
+            "2026-01-15",
+            "2026-01-16",
+            "2026-01-19",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+            "2026-01-23",
+            "2026-01-26",
+            "2026-01-27",
+            "2026-01-28",
+            "2026-01-29",
+            "2026-01-30",
+            "2026-02-02",
+            "2026-02-03",
+            "2026-02-04",
+            "2026-02-05",
+            "2026-02-06",
+            "2026-02-09",
+            "2026-02-10",
+            "2026-02-11",
+            "2026-02-12",
+            "2026-02-13"
+          ]
+        }
+      ],
+      "gate": {
+        "eligible": false,
+        "evidence_note": "A numerical screen cannot establish execution or promotion eligibility.",
+        "failures": [
+          "OOS net profit must be positive",
+          "OOS profit factor is below 1.30 or unavailable",
+          "OOS drawdown is above 8%",
+          "OOS/IS expectancy retention is below 60% or unavailable"
+        ],
+        "numeric_pass": false,
+        "retention": null,
+        "status": "REJECTED FOR LIVE/PAPER PROMOTION"
+      },
+      "midpoint": {
+        "diagnostics": {
+          "actual_exit_minus_fixed_horizon_midpoint": 0.0,
+          "adverse_selection_charge": 0.0,
+          "all_attempted_directional_signal_accuracy": 0.5119047619047619,
+          "average_mae_pct": -4.051362194360399,
+          "average_mfe_pct": 2.8881249872005115,
+          "by_regime": {
+            "chop": {
+              "directional_accuracy": 0.47368421052631576,
+              "net": 6.0,
+              "trades": 76
+            },
+            "trend": {
+              "directional_accuracy": 0.5434782608695652,
+              "net": -46.0,
+              "trades": 92
+            }
+          },
+          "directional_accuracy": 0.5119047619047619,
+          "directional_flat_count": 0,
+          "exit_reasons": {
+            "Time limit": 168
+          },
+          "implementation_shortfall": 0.0,
+          "matched_trade_midpoint_pnl": -40.0,
+          "order_simulation": {
+            "directional_signals": 168,
+            "directional_signals_correct": 86,
+            "vertical_entry_filled": 168
+          }
+        },
+        "in_sample": {
+          "expectancy": -0.0782312925170068,
+          "fold_metrics": [
+            {
+              "expectancy": -0.23809523809523808,
+              "max_drawdown_dollars": 65.0,
+              "max_drawdown_pct": 0.6470881035340965,
+              "net_profit": -20.0,
+              "profit_factor": 0.8726114649681529,
+              "sharpe": -1.2910511705814625,
+              "sortino": -1.7045383263777594,
+              "trades": 84,
+              "trades_per_day": 7.0
+            },
+            {
+              "expectancy": 0.1349206349206349,
+              "max_drawdown_dollars": 67.0,
+              "max_drawdown_pct": 0.6669985067197611,
+              "net_profit": 17.0,
+              "profit_factor": 1.080188679245283,
+              "sharpe": 0.7428266026265276,
+              "sortino": 1.0576039803104333,
+              "trades": 126,
+              "trades_per_day": 7.0
+            },
+            {
+              "expectancy": -0.23809523809523808,
+              "max_drawdown_dollars": 85.0,
+              "max_drawdown_pct": 0.8461921353907417,
+              "net_profit": -40.0,
+              "profit_factor": 0.8726114649681529,
+              "sharpe": -1.2910379174934927,
+              "sortino": -1.70452217841236,
+              "trades": 168,
+              "trades_per_day": 7.0
+            },
+            {
+              "expectancy": -0.014285714285714285,
+              "max_drawdown_dollars": 87.0,
+              "max_drawdown_pct": 0.8661025385764062,
+              "net_profit": -3.0,
+              "profit_factor": 0.991869918699187,
+              "sharpe": -0.06098156526326493,
+              "sortino": -0.08435015540466455,
+              "trades": 210,
+              "trades_per_day": 7.0
+            }
+          ],
+          "net_profit": -46.0,
+          "profit_factor": 0.9562737642585551,
+          "trades": 588,
+          "trades_per_day": 7.0,
+          "worst_fold_drawdown_dollars": 87.0,
+          "worst_fold_drawdown_pct": 0.8661025385764062
+        },
+        "out_of_sample": {
+          "expectancy": -0.23809523809523808,
+          "max_drawdown_dollars": 85.0,
+          "max_drawdown_pct": 0.8484727490517069,
+          "net_profit": -40.0,
+          "profit_factor": 0.8726114649681529,
+          "sharpe": -1.2870507032462384,
+          "sortino": -1.6997987492724378,
+          "trades": 168,
+          "trades_per_day": 7.0,
+          "vs_auto_regime_dollars": -144.0,
+          "vs_spy_dollars": -82.08720628715044
+        },
+        "retention": null
+      },
+      "strategy": "SMA"
+    }
+  ]
+}

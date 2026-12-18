@@ -1,0 +1,32 @@
+# Offline profitability study
+
+Run from the repository root with the project's Python dependencies installed.
+
+```sh
+python -m research.run_study
+python -m research.run_study --crossing 1 --partial-probability .40 --capital 25000 --output-dir ../profitability-stress
+```
+
+The default run generates fictional SPY sessions and option snapshots. It writes Markdown and JSON to `research/reports/`. Identical reruns give the same bytes. Use a fresh output directory when you change the settings. The generated weekdays are test fixtures and can include exchange holidays. The shipped daily dashboard sample cannot support this intraday study.
+
+## Separately approved local inputs
+
+Use date-sliced files from an independently approved offline source. This runner does not fetch market data, open a brokerage client, scan the repository for journals, or open the mixed `data/session_journal.jsonl`. Have the data custodian create any approved journal slices without exposing protected records to this runner. The manifest and all session and journal timestamps must be earlier than October 20, 2026 in New York. The manifest digest confirms the expected metadata bytes and does not authenticate the underlying licensing, provenance, or fills.
+
+```sh
+python -m research.run_study --manifest ../approved/study_manifest.json --manifest-sha256 <independently-approved-sha256> --output-dir ../private-study-output
+```
+
+Use a `study_manifest.json` with schema `lockean.offline.manifest.v1`, scope `pre-rnd-offline`, and a chronological `sessions` list. Each record has `date`, `file` with the name `YYYY-MM-DD.json`, and `sha256`. For a separate journal slice, include `journal` with `file` set to `YYYY-MM-DD.journal.jsonl` and its `sha256`. Journal slices use the existing event schema. Include only approved slices and keep the generated reports private.
+
+Each session file uses schema `lockean.offline.session.v1` and contains `symbol` set to `SPY`, `date`, `open_at`, `close_at`, and `bars`. Supply the recorded regular-hours calendar, including early closes. Every bar has `start`, `end`, `available_at`, `open`, `high`, `low`, `close`, and `volume`. Supply contiguous one- to five-minute bars and timezone offsets. Availability must be at the recorded bar end. End-of-session-only or revised data cannot be represented as earlier observations.
+
+Every bar can carry a `quotes` array with `contract`, `kind` (call or put), `expiration`, `strike`, `bid`, `ask`, signed `delta`, `size` (the smaller available quoted size on the two sides), and `available_at`. Supply a point-in-time snapshot fresh within one minute. Both legs must have a quote first available after the order was decided. The model waits for a fresh exit quote within the session. A selected contract must remain observable through the modeled holding period. If you omit all quotes, the study runs with explicitly labeled modeled options. A missing holding quote stops the study so it cannot conceal a loss.
+
+## Reading the comparison
+
+The existing deterministic strategies receive only completed intraday bars. Candidate variants are chosen using costed IS results before each OOS window. Use `--rolling` for fixed-size training windows or the default anchored design. The default half-width charge crosses from midpoint to the quoted bid or ask on each leg. A full-width charge adds a conservative stress. Broker, exchange, and sell-side regulatory fees are scenarios per contract per leg. The passive model posts inside in one-cent increments, uses a one-observation window, and applies a deterministic lottery after the quote qualifies. Its partial-fill probability is conditional on eligibility. The model charges passive buys when the option moves down and passive sales when it moves up, on the modeled passive quantity only. Any unfilled exit instead crosses the quoted side.
+
+The two execution scenarios can produce different exits or numbers of trades. Use the matched-trade friction diagnostic to compare the same observations. The geometry and direction diagnostics use a fixed time horizon after entry. Peak and dip use the observed midpoint path while in the trade, so intrabar extremes can be missed. Equity and drawdown use the modeled liquidation path. Training metrics pool repeated observations in overlapping windows. OOS sessions are counted once. The SPY comparator holds from the first OOS observation through the last OOS close.
+
+The acceptance screen reports numerical failures separately from research approval. A numerical pass carries no authority for promotion. Actual queue priority, partial fills, data availability, execution costs, and option profitability remain unverified. No experiment changes the paper app, its approval rules, or its execution path.
