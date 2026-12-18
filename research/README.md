@@ -30,3 +30,13 @@ The existing deterministic strategies receive only completed intraday bars. Cand
 The two execution scenarios can produce different exits or numbers of trades. Use the matched-trade friction diagnostic to compare the same observations. The geometry and direction diagnostics use a fixed time horizon after entry. Peak and dip use the observed midpoint path while in the trade, so intrabar extremes can be missed. Equity and drawdown use the modeled liquidation path. Training metrics pool repeated observations in overlapping windows. OOS sessions are counted once. The SPY comparator holds from the first OOS observation through the last OOS close.
 
 The acceptance screen reports numerical failures separately from research approval. A numerical pass carries no authority for promotion. Actual queue priority, partial fills, data availability, execution costs, and option profitability remain unverified. No experiment changes the paper app, its approval rules, or its execution path.
+
+## Stage 1 matched-entry exits
+
+Run `python -m research.run_study --matched-exit-study`. This mode accepts only generated synthetic fixtures and writes `matched_exit_study.md` and `matched_exit_study.json`. It never reads a manifest, journal, or broker connection. The original profitability reports stay byte-for-byte intact.
+
+The same entry universe feeds all 12 exit policies. Each existing strategy family contributes one fixed variant. Both directions must qualify on the same entry observation, so the seed-42 control flips direction without dropping opportunities. The study uses one contract and modeled crossing for every entry, including the single-leg template. It does not reuse the previous passive-fill experiment's entry lottery. The entry and exit quote times must be strictly later than their respective decision times.
+
+Track 1 measures every counterfactual through the same 15:55 ET comparison horizon. Track 2 accepts one open position at a time, keeps the day's realized cash, and records each concurrency or capital skip. The OOS JSON skip ranges include the start and exclude the end in the common zero-based OOS entry list. Fold reports start each portfolio with the configured capital. Pooled OOS metrics carry capital across the distinct test sessions.
+
+The policy grid stays fixed even if traditional-run holding or passive options are passed to the CLI. ATR uses the mean true range through the 14th observation and Wilder smoothing thereafter. The ATR policies scale return thresholds by this entry-time ATR divided by vertical strike width. Single-leg thresholds use its entry bid-ask width, with a one-cent floor. No synthetic comparison authorizes paper or live promotion.

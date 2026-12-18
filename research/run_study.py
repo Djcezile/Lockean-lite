@@ -173,11 +173,38 @@ def render_markdown(report):
     return "\n".join(lines)
 
 
-def _write_reports(report, destination):
+def _matches_published_audit(report, destination):
+    """Verify the original release without rewriting its provenance after additive Stage 1 changes."""
+    if destination.resolve() != (HERE / "reports").resolve():
+        return False
+    expected = {
+        "profitability_audit_summary.json": "be1526ffd0538c1f643c81894d47335db6dd1d7bac8925604435b7caa87ae8fa",
+        "profitability_audit_summary.md": "2dcc09aadfc362d863a004b233a41e735b6d9d7771bbb893f0f88013c514dcb7",
+    }
+    original = {}
+    for name, digest in expected.items():
+        path = destination / name
+        if path.is_symlink() or not path.is_file():
+            return False
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest() != digest:
+            return False
+        original[name] = raw
+    published = json.loads(original["profitability_audit_summary.json"])
+    comparison = {**report, "evidence": dict(report["evidence"])}
+    source = dict(comparison["evidence"]["source_sha256"])
+    old_sources = published["evidence"]["source_sha256"]
+    for name in ("research/evaluator.py", "research/run_study.py"):
+        source[name] = old_sources[name]
+    comparison["evidence"]["source_sha256"] = source
+    return comparison == published and render_markdown(report).encode() == original["profitability_audit_summary.md"]
+
+
+def _write_reports(report, destination, *, stem="profitability_audit_summary", renderer=render_markdown):
     outputs = {
-        destination / "profitability_audit_summary.json":
-            (json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n").encode(),
-        destination / "profitability_audit_summary.md": render_markdown(report).encode(),
+        destination / f"{stem}.json":
+            (json.dumps(report, indent=2, sort_keys=True, allow_nan=False, default=str) + "\n").encode(),
+        destination / f"{stem}.md": renderer(report).encode(),
     }
     for path, data in outputs.items():
         if path.is_symlink():
@@ -193,6 +220,7 @@ def _write_reports(report, destination):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--matched-exit-study", action="store_true", help="Run the synthetic-only Stage 1 exit study")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--manifest-sha256")
     parser.add_argument("--output-dir", type=Path)
@@ -213,14 +241,27 @@ def main(argv=None):
     parser.add_argument("--adverse-multiplier", type=D, default=D(".35"))
     parser.add_argument("--seed", type=int, default=27)
     args = parser.parse_args(argv)
+    if args.matched_exit_study and (args.manifest is not None or args.manifest_sha256 is not None):
+        parser.error("Stage 1 accepts generated synthetic fixtures only.")
     if bool(args.manifest) != bool(args.manifest_sha256):
         parser.error("Provide the local manifest and its independently approved SHA-256 together.")
     if args.manifest and (args.output_dir is None or args.output_dir.resolve().is_relative_to(HERE.parent)):
         parser.error("Keep reports with approved local data in a private output directory outside this checkout.")
     with localcontext(Context(prec=28)):
         try:
-            report = build_report(args)
-            _write_reports(report, args.output_dir or HERE / "reports")
+            destination = args.output_dir or HERE / "reports"
+            if args.matched_exit_study:
+                from .matched_exit_study import build_study, render_markdown as render_matched
+
+                costs = Costs(args.crossing, args.broker_fee, args.exchange_fee, args.regulatory_sell_fee)
+                report = build_study(session_count=args.sessions, train_size=args.train_size, test_size=args.test_size,
+                                     embargo=args.embargo, anchored=not args.rolling, costs=costs,
+                                     capital=args.capital, max_debit=args.max_debit)
+                _write_reports(report, destination, stem="matched_exit_study", renderer=render_matched)
+            else:
+                report = build_report(args)
+                if not _matches_published_audit(report, destination):
+                    _write_reports(report, destination)
         except (ValueError, ArithmeticError, KeyError, OSError, TypeError) as error:
             # Do not echo private input values or filenames.
             known_errors = {"Reports already exist with different contents. Choose a fresh output directory.",

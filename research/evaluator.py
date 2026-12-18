@@ -1,14 +1,16 @@
 """Chronological offline execution and walk-forward evaluation."""
 
 from collections import Counter
-from dataclasses import dataclass
-from datetime import timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, time, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from hashlib import sha256
 from math import sqrt
 from statistics import fmean, pstdev
 
-from .audit_baseline import Costs, MIDPOINT, Trade, diagnostics, execution_cashflow, market_regime
+from .audit_baseline import (
+    CUTOFF, Costs, MIDPOINT, MULTIPLIER, NY, Quote, Trade, diagnostics, execution_cashflow, market_regime,
+)
 from .candidates import GRID, choose_contracts, signal
 
 D = Decimal
@@ -253,6 +255,149 @@ def simulate_day(candidate, session, costs, cfg):
         realized += trade.net
         i = exit_idx + 1
     return DayResult(tuple(trades), tuple(marks), counts)
+
+
+@dataclass(frozen=True, slots=True)
+class EntryQuoteProvenance:
+    role: str
+    contract: str
+    available_at: datetime
+    snapshot_at: datetime
+    bid: Decimal
+    ask: Decimal
+    source: str = "SYNTHETIC_FIXTURE"
+
+
+@dataclass(frozen=True, slots=True)
+class EntryFill:
+    qty: int
+    entry_midpoint: Decimal
+    entry_fill_price: Decimal
+    entry_fees: Decimal
+    long_leg: Quote
+    short_leg: Quote | None
+    quote_provenance: tuple[EntryQuoteProvenance, ...]
+
+    @property
+    def legs(self):
+        return (self.long_leg,) if self.short_leg is None else (self.long_leg, self.short_leg)
+
+    @property
+    def width(self):
+        if self.short_leg is None:
+            return max(D(".01"), self.long_leg.ask - self.long_leg.bid)
+        return abs(self.long_leg.strike - self.short_leg.strike)
+
+    @property
+    def debit(self):
+        return self.entry_fill_price * MULTIPLIER * self.qty + self.entry_fees
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenEntry:
+    entry_id: str
+    timestamp: datetime
+    signal_at: datetime
+    strategy: str
+    regime: str
+    direction: int
+    entry_atr: Decimal
+    fill: EntryFill
+    opposite_fill: EntryFill
+
+    @property
+    def qty(self):
+        return self.fill.qty
+
+    @property
+    def entry_midpoint(self):
+        return self.fill.entry_midpoint
+
+    @property
+    def entry_fill_price(self):
+        return self.fill.entry_fill_price
+
+    @property
+    def entry_fees(self):
+        return self.fill.entry_fees
+
+    @property
+    def long_leg(self):
+        return self.fill.long_leg
+
+    @property
+    def short_leg(self):
+        return self.fill.short_leg
+
+    @property
+    def quote_provenance(self):
+        return self.fill.quote_provenance
+
+
+def _stage_one_opening(candidate, decision, arrival, direction, costs, max_debit):
+    available = tuple(q for q in decision.quotes if q.available_at is not None and q.available_at <= decision.at)
+    picked = choose_contracts(candidate, replace(decision, quotes=available), direction)
+    if not picked:
+        return None
+    quotes = arrival.execution_quotes(tuple(leg.contract for leg in picked), decision.at)
+    if not quotes or any(quote.size < 1 for quote in quotes):
+        return None
+    if any((a.kind, a.strike, a.expiration) != (b.kind, b.strike, b.expiration) for a, b in zip(picked, quotes)):
+        raise ValueError("A frozen entry contract changed terms between decision and fill")
+    sides = (1, -1) if len(quotes) == 2 else (1,)
+    cash = -execution_cashflow(quotes, sides, 1, costs)
+    midpoint = -execution_cashflow(quotes, sides, 1, MIDPOINT) / MULTIPLIER
+    fees = sum(costs.fee(side) for side in sides)
+    premium = (cash - fees) / MULTIPLIER
+    long, short = quotes[0], quotes[1] if len(quotes) == 2 else None
+    cap = min(max_debit, abs(long.strike - short.strike) * MULTIPLIER - 5) if short else max_debit
+    if midpoint <= 0 or premium <= 0 or not cash <= cap:
+        return None
+    provenance = tuple(EntryQuoteProvenance(
+        role, q.contract, q.available_at, arrival.at, q.bid, q.ask,
+    ) for role, q in zip(("long", "short"), quotes))
+    return EntryFill(1, midpoint, premium, fees, long, short, provenance)
+
+
+def extract_frozen_entries(candidate, session, costs=Costs(), cfg=Simulation()):
+    """Freeze synthetic, paired entry opportunities from each completed decision prefix."""
+    if session.day >= CUTOFF:
+        raise ValueError("Stage 1 requires synthetic sessions before the protected period")
+    open_at = datetime.combine(session.day, time(9, 30), NY)
+    last_entry_decision = datetime.combine(session.day, time(15, 30), NY)
+    entries = []
+    atr = D(0)
+    previous_close = None
+    for i, arrival in enumerate(session.frames):
+        if (arrival.at.utcoffset() is None or arrival.at.astimezone(NY).date() != session.day
+                or (i and session.frames[i - 1].at >= arrival.at)):
+            raise ValueError("Stage 1 entry observations must be chronological within their declared session")
+        bar = arrival.bar
+        true_range = bar.high - bar.low
+        if previous_close is not None:
+            true_range = max(true_range, abs(bar.high - previous_close), abs(bar.low - previous_close))
+        previous_close = bar.close
+        periods = min(14, i + 1)
+        atr += (true_range - atr) / periods
+        if i == 0:
+            continue
+        decision = session.frames[i - 1]
+        if not open_at + timedelta(minutes=5) <= decision.at < last_entry_decision:
+            continue
+        # Selection sees completed observations at the signal. The fill uses only the next snapshot.
+        prefix = session.frames[:i]
+        direction = signal(candidate, prefix)
+        if direction not in (-1, 1):
+            continue
+        fill = _stage_one_opening(candidate, decision, arrival, direction, costs, cfg.max_debit)
+        opposite = _stage_one_opening(candidate, decision, arrival, -direction, costs, cfg.max_debit)
+        if fill is None or opposite is None:
+            continue
+        # Common support makes the randomized comparison retain every original opportunity.
+        key = f"stage1:{candidate.name}:{candidate.variant}:{decision.at.isoformat()}"
+        entries.append(FrozenEntry(sha256(key.encode()).hexdigest(), arrival.at, decision.at,
+                                   candidate.name, market_regime(prefix), direction, atr, fill, opposite))
+    return tuple(entries)
 
 
 def walk_forward(days, *, train_size, test_size, embargo=1, anchored=True):
