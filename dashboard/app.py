@@ -471,8 +471,7 @@ def verified_session_explorer() -> None:
 
 
 def beta_navigation_guide() -> None:
-    if not advanced_mode():
-        st.info("New Here? Quick Tour · Pick a strategy, set your safety limits, then try a paper session or replay a past day.")
+    defaults = BetaSessionConfig()
     with st.expander("Guide & Safety Rules"):
         st.markdown(
             "**What It Does · How to Use It · Where to Find It**\n\n"
@@ -483,8 +482,9 @@ def beta_navigation_guide() -> None:
             "The app can trade paired SPY options, with an inverse fund as a backup for eligible bets on a fall. "
             "Keep Max Active Spread Groups at 1 to avoid piling into the same move. The Opening Cooldown "
             "waits 5 minutes after 9:30 a.m. Eastern before new option trades. The default Target Profit "
-            "is 12%. The Trailing Profit Lock starts watching at an 8% gain and requests a close if that "
-            "gain falls 4 points from its peak. The default Stop-Loss is 15%. Prices can move before a close fills. "
+            f"is {defaults.option_take_profit_pct:.0f}%. The Trailing Profit Lock starts watching at an 8% gain "
+            "and requests a close if that gain falls 4 points from its peak. "
+            f"The default Stop-Loss is {defaults.option_stop_loss_pct:.0f}%. Prices can move before a close fills. "
             "The daily stop count pauses new trades after enough confirmed stop exits. Use Reset Today’s "
             "Stop-Loss Counter for a fresh count. Daily Loss Halt still covers the full day. "
             "**Overnight Protection.** While Auto-Session is active, the app requests closes five minutes before the scheduled bell "
@@ -992,13 +992,12 @@ def sidebar_controls() -> BetaSessionConfig:
         )
         risk_panel = nullcontext() if advanced_mode() else st.expander("Customize Risk & Strategy Parameters")
         with risk_panel:
+            defaults = BetaSessionConfig()
             telemetry = st.session_state.get("paper_telemetry")
             default_stops = 1
-            if telemetry and hasattr(beta_session, "execution_profile"):
-                defaults = BetaSessionConfig()
-                if hasattr(defaults, "max_daily_stop_losses"):
-                    profile = beta_session.execution_profile(replace(defaults, execution_style=style), telemetry[0].equity)
-                    default_stops = profile.max_daily_stop_losses
+            if telemetry and hasattr(beta_session, "execution_profile") and hasattr(defaults, "max_daily_stop_losses"):
+                profile = beta_session.execution_profile(replace(defaults, execution_style=style), telemetry[0].equity)
+                default_stops = profile.max_daily_stop_losses
             override = st.session_state.get("daily_stop_limit_override")
             stop_key = f"daily_stop_limit_{default_stops}"
             desired = default_stops if override is None else override
@@ -1014,8 +1013,12 @@ def sidebar_controls() -> BetaSessionConfig:
                 help="New option spreads pause after 9:30 a.m. ET. Zero skips the pause. "
                      "Before 9:45 a.m. ET, new entries use a total spread cap of one contract.",
             )
-            option_take = st.slider("Target Profit (%)", 1, 100, 12, on_change=cancel_queued_cycle)
-            option_stop = st.slider("Stop-Loss (%)", 1, 100, 15, on_change=cancel_queued_cycle)
+            option_take = st.slider(
+                "Target Profit (%)", 1, 100, int(defaults.option_take_profit_pct), on_change=cancel_queued_cycle,
+            )
+            option_stop = st.slider(
+                "Stop-Loss (%)", 1, 100, int(defaults.option_stop_loss_pct), on_change=cancel_queued_cycle,
+            )
             option_tranches = st.slider(
                 "Max Active Spread Groups", 1, 3, 1, on_change=cancel_queued_cycle,
                 help="Each filled options order opens one group. A group can include several contracts.",
@@ -1031,7 +1034,8 @@ def sidebar_controls() -> BetaSessionConfig:
             )
             spread_cap = getattr(beta_session, "MAX_BETA_CONTRACTS", 5)
             position_cap = st.slider(
-                "Position Cap", 1, spread_cap, min(8, spread_cap), on_change=cancel_queued_cycle, help="Maximum total option spread contracts.",
+                "Position Cap", 1, spread_cap, min(defaults.max_position_cap, spread_cap),
+                on_change=cancel_queued_cycle, help="Maximum total option spread contracts.",
             )
             share_cap = st.slider("SH Share Position Cap", 1, 1000, 250, on_change=cancel_queued_cycle)
             trailing_stop = st.slider(
@@ -1146,9 +1150,44 @@ def credential_inputs():
     return key, secret, openai_key
 
 
+def welcome_walkthrough() -> None:
+    with st.expander("New Here? Open Complete Beginner's Walkthrough"):
+        st.markdown(
+            "#### 1. Get Free Paper Trading Keys\n"
+            "[Create a free Alpaca account](https://app.alpaca.markets/signup) and open **Paper Trading**. "
+            "In **API Keys**, generate a key and copy the **Key ID** and **Secret Key**. Save the secret somewhere "
+            "private when it appears. Paper trading uses virtual money, so your practice orders risk no real money. "
+            "[Alpaca’s paper trading guide](https://docs.alpaca.markets/us/docs/paper-trading)"
+        )
+        st.markdown(
+            "#### 2. Connect & Stay in Simple Mode\n"
+            "Paste both keys into **Connect Alpaca Paper** below and click **Verify & Launch Workspace**. "
+            "You can update the keys under **Paper Account** in the left sidebar. Leave **Simple Mode** selected "
+            "to see plain-English names for option contracts and explanations of what each safety check did."
+        )
+        st.markdown(
+            "#### 3. Understand Your Built-In Safety Guardrails\n"
+            "- **Per-Proposal Max Loss** caps how much one new paper trade can put at risk.\n"
+            "- **Daily Loss Halt** blocks new trades when the paper account hits your dollar loss limit for the day.\n"
+            "- **Daily Stop-Loss Limit** is the number of confirmed stop-loss exits allowed before new trades pause. "
+            "Find it under **Max Stop-Losses Per Day** in the sidebar.\n"
+            "- **Lockean Authority** independently checks each proposed trade against the risk rules. "
+            "Only signed approvals can go to Alpaca Paper."
+        )
+        st.markdown(
+            "#### 4. Test Safely Before Auto-Running\n"
+            "In the **Live Control Room**, choose **Execute 1 Automated SPY Cycle (Paper)** to try one full pass "
+            "with your connected account. It can send a paper order if approved. Without keys, choose "
+            "**Explore Verified Demo (No Keys)** to open the **Verified Paper Session Explorer** and see past "
+            "decisions, including losses and days with no trades. When you’re ready, return to the Live Control Room "
+            "and choose **Start Auto-Session**."
+        )
+
+
 def landing():
     with st.container(key="welcome_page"):
         value_hero()
+        welcome_walkthrough()
         connect, explore = st.columns(2)
         with connect.container(border=True):
             st.subheader("Connect Alpaca Paper")
@@ -2239,6 +2278,13 @@ if not st.session_state.get("option_trailing_policy_v1"):
         st.warning("Scheduled actions paused after upgrade. Review option tranche and exit settings before restarting.")
     reset_cycle_scheduling()
     st.session_state.option_trailing_policy_v1 = True
+
+# Ask testers to rearm any schedules created under the previous option defaults.
+if not st.session_state.get("option_risk_defaults_v2"):
+    if st.session_state.get("active_auto_session") or st.session_state.get("queued_paper_cycle"):
+        st.warning("Scheduled actions paused after upgrade. Review the new option risk defaults and any open orders before restarting.")
+        reset_cycle_scheduling()
+    st.session_state.option_risk_defaults_v2 = True
 
 if on_welcome():
     reset_cycle_scheduling()

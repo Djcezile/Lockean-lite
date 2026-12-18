@@ -1247,12 +1247,14 @@ def test_no_inference_for_locked_share_inventory(beta, mode, tranches, floor):
     ("put", "SPY240105P00475000", "SPY240105P00470000"),
 ])
 @pytest.mark.parametrize("bid,eod,expected,style", [
-    ("2.12", False, "TAKE_PROFIT_EXIT", "pdt_swing"),
-    ("1.85", False, "RISK_STOP_EXIT", "pdt_swing"),
+    ("2.30", False, "TAKE_PROFIT_EXIT", "pdt_swing"),
+    ("1.75", False, "RISK_STOP_EXIT", "pdt_swing"),
+    ("2.29", False, None, "pdt_swing"),
+    ("1.76", False, None, "active_scalp"),
     ("2.00", True, "EOD_FLATTENED", "pdt_swing"),
     ("2.00", False, None, "pdt_swing"),
-    ("2.12", False, "TAKE_PROFIT_EXIT", "active_scalp"),
-    ("1.85", False, "RISK_STOP_EXIT", "active_scalp"),
+    ("2.30", False, "TAKE_PROFIT_EXIT", "active_scalp"),
+    ("1.75", False, "RISK_STOP_EXIT", "active_scalp"),
     ("0.99", True, "EOD_FLATTENED", "active_scalp"),
 ])
 def test_monitor_reconciled_option_close(beta, monkeypatch, kind, long, short, bid, eod, expected, style):
@@ -1499,7 +1501,7 @@ def test_active_scalp_profile_and_low_equity_override():
     assert small.pdt_limited and small.cooldown_seconds == 900
     active = execution_profile(config(), Decimal("25000"))
     assert not active.pdt_limited and active.cooldown_seconds == 180
-    assert (active.option_take, active.option_stop) == (12, 15)
+    assert (active.option_take, active.option_stop) == (30, 25)
     assert (active.share_take, active.share_stop, active.share_ratchet, active.share_trail) == tuple(
         map(Decimal, ("0.0050", "0.0045", "0.0025", "0.0015"))
     )
@@ -1819,7 +1821,7 @@ def test_opening_cooldown_can_be_disabled_without_removing_opening_cap():
     assert opening_option_limits(config(), start + timedelta(minutes=4)) == (True, 1)
     assert opening_option_limits(config(), start + timedelta(minutes=5)) == (False, 1)
     assert opening_option_limits(config(opening_option_cooldown_minutes=0), start) == (False, 1)
-    assert opening_option_limits(config(), start + timedelta(minutes=15)) == (False, 8)
+    assert opening_option_limits(config(), start + timedelta(minutes=15)) == (False, 5)
 
 
 
@@ -2164,3 +2166,11 @@ def test_tuned_option_protection_uses_bounded_target_and_activation(beta, quotes
         report = module.monitor_beta_share_exits(settings, {}, option_profit_state=state)
     assert report.status == expected and report.receipt_fingerprint
     client.submit_order.assert_called_once()
+
+
+
+def test_new_sessions_use_requested_default_option_limits():
+    settings = BetaSessionConfig()
+    assert (settings.max_position_cap, settings.option_stop_loss_pct, settings.option_take_profit_pct) == (
+        5, Decimal("25.0"), Decimal("30.0"),
+    )

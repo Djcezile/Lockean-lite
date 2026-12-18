@@ -181,7 +181,7 @@ class BetaSessionConfig:
     alpaca_secret: str = field(default="", repr=False)
     openai_key: str = field(default="", repr=False)
     symbol: str = "SPY"
-    max_position_cap: int = 8
+    max_position_cap: int = 5
     daily_loss_halt: Decimal = Decimal("750")
     alpaca_base_url: str = field(default=PAPER_ALPACA_URL, repr=False)
     maximum_allowed_loss: Decimal = Decimal("150")
@@ -199,8 +199,8 @@ class BetaSessionConfig:
     new_entry_cutoff_minutes: int = 30
     max_tranches: int = 2
     instrument_mode: str = "options_with_sh"
-    option_take_profit_pct: Decimal = Decimal("12")
-    option_stop_loss_pct: Decimal = Decimal("15")
+    option_take_profit_pct: Decimal = Decimal("30.0")
+    option_stop_loss_pct: Decimal = Decimal("25.0")
     max_open_option_tranches: int = 1
     option_trailing_activate_pct: Decimal = Decimal("8")
     option_trailing_drawdown_pct: Decimal = Decimal("4")

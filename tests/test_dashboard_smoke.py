@@ -180,7 +180,8 @@ def test_landing_requires_explicit_demo_launch(monkeypatch):
     monkeypatch.setattr(st, "altair_chart", chart)
     app = AppTest.from_file(str(APP), default_timeout=10).run()
     assert not app.exception
-    assert not app.tabs and not app.expander
+    assert not app.tabs
+    assert [item.label for item in app.expander] == ["New Here? Open Complete Beginner's Walkthrough"]
     assert widget(app.button, "Verify & Launch Workspace").disabled
     widget(app.button, "Explore Verified Demo (No Keys)").click().run()
     assert not app.exception and len(app.tabs) == 3
@@ -320,7 +321,11 @@ def test_execution_style_and_pdt_counter_in_paper_workspace(monkeypatch):
     assert widget(app.slider, "Max Stop-Losses Per Day").value == 1
     assert any("Stop-Losses Used Today: 1 / 1" in row.value for row in app.caption)
     cap = widget(app.slider, "Position Cap")
-    assert (cap.value, cap.max) == (8, 25)
+    assert (cap.value, cap.max) == (5, 25)
+    assert widget(app.slider, "Target Profit (%)").value == 30
+    assert widget(app.slider, "Stop-Loss (%)").value == 25
+    assert not any("New Here?" in row.value for row in app.info)
+    assert not any("Complete Beginner" in row.label for row in app.expander)
     widget(app.selectbox, "Execution Style").select("active_scalp").run()
     assert not app.exception
     assert any("Small-Account Protection (< $25k)" in row.value for row in app.markdown)

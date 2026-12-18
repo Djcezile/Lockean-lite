@@ -235,7 +235,7 @@ def test_dashboard_import_prefers_checkout_to_an_older_install(tmp_path, preload
 
     assert process.returncode == 0, process.stderr
 
-@pytest.mark.parametrize("cancel_by", ["button", "slider", "upgrade"])
+@pytest.mark.parametrize("cancel_by", ["button", "slider", "upgrade", "option_defaults_upgrade"])
 def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monkeypatch, cancel_by):
     from lockean_lite.paper_portfolio_snapshot import create_paper_portfolio_snapshot
 
@@ -267,6 +267,10 @@ def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monke
         del app.session_state["option_trailing_policy_v1"]
         app.run()
         assert any("Scheduled actions paused after upgrade" in warning.value for warning in app.warning)
+    elif cancel_by == "option_defaults_upgrade":
+        app.session_state["option_risk_defaults_v2"] = False
+        app.run()
+        assert any("Review the new option risk defaults" in warning.value for warning in app.warning)
     else:
         control(app.button, "Cancel Queued Cycle").click().run()
     assert not app.exception
@@ -646,9 +650,9 @@ def test_option_tuning_keeps_auto_session_armed_and_reaches_next_cycle(monkeypat
     app = open_demo()
     app.session_state["paper_connection"] = "verified"
     app.run()
-    assert control(app.slider, "Position Cap").value == 8
-    assert control(app.slider, "Target Profit (%)").value == 12
-    assert control(app.slider, "Stop-Loss (%)").value == 15
+    assert control(app.slider, "Position Cap").value == 5
+    assert control(app.slider, "Target Profit (%)").value == 30
+    assert control(app.slider, "Stop-Loss (%)").value == 25
     limit = control(app.slider, "Max Active Spread Groups")
     assert (limit.min, limit.value, limit.max) == (1, 1, 3)
     assert control(app.slider, "Trailing Profit Lock Starts (%)").value == 8
@@ -656,7 +660,7 @@ def test_option_tuning_keeps_auto_session_armed_and_reaches_next_cycle(monkeypat
     control(app.button, "Start Auto-Session").click().run()
     active = app.session_state["active_auto_session"]
     for label, value in (
-        ("Position Cap", 5), ("Opening Cooldown (minutes)", 7),
+        ("Position Cap", 4), ("Opening Cooldown (minutes)", 7),
         ("Target Profit (%)", 22), ("Stop-Loss (%)", 13),
         ("Max Stop-Losses Per Day", 4), ("Max Active Spread Groups", 2),
         ("Trailing Profit Lock Starts (%)", 9), ("Gain Pullback (percentage points)", 5),
@@ -670,7 +674,7 @@ def test_option_tuning_keeps_auto_session_armed_and_reaches_next_cycle(monkeypat
     assert not app.exception
     assert cycle.call_count == 2
     settings = cycle.call_args.args[0]
-    assert (settings.max_position_cap, settings.opening_option_cooldown_minutes) == (5, 7)
+    assert (settings.max_position_cap, settings.opening_option_cooldown_minutes) == (4, 7)
     assert (settings.option_take_profit_pct, settings.option_stop_loss_pct) == (22, 13)
     assert (settings.max_daily_stop_losses, settings.max_open_option_tranches) == (4, 2)
     assert (settings.option_trailing_activate_pct, settings.option_trailing_drawdown_pct) == (9, 5)
@@ -681,13 +685,55 @@ def test_option_tuning_keeps_auto_session_armed_and_reaches_next_cycle(monkeypat
 
 
 
-def test_beginner_tour_and_beta_navigation_guide():
+def test_previous_option_defaults_require_auto_session_rearm(monkeypatch, paper_telemetry_broker):
+    cycle = Mock(return_value=BetaCycleReport("HOLD", "test_hold", "No entry."))
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", Mock(return_value=None))
     app = open_demo()
+    app.session_state["paper_connection"] = "verified"
+    app.run()
+    control(app.button, "Start Auto-Session").click().run()
+    cycle.assert_called_once()
+
+    app.session_state["option_risk_defaults_v2"] = False
+    paper_telemetry_broker.get_clock.return_value.timestamp += timedelta(minutes=5)
+    app.run()
     assert not app.exception
-    assert any("New Here? Quick Tour" in item.value for item in app.info)
+    assert "active_auto_session" not in app.session_state
+    assert any("Review the new option risk defaults" in warning.value for warning in app.warning)
+    cycle.assert_called_once()
+
+    control(app.button, "Start Auto-Session").click().run()
+    assert not app.exception
+    assert "active_auto_session" in app.session_state
+    assert cycle.call_count == 2
+
+
+def test_beginner_walkthrough_is_on_welcome_and_navigation_stays_in_workspace():
+    label = "New Here? Open Complete Beginner's Walkthrough"
+    app = AppTest.from_file(str(APP), default_timeout=15).run()
+    walkthrough = control(app.expander, label)
+    instructions = "\n".join(item.value for item in walkthrough.markdown)
+    assert not app.exception
+    for heading in (
+        "Get Free Paper Trading Keys", "Connect & Stay in Simple Mode",
+        "Understand Your Built-In Safety Guardrails", "Test Safely Before Auto-Running",
+    ):
+        assert heading in instructions
+    for control_name in (
+        "Verify & Launch Workspace", "Per-Proposal Max Loss", "Daily Loss Halt",
+        "Daily Stop-Loss Limit", "Lockean Authority", "Execute 1 Automated SPY Cycle (Paper)",
+        "Verified Paper Session Explorer",
+    ):
+        assert control_name in instructions
+    assert "https://app.alpaca.markets/signup" in instructions
+
+    control(app.button, "Explore Verified Demo (No Keys)").click().run()
+    assert not app.exception
+    assert not any(item.label == label for item in app.expander)
+    assert not any("New Here? Quick Tour" in item.value for item in app.info)
     assert any("Where to Find It" in item.value for item in app.markdown)
     assert any("Review & Download Results" in item.value for item in app.markdown)
-
 
 
 def test_private_trade_history_exports_and_resets(monkeypatch, paper_telemetry_broker, tmp_path):
