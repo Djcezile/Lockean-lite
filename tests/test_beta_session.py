@@ -62,6 +62,10 @@ def beta(monkeypatch):
     client.get_calendar.return_value = [
         SimpleNamespace(date=date(2024, 1, 2)), SimpleNamespace(date=date(2024, 1, 3)),
     ]
+    client.get_calendar.side_effect = lambda request: [
+        _b1_calendar_row(date(2024, 1, 4)), _b1_calendar_row(date(2024, 1, 5)),
+        _b1_calendar_row(date(2024, 1, 8)),
+    ] if (request.end - request.start).days == 6 else client.get_calendar.return_value
     factory = Mock(return_value=client)
     monkeypatch.setattr(beta_session, "create_paper_trading_client", factory)
     for name in ("OptionHistoricalDataClient", "StockHistoricalDataClient",
@@ -1419,7 +1423,7 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
         client.submit_order.assert_not_called()
         return
     if mode in ("stale", "budget_rise") or (mode == "quote_ages" and bearish):
-        assert result.reason == ("option_spread_debit_below_minimum" if mode == "budget_rise" else "option_quote_invalid")
+        assert result.reason == ("option_spread_debit_below_minimum" if mode == "budget_rise" else "option_quote_stale")
         client.submit_order.assert_not_called()
         return
     assert result.status == "SUBMITTED", result
@@ -2174,3 +2178,206 @@ def test_new_sessions_use_requested_default_option_limits():
     assert (settings.max_position_cap, settings.option_stop_loss_pct, settings.option_take_profit_pct) == (
         5, Decimal("25.0"), Decimal("30.0"),
     )
+
+
+
+def _b1_calendar_row(day, close="16:00"):
+    return SimpleNamespace(date=day, open="09:30", close=close)
+
+
+def _b1_holiday_clock(
+    client, day, *, local_hour=11, local_minute=0, clock_close=None,
+    expiration=date(2026, 12, 24), after=date(2026, 12, 28), expiration_close="13:00",
+):
+    from zoneinfo import ZoneInfo
+
+    eastern = ZoneInfo("America/New_York")
+    now = datetime.combine(day, datetime.min.time(), eastern).replace(hour=local_hour, minute=local_minute)
+    scheduled_close = int(expiration_close[:2]) if day == expiration else 16
+    close = now.replace(hour=clock_close or scheduled_close, minute=0)
+    client.get_clock.return_value = SimpleNamespace(is_open=True, timestamp=now, next_close=close)
+    holiday_window = [
+        _b1_calendar_row(expiration - timedelta(days=1)),
+        _b1_calendar_row(expiration, expiration_close),
+        _b1_calendar_row(after),
+    ]
+    past = [SimpleNamespace(date=day - timedelta(days=i)) for i in range(1, 8)
+            if (day - timedelta(days=i)).weekday() < 5]
+    client.get_calendar.side_effect = lambda request: [
+        row for row in holiday_window if request.start <= row.date <= request.end
+    ] if (request.end - request.start).days < 14 else past
+    return now, holiday_window
+
+
+@pytest.mark.parametrize(("day", "expiration", "after", "close"), [
+    *((day, date(2026, 12, 24), date(2026, 12, 28), "13:00") for day in (18, 21, 22, 23, 24)),
+    *((day, date(2026, 12, 31), date(2027, 1, 4), "16:00") for day in (28, 29, 30)),
+])
+def test_b1_holiday_expiration_reaches_only_verified_listings(beta, day, expiration, after, close):
+    from alpaca.trading.enums import ContractType
+    from lockean_lite.alpaca_option_quote_adapter import read_spy_directional_candidate_quotes
+
+    module, _, cycle, client = beta
+    now, _ = _b1_holiday_clock(
+        client, date(2026, 12, day), expiration=expiration, after=after, expiration_close=close,
+    )
+    calls = [
+        SimpleNamespace(symbol=f"SPY{expiration:%y%m%d}C00{k:03d}000", underlying_symbol="SPY", expiration_date=expiration,
+                        strike_price=str(k), type=ContractType.CALL, tradable=True)
+        for k in (470, 471)
+    ]
+    client.get_option_contracts.side_effect = lambda req: SimpleNamespace(
+        option_contracts=calls if req.type == ContractType.CALL else [], next_page_token=None,
+    )
+    quote_client = module.OptionHistoricalDataClient.return_value
+    quote_client.get_option_latest_quote.return_value = {
+        item.symbol: SimpleNamespace(bid_price="1.00", ask_price="1.01", timestamp=now) for item in calls
+    }
+
+    def fake_runtime(**kwargs):
+        assert kwargs["expiration"] == expiration
+        quotes = read_spy_directional_candidate_quotes(
+            trading_client=client, option_data_client=quote_client, expiration=expiration,
+            minimum_strike=Decimal(460), maximum_strike=Decimal(480), quote_clock=lambda: now,
+        )
+        assert len(quotes) == 2 and {quote.expiration for quote in quotes} == {expiration}
+        return SimpleNamespace(status="NO_TRADE", reason="agent_declined_trade")
+
+    cycle.side_effect = fake_runtime
+    assert run_single_beta_cycle(config()).reason == "agent_declined_trade"
+    assert {call.args[0].expiration_date for call in client.get_option_contracts.call_args_list} == {expiration}
+    client.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize(("style", "hour", "minute", "clock_close", "expected"), [
+    ("pdt_swing", 11, 0, 13, "swing_same_day_expiration_blocked"),
+    ("auto", 12, 30, 13, "new_entry_cutoff"),
+    ("auto", 12, 55, 13, "end_of_day_entry_cutoff"),
+    ("auto", 12, 30, 16, "new_entry_cutoff"),
+])
+def test_b1_dec24_preserves_same_day_and_early_close_holds(beta, monkeypatch, style, hour, minute, clock_close, expected):
+    module, _, cycle, client = beta
+    _b1_holiday_clock(client, date(2026, 12, 24), local_hour=hour, local_minute=minute, clock_close=clock_close)
+    monkeypatch.setattr(module, "_pdt_gate", Mock(return_value=module.PortfolioEntryDecision(True, "allowed")))
+    result = run_single_beta_cycle(config(execution_style=style))
+    assert (result.status, result.reason) == ("HOLD", expected)
+    cycle.assert_not_called()
+    client.get_option_contracts.assert_not_called()
+    client.submit_order.assert_not_called()
+
+
+def test_b11_dec31_preserves_same_day_hold_without_rolling(beta, monkeypatch):
+    module, _, cycle, client = beta
+    day = date(2026, 12, 31)
+    _b1_holiday_clock(client, day, expiration=day, after=date(2027, 1, 4), expiration_close="16:00")
+    monkeypatch.setattr(module, "_pdt_gate", Mock(return_value=module.PortfolioEntryDecision(True, "allowed")))
+    report = run_single_beta_cycle(config(execution_style="pdt_swing"))
+    assert (report.status, report.reason) == ("HOLD", "swing_same_day_expiration_blocked")
+    cycle.assert_not_called()
+    client.get_option_contracts.assert_not_called()
+    client.submit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("coverage", ["missing", "no_after", "duplicate", "weekend_row", "invalid_close"])
+def test_b1_calendar_never_infers_a_holiday_from_incomplete_or_unreliable_rows(beta, coverage):
+    _, _, cycle, client = beta
+    _, rows = _b1_holiday_clock(client, date(2026, 12, 18))
+    if coverage == "missing":
+        rows.clear()
+    if coverage == "no_after":
+        rows.pop()
+    if coverage == "duplicate":
+        rows.insert(1, rows[0])
+    if coverage == "weekend_row":
+        rows.insert(2, _b1_calendar_row(date(2026, 12, 26)))
+    if coverage == "invalid_close":
+        rows[1] = _b1_calendar_row(date(2026, 12, 24), "16:15")
+    assert run_single_beta_cycle(config()).reason == "option_calendar_unverified"
+    cycle.assert_not_called()
+    client.submit_order.assert_not_called()
+
+
+
+@pytest.mark.parametrize(("case", "fallback", "expected"), [
+    ("empty", True, "fixture_sh_fallback"),
+    ("empty", False, "option_candidate_universe_empty"),
+    ("stale", True, "option_quote_stale"),
+    ("provider", True, "option_provider_error"),
+    ("low_provider", True, "option_provider_error"),
+    ("low_options", True, "fixture_sh_fallback"),
+    ("share_inventory", True, "fixture_sh_fallback"),
+    ("missing_quote", True, "option_quote_unavailable"),
+    ("wrong_expiration", True, "option_expiration_invalid"),
+])
+def test_b1_distinguishes_empty_chain_and_existing_fallback_routes(beta, monkeypatch, case, fallback, expected):
+    from alpaca.trading.enums import ContractType
+    from lockean_lite import autonomous_cycle, production_runtime
+    from lockean_lite.market_evidence import MarketBar, MarketEvidence
+
+    module, _, _, client = beta
+    client._base_url = "https://paper-api.alpaca.markets"
+    if case in {"low_options", "low_provider"}:
+        client.get_account.return_value.options_trading_level = 1
+    if case == "share_inventory":
+        module.read_live_paper_portfolio_snapshot.return_value.positions = (SimpleNamespace(symbol="SH"),)
+    report_error = module._error_report
+
+    def expose_unexpected_fixture_error(error):
+        if not isinstance(error, module.OptionDiscoveryError):
+            raise error
+        return report_error(error)
+
+    monkeypatch.setattr(module, "_error_report", expose_unexpected_fixture_error)
+    expiration = date(2024, 1, 5)
+    quotes = module.OptionHistoricalDataClient.return_value
+    data = tuple(MarketBar(NOW - timedelta(days=19 - i), *(Decimal(490 - i),) * 4, 1000) for i in range(20))
+    spy = MarketEvidence("spy", "SPY", NOW, "alpaca", data)
+    vix = MarketEvidence("vix", "VIX", NOW, "cboe", data)
+    source = Mock()
+    source.read.return_value = SimpleNamespace(csv_text="", mode="TEST", cache_age_seconds=0)
+    monkeypatch.setattr(module, "ResilientVixHistorySource", Mock(return_value=source))
+    monkeypatch.setattr(module, "run_live_production_autonomous_cycle",
+                        production_runtime.run_live_production_autonomous_cycle)
+    monkeypatch.setattr(module, "read_spy_daily_evidence", Mock(return_value=spy))
+    for target in (autonomous_cycle, production_runtime):
+        monkeypatch.setattr(target, "build_agent_market_context", Mock(return_value={}))
+    monkeypatch.setattr(production_runtime, "read_spy_daily_evidence", Mock(return_value=spy))
+    monkeypatch.setattr(production_runtime, "read_cboe_vix_daily_evidence", Mock(return_value=vix))
+    monkeypatch.setattr(production_runtime, "read_spy_intraday_context", Mock(return_value={}))
+    sh = Mock(return_value=module._hold("fixture_sh_fallback"))
+    monkeypatch.setattr(module, "_run_inverse_etf_entry", sh)
+
+    def listing(request):
+        assert request.expiration_date == expiration
+        if case in {"provider", "low_provider"}:
+            raise ValueError("option_candidate_universe_empty")
+        contracts = []
+        if case != "empty" and request.type == ContractType.PUT:
+            day = expiration + timedelta(days=7) if case == "wrong_expiration" else expiration
+            contracts = [SimpleNamespace(symbol="SPY240105P00474000", underlying_symbol="SPY",
+                                         expiration_date=day, strike_price="474", type=ContractType.PUT, tradable=True)]
+        return SimpleNamespace(option_contracts=contracts, next_page_token=None)
+
+    client.get_option_contracts.side_effect = listing
+    quotes.get_option_latest_quote.return_value = {} if case == "missing_quote" else {
+        "SPY240105P00474000": SimpleNamespace(bid_price="1", ask_price="1.01", timestamp=NOW-timedelta(seconds=61 if case == "stale" else 0)),
+    }
+    report = run_single_beta_cycle(config(signal_mode="baseline_rule",
+                                          instrument_mode="options_with_sh" if fallback else "options_only"))
+    assert (report.status, report.reason) == ("HOLD", expected)
+    routes = {"empty": "option_candidate_universe_empty", "low_options": "options_level_insufficient",
+              "share_inventory": "existing_share_exposure"}
+    assert sh.called == (fallback and case in routes)
+    if sh.called:
+        assert f"Option fallback: {routes[case]}." in report.message
+        assert ("option_candidate_universe_empty" in report.message) == (case == "empty")
+    client.submit_order.assert_not_called()
+
+
+def test_b1_explicit_holiday_is_invalid_without_looking_for_a_different_expiration(beta):
+    _, _, cycle, client = beta
+    _b1_holiday_clock(client, date(2026, 12, 18))
+    assert run_single_beta_cycle(config(), expiration=date(2026, 12, 25)).reason == "option_expiration_invalid"
+    client.get_calendar.assert_called()
+    client.get_option_contracts.assert_not_called()
+    cycle.assert_not_called()

@@ -194,3 +194,65 @@ def test_market_session_classifies_holiday_without_guessing_hours():
         "status": "CLOSED",
         "market_date": "2026-12-25",
     }
+
+
+
+def test_b1_ordinary_week_resolves_verified_friday_without_affecting_the_scheduler():
+    from types import SimpleNamespace
+    from lockean_lite.automation.session_plan import resolve_beta_expiration
+
+    target = date(2026, 12, 18)
+    rows = [SimpleNamespace(date=day, open="09:30", close="16:00")
+            for day in (date(2026, 12, 17), target, date(2026, 12, 21))]
+    assert resolve_beta_expiration(date(2026, 12, 16), None, lambda start, end: rows).expiration == target
+    assert following_friday(date(2026, 12, 18)) == date(2026, 12, 25)
+
+
+
+@pytest.mark.parametrize(("missing_weekdays", "expected"), [
+    ((4,), date(2027, 3, 25)),
+    ((3, 4), date(2027, 3, 24)),
+])
+def test_b11_resolves_generic_friday_closure(missing_weekdays, expected):
+    from types import SimpleNamespace
+    from lockean_lite.automation.session_plan import resolve_beta_expiration
+
+    rows = [
+        SimpleNamespace(date=date(2027, 3, day), open="09:30", close="16:00")
+        for day in (23, 24, 25, 26, 29, 30)
+        if date(2027, 3, day).weekday() not in missing_weekdays
+    ]
+    result = resolve_beta_expiration(
+        date(2027, 3, 22), None, lambda start, end: [row for row in rows if start <= row.date <= end],
+    )
+    assert result.expiration == expected
+
+
+@pytest.mark.parametrize("coverage", ["truncated_head", "truncated_tail", "disagreement", "duplicate", "close_disagreement"])
+def test_b11_closed_friday_requires_corroborated_coverage(coverage):
+    from types import SimpleNamespace
+    from lockean_lite.automation.session_plan import PlanError, resolve_beta_expiration
+
+    rows = [SimpleNamespace(date=date(2027, 3, day), open="09:30", close="16:00") for day in (23, 24, 25, 29)]
+    requests = []
+
+    def calendar(start, end):
+        requests.append((start, end))
+        window = [row for row in rows if start <= row.date <= end]
+        if coverage == "truncated_head":
+            return [row for row in window if row.date.day >= 25]
+        if coverage == "truncated_tail":
+            return [row for row in window if row.date.day <= 25]
+        if len(requests) == 2:
+            if coverage == "duplicate":
+                return [*window, window[-1]]
+            if coverage == "disagreement":
+                return [*window, SimpleNamespace(date=date(2027, 3, 26), open="09:30", close="16:00")]
+            return [SimpleNamespace(date=row.date, open=row.open, close="13:00") if row.date.day == 25
+                    else row for row in window]
+        return window
+
+    with pytest.raises(PlanError, match="^option_calendar_unverified$"):
+        resolve_beta_expiration(date(2027, 3, 22), None, calendar)
+    if coverage in {"disagreement", "duplicate", "close_disagreement"}:
+        assert len(requests) == 2

@@ -30,8 +30,10 @@ from requests.exceptions import RequestException, Timeout
 from lockean_lite.ai_recommendation_provider import STOCK_EXPOSURE_SCHEMA
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
 from lockean_lite.alpaca_credentials import PAPER_ALPACA_URL, PaperEndpointError, validate_paper_endpoint
-from lockean_lite.alpaca_option_quote_adapter import read_spy_directional_candidate_quotes
-from lockean_lite.automation.session_plan import following_friday
+from lockean_lite.alpaca_option_quote_adapter import (
+    EMPTY_OPTION_CHAIN, OptionDiscoveryError, read_spy_directional_candidate_quotes,
+)
+from lockean_lite.automation.session_plan import PlanError, following_friday, resolve_beta_expiration
 from lockean_lite.autonomous_session import DEFAULT_EOD_ENTRY_CUTOFF_MINUTES
 from lockean_lite.backtest_runner import (
     AUTO_REGIME, StrategyConfig, atr_stop_distance, evaluate_strategy_signal, resolve_strategy, strategy_context,
@@ -158,6 +160,14 @@ _HOLD_MESSAGES = {
     "pdt_history_unavailable": "Cannot verify the day-trade budget from Alpaca order history.",
     "small_account_spread_width": "Swing mode requires a $1–$2 wide spread.",
     "option_spread_debit_below_minimum": "The option spread debit is below the allowed minimum.",
+    "option_expiration_invalid": "The requested option expiration is invalid or is not a trading date.",
+    "option_calendar_unverified": "The exchange calendar did not verify the option expiration window.",
+    "swing_same_day_expiration_blocked": "Swing mode requires time to exit in a later session.",
+    EMPTY_OPTION_CHAIN: "Alpaca listed no tradable SPY option contracts in the requested date and strike window.",
+    "option_quote_stale": "The option quotes are too old to verify the trade.",
+    "option_quote_unavailable": "Alpaca did not return a quote for every listed option contract.",
+    "option_provider_error": "Alpaca could not verify the calendar or option chain.",
+    "option_contract_metadata_invalid": "Alpaca returned inconsistent option contract details.",
     "no_eligible_option_spread": "No eligible near-the-money spread fit the debit and risk limits.",
     "option_natural_debit_invalid": "The natural debit does not fit the spread width and price buffer.",
     "no_shares_to_flatten": "No managed shares or spreads to close.",
@@ -675,6 +685,8 @@ def _hold(reason: str, message: str | None = None) -> BetaCycleReport:
 
 
 def _error_report(error: Exception) -> BetaCycleReport:
+    if isinstance(error, OptionDiscoveryError):
+        return _hold(str(error))
     if isinstance(error, ValueError) and str(error) in {
         "short_selling_disabled", "cycle_busy", "account_identity_unavailable",
     }:
@@ -1752,7 +1764,7 @@ def _baseline_recommendation(
     maximum_allowed_loss: Decimal, strategy: StrategyConfig,
     ai_advisor=None, allow_short: bool = True, on_regime=None,
     instrument_mode="options_with_sh", quotes=None, force_sh=False, swing=False, spot=None,
-    select_fresh=None,
+    select_fresh=None, quote_clock=None,
 ) -> str:
     """Emit a local recommendation through the existing structured-provider contract."""
     evidence = read_spy_daily_evidence(
@@ -1789,10 +1801,11 @@ def _baseline_recommendation(
         trading_client=trading, option_data_client=options, expiration=expiration,
         minimum_strike=(spot - DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
         maximum_strike=(spot + DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
+        quote_clock=quote_clock,
     )
     best = select_vertical(candidates, kind, expiration, spot, maximum_allowed_loss, swing=swing)
     if best is None:
-        if bearish and instrument_mode == "options_with_sh":
+        if bearish and instrument_mode == "options_with_sh" and quotes == ():
             raise _BearishSignal(rationale)
         response["rationale"] = rationale + f" No {kind} spread met the debit and risk limits."
         return json.dumps(response)
@@ -1933,6 +1946,41 @@ def run_single_beta_cycle(
                 return _hold("missing_openai_key", "Enter an OpenAI API key for this session.")
 
             today = clock_time.date()
+            shares_only = config.instrument_mode == "shares_only"
+            fallback = config.instrument_mode == "options_with_sh"
+            option_session = None
+            if shares_only:
+                # The shares-only runtime does not discover option contracts.
+                expiration = expiration or following_friday(today)
+                if expiration < today:
+                    return _hold("expiration_in_past")
+            else:
+                try:
+                    option_session = resolve_beta_expiration(
+                        today, expiration,
+                        lambda start, end: trading.get_calendar(GetCalendarRequest(start=start, end=end)),
+                    )
+                except PlanError as error:
+                    return _hold(str(error))
+                expiration = option_session.expiration
+                if profile.pdt_limited and expiration == today:
+                    return _hold("swing_same_day_expiration_blocked")
+
+            def calendar_entry_reason(as_of):
+                if option_session is None or expiration != today:
+                    return None
+                remaining = option_session.closes_at - as_of
+                if remaining <= timedelta(0):
+                    return "market_closed"
+                if remaining <= timedelta(minutes=DEFAULT_EOD_ENTRY_CUTOFF_MINUTES):
+                    return "end_of_day_entry_cutoff"
+                if remaining <= timedelta(minutes=config.new_entry_cutoff_minutes):
+                    return "new_entry_cutoff"
+                return None
+
+            calendar_reason = calendar_entry_reason(clock_time)
+            if calendar_reason:
+                return _hold(calendar_reason)
             calendar = trading.get_calendar(GetCalendarRequest(
                 start=today - timedelta(days=14), end=today,
             ))
@@ -1943,16 +1991,8 @@ def run_single_beta_cycle(
                 completed_through = max(prior_sessions)
             if max(prior_sessions) != completed_through:
                 return _hold("completed_session_mismatch")
-            if expiration is None:
-                expiration = following_friday(today)
-            if expiration < today:
-                return _hold("expiration_in_past")
-            if profile.pdt_limited and expiration == today and config.instrument_mode != "shares_only":
-                return _hold("swing_same_day_expiration_blocked", "Swing mode requires time to exit in a later session.")
 
             snapshot = None
-            shares_only = config.instrument_mode == "shares_only"
-            fallback = config.instrument_mode == "options_with_sh"
 
             def portfolio_check():
                 nonlocal snapshot
@@ -1975,6 +2015,9 @@ def run_single_beta_cycle(
                     return market
                 if latest_time.date() != today:
                     return PortfolioEntryDecision(False, "completed_session_mismatch")
+                calendar_reason = calendar_entry_reason(latest_time)
+                if calendar_reason:
+                    return PortfolioEntryDecision(False, calendar_reason)
                 current_account = trading.get_account()
                 current = _read_execution_profile(config, current_account)
                 if current.pdt_limited != profile.pdt_limited:
@@ -1996,8 +2039,16 @@ def run_single_beta_cycle(
             wants_ai = strategy is None or ((adaptive or thesis) and has_openai)
             held = {pos.symbol for pos in getattr(snapshot, "positions", ())}
             level = getattr(trading.get_account(), "options_trading_level", None)
-            no_options = snapshot.options_buying_power <= 0 or (level is not None and int(level) < 3)
-            force_sh = fallback and (no_options or bool(held & {"SPY", "SH"}))
+            option_access_reason = None
+            if snapshot.options_buying_power <= 0:
+                option_access_reason = "options_buying_power_unavailable"
+            elif level is not None and int(level) < 3:
+                option_access_reason = "options_level_insufficient"
+            no_options = option_access_reason is not None
+            force_sh_reason = option_access_reason
+            if force_sh_reason is None and held & {"SPY", "SH"}:
+                force_sh_reason = "existing_share_exposure"
+            force_sh = fallback and force_sh_reason is not None
             if config.instrument_mode == "options_only":
                 reason = _option_tranche_reason(trading, snapshot, config.max_open_option_tranches)
                 if reason:
@@ -2075,42 +2126,43 @@ def run_single_beta_cycle(
                 nonlocal quotes
                 quotes = chain
 
-            def quote_check(proposal, now=None):
+            def option_quote_clock():
+                return retry_clock(trading.get_clock).timestamp
+
+            def quote_issue(proposal, now=None):
                 if now is None:
-                    now = retry_clock(trading.get_clock).timestamp
+                    now = option_quote_clock()
                 for leg in proposal.legs:
                     matches = [q for q in quotes if (q.underlying_symbol, q.option_type, q.expiration, q.strike)
                                == ("SPY", leg.option_type, leg.expiration, leg.strike)]
-                    if len(matches) != 1:
-                        return False
-                    q = matches[0]
-                    if (not _fresh_option(q.quote_timestamp, now) or not q.ask_price.is_finite()
-                            or not q.bid_price.is_finite() or not 0 < q.bid_price <= q.ask_price):
-                        return False
-                return True
+                    if len(matches) != 1 or not _option_quote_is_two_sided(matches[0]):
+                        return "option_quote_invalid"
+                    if not _fresh_option(matches[0].quote_timestamp, now):
+                        return "option_quote_stale"
+                return None
 
             def fresh_candidates(kind):
                 if not quotes:
                     return quotes
-                now = retry_clock(trading.get_clock).timestamp
+                now = option_quote_clock()
                 directional = [quote for quote in quotes if quote.option_type == kind]
-                fresh = [quote for quote in directional if quote.source == "alpaca"
-                         and _fresh_option(quote.quote_timestamp, now) and _option_quote_is_two_sided(quote)]
+                usable = [quote for quote in directional if quote.source == "alpaca" and _option_quote_is_two_sided(quote)]
+                fresh = [quote for quote in usable if _fresh_option(quote.quote_timestamp, now)]
                 if directional and not fresh:
-                    raise ValueError("option_quote_invalid")
+                    raise OptionDiscoveryError("option_quote_stale" if usable else "option_quote_invalid")
                 return fresh
 
             def size(proposal):
                 nonlocal sized
-                if not quote_check(proposal):
-                    raise ValueError("option_quote_invalid")
+                if issue := quote_issue(proposal):
+                    raise ValueError(issue)
                 bearish = proposal.legs[0].option_type == "put"
                 if bearish and not allow_short:
                     raise ValueError("short_selling_disabled")
 
                 budget = min(option_limit, snapshot.options_buying_power)
                 if bearish and fallback and force_sh:
-                    raise _BearishSignal("Bearish SPY signal, no eligible put spread.")
+                    raise _BearishSignal("Bearish SPY signal routed to the configured share fallback.")
                 if no_options:
                     raise ValueError("options_level_insufficient")
                 reason = _option_tranche_reason(trading, snapshot, config.max_open_option_tranches)
@@ -2140,12 +2192,10 @@ def run_single_beta_cycle(
                     swing=profile.pdt_limited,
                 )
                 if candidate is None:
-                    if bearish and fallback:
-                        raise _BearishSignal("Bearish SPY signal, no eligible put spread.")
                     raise ValueError("no_eligible_option_spread")
                 candidate = replace(candidate, proposal_id=proposal.proposal_id)
-                if not quote_check(candidate):
-                    raise ValueError("option_quote_invalid")
+                if issue := quote_issue(candidate):
+                    raise ValueError(issue)
                 sized = size_vertical(candidate, budget, remaining, swing=profile.pdt_limited)
                 return sized
 
@@ -2256,9 +2306,10 @@ def run_single_beta_cycle(
                         maximum_allowed_loss=min(option_limit, snapshot.options_buying_power), strategy=strategy,
                         ai_advisor=advise if ai_model is not None else None,
                         allow_short=allow_short, on_regime=record_regime,
-                        instrument_mode=config.instrument_mode, quotes=() if no_options else quotes, force_sh=force_sh,
+                        instrument_mode=config.instrument_mode, quotes=quotes, force_sh=force_sh,
                         swing=profile.pdt_limited, spot=spot,
                         select_fresh=fresh_candidates if quotes and not no_options else None,
+                        quote_clock=option_quote_clock,
                     )
             def recheck_spy_entry():
                 if sized is not None and _open_orders(trading):
@@ -2270,8 +2321,8 @@ def run_single_beta_cycle(
                     reason = _option_tranche_reason(trading, snapshot, config.max_open_option_tranches)
                     if reason:
                         return PortfolioEntryDecision(False, reason)
-                    if not quote_check(sized):
-                        return PortfolioEntryDecision(False, "option_quote_invalid")
+                    if issue := quote_issue(sized):
+                        return PortfolioEntryDecision(False, issue)
                     now = retry_clock(trading.get_clock).timestamp
                     cooling, spread_cap = opening_option_limits(config, now)
                     if cooling:
@@ -2311,8 +2362,10 @@ def run_single_beta_cycle(
                     market, submit_time = _market_entry_check(
                         trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes,
                     )
-                    if market.allowed and not quote_check(sized, submit_time):
-                        return PortfolioEntryDecision(False, "option_quote_invalid")
+                    if market.allowed:
+                        issue = calendar_entry_reason(submit_time) or quote_issue(sized, submit_time)
+                        if issue:
+                            return PortfolioEntryDecision(False, issue)
                     return market
                 return exposure
 
@@ -2327,8 +2380,8 @@ def run_single_beta_cycle(
                     session_clients=SessionCycleClients(
                         trading, stock, options, model, recheck_spy_entry,
                         beta_sizer=size, beta_cap=config.max_position_cap,
-                        shares_only=shares_only or (fallback and no_options and strategy is not None and not wants_ai),
-                        observe_quotes=remember_quotes, allow_empty_chain=fallback,
+                        shares_only=shares_only, observe_quotes=remember_quotes,
+                        allow_empty_chain=fallback and allow_short, option_quote_clock=option_quote_clock,
                         beta_pdt_swing=profile.pdt_limited, observe_spy_price=record_spy_price,
                     ),
                     vix_history_source=ResilientVixHistorySource(fetcher=fetch_official_vix_history),
@@ -2346,6 +2399,10 @@ def run_single_beta_cycle(
                     max_tranches=config.max_tranches, profit_state=profit_state if monitor_share_exits else None,
                     config=config, profile=profile,
                 )
+                if fallback:
+                    route = force_sh_reason or (EMPTY_OPTION_CHAIN if quotes == () else None)
+                    if route:
+                        report = replace(report, message=f"{report.message} Option fallback: {route}.")
                 return replace(report, regime=regime)
             if result.status == "SUBMITTED":
                 order_id = result.execution_proof.broker_order_id if result.execution_proof else None

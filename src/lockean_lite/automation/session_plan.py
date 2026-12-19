@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, time as market_time, timedelta
 import json
 from pathlib import Path
 import re
@@ -66,6 +67,79 @@ def following_friday(day: date) -> date:
     """Return the first Friday strictly after the trading date."""
     offset = (4 - day.weekday()) % 7
     return day + timedelta(days=offset or 7)
+
+
+@dataclass(frozen=True)
+class BetaExpiration:
+    expiration: date
+    closes_at: datetime
+
+
+def resolve_beta_expiration(today: date, requested: date | None, read_calendar) -> BetaExpiration:
+    """Resolve a beta entry expiry without changing the scheduled planner."""
+    target = following_friday(today) if requested is None else requested
+    if target < today or target.weekday() >= 5:
+        raise PlanError("option_expiration_invalid")
+
+    start, end = target - timedelta(days=2), target + timedelta(days=4)
+    sessions = _read_beta_calendar(read_calendar, start, end)
+    if not any(day < target for day in sessions) or not any(day > target for day in sessions):
+        raise PlanError("option_calendar_unverified")
+    if target in sessions:
+        return BetaExpiration(target, sessions[target])
+
+    next_monday = target + timedelta(days=3)
+    if target.weekday() != 4 or next_monday not in sessions:
+        raise PlanError("option_calendar_unverified")
+
+    # Alpaca lists open sessions only. Corroborate the gap in a second, wider
+    # range so a truncated first response cannot by itself establish a closure.
+    week_start = target - timedelta(days=4)
+    corroborating = _read_beta_calendar(read_calendar, week_start, end)
+    overlap = {day: close for day, close in corroborating.items() if day >= start}
+    if sessions != overlap:
+        raise PlanError("option_calendar_unverified")
+    earlier_sessions = [day for day in corroborating if day < target]
+    if len(earlier_sessions) < 2:
+        raise PlanError("option_calendar_unverified")
+    adjusted = max(earlier_sessions)
+    if requested is not None or adjusted < today:
+        raise PlanError("option_expiration_invalid")
+    return BetaExpiration(adjusted, corroborating[adjusted])
+
+
+def _read_beta_calendar(read_calendar, start, end):
+    try:
+        rows = read_calendar(start, end)
+    except Exception as error:
+        raise PlanError("option_provider_error") from error
+    if not isinstance(rows, (list, tuple)):
+        raise PlanError("option_calendar_unverified")
+
+    sessions = {}
+    try:
+        for row in rows:
+            day = row.date
+            if type(day) is not date or day in sessions or not start <= day <= end or day.weekday() >= 5:
+                raise ValueError
+            opened = _beta_calendar_instant(row.open, day)
+            closed = _beta_calendar_instant(row.close, day)
+            if opened.time() != market_time(9, 30) or not opened < closed or closed.time() > market_time(16):
+                raise ValueError
+            sessions[day] = closed
+    except (AttributeError, TypeError, ValueError, PlanError) as error:
+        raise PlanError("option_calendar_unverified") from error
+    return sessions
+
+
+def _beta_calendar_instant(value, day):
+    # The SDK exposes naive exchange-local datetimes. Explicitly typed API strings
+    # are supported for deterministic fixtures as well as calendar adapters.
+    if isinstance(value, str):
+        value = datetime.combine(day, market_time.fromisoformat(value))
+    if not isinstance(value, datetime):
+        raise ValueError
+    return _as_market_datetime(value, day)
 
 
 def make_plan(
