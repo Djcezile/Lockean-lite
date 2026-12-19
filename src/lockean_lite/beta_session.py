@@ -160,6 +160,10 @@ _HOLD_MESSAGES = {
     "pdt_history_unavailable": "Cannot verify the day-trade budget from Alpaca order history.",
     "small_account_spread_width": "Swing mode requires a $1–$2 wide spread.",
     "option_spread_debit_below_minimum": "The option spread debit is below the allowed minimum.",
+    "share_fill_order_mismatch": "Alpaca's order details differ from the approved share order. New entries are paused.",
+    "share_fill_position_mismatch": "The confirmed fill and current share balance do not match yet. New entries are paused.",
+    "share_fill_order_unavailable": "Alpaca could not verify the share order. New entries are paused.",
+    "share_fill_reconciliation_pending": "The previous share order is still being checked.",
     "option_expiration_invalid": "The requested option expiration is invalid or is not a trading date.",
     "option_calendar_unverified": "The exchange calendar did not verify the option expiration window.",
     "swing_same_day_expiration_blocked": "Swing mode requires time to exit in a later session.",
@@ -1424,6 +1428,10 @@ class ShareProfitState:
     active_tranches: int = 1
     expected_add_quantity: Decimal | None = None
     scalp: bool = False
+    pending_order_id: str | None = None
+    pending_limit: Decimal | None = None
+    pending_base_quantity: Decimal = Decimal(0)
+    pending_base_entry: Decimal = Decimal(0)
 
     def accepts_add_fill(self, quantity: Decimal) -> bool:
         return self.expected_add_quantity is not None and self.quantity < quantity <= self.expected_add_quantity
@@ -1439,17 +1447,86 @@ def _share_profit_levels(config: BetaSessionConfig) -> tuple[Decimal, Decimal]:
     return take / 100, trail / 100
 
 
+def _reconcile_share_buy(trading, symbol, state, position):
+    """Use cumulative fills for the authorized buy and verify their visible position."""
+    try:
+        order = trading.get_order_by_id(state.pending_order_id)
+        status = _broker_field(order, "status")
+        terminal = status in {"filled", "canceled", "expired", "rejected"}
+        pending = status in {"new", "accepted", "pending_new", "partially_filled", "pending_cancel"}
+        requested = state.expected_add_quantity - state.pending_base_quantity
+        filled = Decimal(str(order.filled_qty))
+        price = Decimal(str(order.filled_avg_price)) if filled else Decimal(0)
+        if (
+            str(order.id) != state.pending_order_id or order.symbol != symbol
+            or _broker_field(order, "side") != "buy" or not (terminal or pending)
+            or Decimal(str(order.qty)) != requested or Decimal(str(order.limit_price)) != state.pending_limit
+            or not filled.is_finite() or filled != filled.to_integral_value() or not 0 <= filled <= requested
+            or not price.is_finite() or (filled and not 0 < price <= state.pending_limit)
+            or (status == "filled" and filled != requested)
+            or (status == "partially_filled" and not 0 < filled < requested)
+            or (status == "rejected" and filled != 0)
+        ):
+            return state, "share_fill_order_mismatch"
+        quantity = state.pending_base_quantity + filled
+        actual_qty = Decimal(str(position.qty)) if position is not None else Decimal(0)
+        if quantity < state.quantity or actual_qty != quantity:
+            return state, "share_fill_position_mismatch"
+        entry = Decimal(str(position.avg_entry_price)) if position is not None else Decimal(0)
+        if quantity:
+            weighted = (state.pending_base_entry * state.pending_base_quantity + price * filled) / quantity
+            if not entry.is_finite() or abs(entry - weighted) > Decimal(".005"):
+                return state, "share_fill_position_mismatch"
+    except (AttributeError, ArithmeticError, TypeError, ValueError):
+        return state, "share_fill_order_mismatch"
+    except Exception:
+        return state, "share_fill_order_unavailable"
+
+    tranches = 2 if filled and state.pending_base_quantity else state.active_tranches
+    return replace(
+        state, entry=entry, quantity=quantity, active_tranches=tranches,
+        peak_price=entry if quantity > state.quantity else state.peak_price,
+        pending_order_id=None if terminal else state.pending_order_id,
+        expected_add_quantity=None if terminal else state.expected_add_quantity,
+    ), None
+
+
+def _has_pending_share_buy(profit_state):
+    return any(getattr(state, "pending_order_id", None) for state in profit_state.values())
+
+
+def _reconcile_pending_share_buys(trading, holdings, profit_state):
+    for symbol, saved in tuple(profit_state.items()):
+        if not getattr(saved, "pending_order_id", None):
+            continue
+        matching = [holding for holding in holdings if holding.symbol == symbol]
+        if len(matching) > 1 or (matching and _broker_field(matching[0], "side") != "long"):
+            return "share_fill_position_mismatch"
+        reconciled, reason = _reconcile_share_buy(trading, symbol, saved, matching[0] if matching else None)
+        if reason:
+            return reason
+        if not matching and not reconciled.pending_order_id:
+            del profit_state[symbol]
+        else:
+            profit_state[symbol] = reconciled
+    return None
+
+
 def _monitor_share_exits(
     trading, stock, as_of: datetime, config: BetaSessionConfig, profit_state: dict[str, ShareProfitState],
 ) -> BetaCycleReport | None:
     profile = _read_execution_profile(config, trading.get_account())
     take, trail = profile.share_take, profile.share_trail
+    holdings = trading.get_all_positions()
+    if reason := _reconcile_pending_share_buys(trading, holdings, profit_state):
+        return _hold(reason)
     positions = [
-        position for position in trading.get_all_positions()
+        position for position in holdings
         if position.symbol in PAPER_SHARE_SYMBOLS and _broker_field(position, "side") == "long"
     ]
     for symbol in profit_state.keys() - {position.symbol for position in positions}:
-        del profit_state[symbol]
+        if not getattr(profit_state[symbol], "pending_order_id", None):
+            del profit_state[symbol]
 
     for position in positions:
         entry = Decimal(str(position.avg_entry_price))
@@ -1479,9 +1556,14 @@ def _monitor_share_exits(
         target = entry * (1 + take)
         expected = getattr(prior, "expected_add_quantity", None)
         tranches = 2 if add_fill else getattr(prior, "active_tranches", 1)
-        profit_state[position.symbol] = ShareProfitState(
+        updated = ShareProfitState(
             *key, peak, distance, floor, target, tranches, expected if expected != quantity else None, scalp=not profile.pdt_limited,
         )
+        if getattr(prior, "pending_order_id", None):
+            updated = replace(updated, pending_order_id=prior.pending_order_id, pending_limit=prior.pending_limit,
+                              pending_base_quantity=prior.pending_base_quantity, pending_base_entry=prior.pending_base_entry,
+                              expected_add_quantity=prior.expected_add_quantity)
+        profit_state[position.symbol] = updated
 
         if current <= initial_stop:
             action = "RISK_STOP_EXIT"
@@ -1511,7 +1593,7 @@ def _monitor_share_exits(
                 message=f"Alpaca accepted a close order for {holding.symbol}. Check Recent Broker Orders for fills.",
             )
         return replace(report, **fields)
-    return None
+    return _hold("share_fill_reconciliation_pending") if _has_pending_share_buy(profit_state) else None
 
 
 def monitor_beta_share_exits(
@@ -1537,7 +1619,7 @@ def monitor_beta_share_exits(
             if report is None or report.status == "HOLD":
                 report = _monitor_options(trading, config, resources, profit_state=option_profit_state) or report
             if market.reason == "new_entry_cutoff" and (
-                report is None or report.reason in {"share_close_pending_order", "spread_close_pending"}
+                report is None or report.reason in {"share_close_pending_order", "spread_close_pending", "share_fill_reconciliation_pending"}
             ):
                 # Entry cycles no longer run here, so continue their stale-order
                 # maintenance without resuming signal evaluation.
@@ -1557,6 +1639,8 @@ def _sh_entry_tranche(
 ) -> tuple[str | None, InverseEtfTranche | None]:
     orders = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True))
     positions = trading.get_all_positions()
+    if getattr(state, "pending_order_id", None):
+        return "share_fill_reconciliation_pending", None
     if orders:
         reason = "inverse_etf_exposure_conflict" if any(
             _has_symbol(item, symbol)
@@ -1658,7 +1742,8 @@ def _run_inverse_etf_entry(
         return _hold("max_loss_exceeds_limit")
     if shares_left < 1:
         return _hold("pyramid_share_cap_exceeded")
-    if symbol == "SH" and tranche is None and max_tranches == 2 and profit_state is not None and shares_left > 1:
+    if (symbol == "SH" and tranche is None and max_tranches == 2
+            and profit_state is not None and shares_left > 1):
         # Reserve buying capacity for an add-on while still allowing an affordable first share.
         room = max(price, room / 2)
         shares_left = max(1, shares_left // 2)
@@ -1712,8 +1797,19 @@ def _run_inverse_etf_entry(
     if not result.submitted:
         return replace(_hold(result.reason), **fields)
     order_id = result.execution_proof.broker_order_id if result.execution_proof else None
-    if tranche is not None and profit_state is not None:
-        profit_state[symbol] = replace(state, expected_add_quantity=existing + quantity)
+    if symbol == "SH" and profit_state is not None and order_id:
+        if tranche is None:
+            state = ShareProfitState(
+                (as_of or quote.timestamp).date(), price, Decimal(0), price, distance,
+                max(Decimal(0), price - distance), price * (1 + take_profit_rate),
+            )
+        profit_state[symbol] = ShareProfitState(
+            state.market_date, state.entry, state.quantity, state.peak_price, state.distance,
+            state.stop_floor, state.target_price, state.active_tranches,
+            expected_add_quantity=existing + quantity, scalp=getattr(state, "scalp", False),
+            pending_order_id=str(order_id), pending_limit=price,
+            pending_base_quantity=existing, pending_base_entry=tranche.average_entry if tranche else Decimal(0),
+        )
     tranche_label = "Tranche 2" if tranche else "Tranche 1"
     return BetaCycleReport(
         "SUBMITTED", result.reason, f"{tranche_label}: Alpaca accepted a paper limit buy for {quantity} {symbol} share(s).",
@@ -1726,18 +1822,26 @@ def _option_quote_is_two_sided(quote):
     return bid.is_finite() and ask.is_finite() and 0 < bid <= ask
 
 
-def select_vertical(quotes, kind, expiration, spot, budget, *, swing=False):
+def select_vertical(quotes, kind, expiration, spot, budget, *, swing=False, as_of=None):
     """Choose the nearest qualifying long strike, then the nearest short strike."""
-    contracts = sorted(
-        (q for q in quotes if q.option_type == kind
-         and q.underlying_symbol == "SPY" and q.expiration == expiration),
-        key=lambda quote: quote.strike, reverse=kind == "put",
-    )
+    contracts = [q for q in quotes if q.option_type == kind
+                 and q.underlying_symbol == "SPY" and q.expiration == expiration]
+    if (
+        not spot.is_finite() or spot <= 0 or not budget.is_finite() or budget <= 0
+        or any(not q.strike.is_finite() or q.strike <= 0 or not q.contract_symbol for q in contracts)
+        or len({q.strike for q in contracts}) != len(contracts)
+        or len({q.contract_symbol for q in contracts}) != len(contracts)
+        or any(q.source != "alpaca" or (as_of is not None and not _fresh_option(q.quote_timestamp, as_of)) for q in contracts)
+    ):
+        return None
+    liquid = [
+        q for q in contracts if _option_quote_is_two_sided(q)
+        and q.ask_price - q.bid_price <= max(Decimal(".05"), (q.ask_price + q.bid_price) / 8)
+    ]
+    liquid.sort(key=lambda quote: quote.strike, reverse=kind == "put")
     best = None
     best_rank = None
-    for buy, sell in combinations(contracts, 2):
-        if not all(_option_quote_is_two_sided(quote) for quote in (buy, sell)):
-            continue
+    for buy, sell in combinations(liquid, 2):
         width = abs(sell.strike - buy.strike)
         if swing and not 1 <= width <= 2:
             continue
@@ -1803,7 +1907,10 @@ def _baseline_recommendation(
         maximum_strike=(spot + DEFAULT_STRIKE_WINDOW).quantize(Decimal("1")),
         quote_clock=quote_clock,
     )
-    best = select_vertical(candidates, kind, expiration, spot, maximum_allowed_loss, swing=swing)
+    best = select_vertical(
+        candidates, kind, expiration, spot, maximum_allowed_loss, swing=swing,
+        as_of=quote_clock() if quote_clock is not None and candidates else None,
+    )
     if best is None:
         if bearish and instrument_mode == "options_with_sh" and quotes == ():
             raise _BearishSignal(rationale)
@@ -1922,7 +2029,25 @@ def run_single_beta_cycle(
                         trading, config, resources, profit_state=option_profit_state,
                     ) or exit_report
                 if exit_report is not None:
+                    if exit_report.reason == "share_fill_reconciliation_pending":
+                        canceled = _cancel_paper_entries(
+                            trading, stale_before=clock_time.astimezone(timezone.utc) - timedelta(
+                                seconds=config.stale_entry_cancel_seconds,
+                            ),
+                        )
+                        return canceled or exit_report
                     return exit_report
+            elif profit_state is not None and _has_pending_share_buy(profit_state):
+                reason = _reconcile_pending_share_buys(trading, trading.get_all_positions(), profit_state)
+                if reason:
+                    return _hold(reason)
+                if _has_pending_share_buy(profit_state):
+                    canceled = _cancel_paper_entries(
+                        trading, stale_before=clock_time.astimezone(timezone.utc) - timedelta(
+                            seconds=config.stale_entry_cancel_seconds,
+                        ),
+                    )
+                    return canceled or _hold("share_fill_reconciliation_pending")
             if not market.allowed:
                 return _hold(market.reason)
             stop_reason = _session_stop_loss_reason(trading, clock_time, profile, reset_at=_reset_at_for_account(config, account))
@@ -2148,8 +2273,10 @@ def run_single_beta_cycle(
                 directional = [quote for quote in quotes if quote.option_type == kind]
                 usable = [quote for quote in directional if quote.source == "alpaca" and _option_quote_is_two_sided(quote)]
                 fresh = [quote for quote in usable if _fresh_option(quote.quote_timestamp, now)]
-                if directional and not fresh:
-                    raise OptionDiscoveryError("option_quote_stale" if usable else "option_quote_invalid")
+                if len(usable) != len(directional):
+                    raise OptionDiscoveryError("option_quote_invalid")
+                if len(fresh) != len(usable):
+                    raise OptionDiscoveryError("option_quote_stale")
                 return fresh
 
             def size(proposal):
@@ -2189,7 +2316,7 @@ def run_single_beta_cycle(
                     raise ValueError("option_quote_invalid")
                 candidate = select_vertical(
                     fresh, proposal.legs[0].option_type, proposal.legs[0].expiration, spot, budget,
-                    swing=profile.pdt_limited,
+                    swing=profile.pdt_limited, as_of=option_quote_clock(),
                 )
                 if candidate is None:
                     raise ValueError("no_eligible_option_spread")
@@ -2396,7 +2523,7 @@ def run_single_beta_cycle(
                     trading=trading, stock=stock, risk_limit=proposal_limit,
                     recheck_entry=recheck_entry, rationale=str(signal),
                     as_of=clock_time, share_cap=config.share_position_cap, take_profit_rate=take_profit_rate,
-                    max_tranches=config.max_tranches, profit_state=profit_state if monitor_share_exits else None,
+                    max_tranches=config.max_tranches if monitor_share_exits else 1, profit_state=profit_state,
                     config=config, profile=profile,
                 )
                 if fallback:

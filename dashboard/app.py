@@ -894,6 +894,8 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
             for symbol in tuple(protection):
                 quantity = open_quantities.get(symbol)
                 state = protection[symbol]
+                if getattr(state, "pending_order_id", None):
+                    continue
                 if quantity is None or (quantity != state.quantity and not getattr(state, 'accepts_add_fill', lambda _: False)(quantity)):
                     del protection[symbol]
             if clock is None:
@@ -1261,7 +1263,7 @@ def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True,
                     option_profit_state=st.session_state.setdefault("option_profit_state", {}),
                 )
             else:
-                report = run_single_beta_cycle(config)
+                report = run_single_beta_cycle(config, profit_state=st.session_state.setdefault("share_profit_state", {}))
         except Exception:
             report = BetaCycleReport(
                 "SUBMISSION_UNCONFIRMED", "cycle_interrupted",

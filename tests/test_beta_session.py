@@ -253,9 +253,11 @@ def test_baseline_paper_cycle_runs_without_openai(beta, monkeypatch, rising):
     ))
     quotes = Mock(return_value=[
         SimpleNamespace(underlying_symbol="SPY", option_type="call", strike=Decimal("475"),
-                        ask_price=Decimal("2"), bid_price=Decimal("1.9"), expiration=date(2024, 1, 5)),
+                        ask_price=Decimal("2"), bid_price=Decimal("1.9"), expiration=date(2024, 1, 5),
+                        contract_symbol="long", quote_timestamp=NOW, source="alpaca"),
         SimpleNamespace(underlying_symbol="SPY", option_type="call", strike=Decimal("480"),
-                        ask_price=Decimal("1.1"), bid_price=Decimal("1"), expiration=date(2024, 1, 5)),
+                        ask_price=Decimal("1.1"), bid_price=Decimal("1"), expiration=date(2024, 1, 5),
+                        contract_symbol="short", quote_timestamp=NOW, source="alpaca"),
     ])
     monkeypatch.setattr(module, "read_spy_daily_evidence", daily)
     monkeypatch.setattr(module, "read_spy_directional_candidate_quotes", quotes)
@@ -1108,6 +1110,10 @@ def test_sh_pyramid_requires_profit_floor_and_combined_principal(beta, floor, bu
         assert order.client_order_id.startswith(SH_ADD_ORDER_PREFIX)
         assert report.worst_case_principal == "138.00"
         assert state["SH"].expected_add_quantity == 4
+        trading.get_order_by_id.return_value = SimpleNamespace(
+            id="second-tranche", symbol="SH", side="buy", qty="2", filled_qty="2",
+            status="filled", limit_price="34.50", filled_avg_price="34.50",
+        )
         trading.get_all_positions.return_value[0].qty = "4"
         trading.get_all_positions.return_value[0].avg_entry_price = "34.25"
         trading.get_all_positions.return_value[0].current_price = "34.40"
@@ -1180,6 +1186,29 @@ def test_auto_initial_sh_order_reserves_capacity_for_second_tranche(beta):
     order = trading.submit_order.call_args.kwargs["order_data"]
     assert order.qty == 2 and order.client_order_id.startswith(SH_INITIAL_ORDER_PREFIX)
     assert report.worst_case_principal == "68.00"
+
+
+def test_b4_delayed_first_fill_preserves_pending_order(beta):
+    module, _, _, trading = beta
+    stock = module.StockHistoricalDataClient.return_value
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    state = {"SH": module.ShareProfitState(
+        NOW.date(), Decimal(34), Decimal(0), Decimal(34), Decimal(".68"), Decimal("33.32"), Decimal(35),
+        expected_add_quantity=Decimal(2), pending_order_id="first", pending_limit=Decimal(34),
+    )}
+    trading.get_all_positions.return_value = []
+    trading.get_order_by_id.return_value = SimpleNamespace(
+        id="first", symbol="SH", side="buy", status="filled", filled_qty="2",
+        qty="2", limit_price="34", filled_avg_price="33.99",
+    )
+    assert module._monitor_share_exits(trading, stock, NOW, config(), state).reason == "share_fill_position_mismatch"
+    assert module._sh_entry_tranche(trading, state["SH"], NOW, 2)[0] == "share_fill_reconciliation_pending"
+    trading.get_all_positions.return_value = [
+        SimpleNamespace(symbol="SH", side="long", qty="2", avg_entry_price="33.99", current_price="34")
+    ]
+    assert module._monitor_share_exits(trading, stock, NOW, config(), state) is None
+    assert state["SH"].quantity == 2 and state["SH"].pending_order_id is None
+    trading.submit_order.assert_not_called()
 
 
 def test_beta_clock_retry_is_bounded(monkeypatch):
@@ -2381,3 +2410,77 @@ def test_b1_explicit_holiday_is_invalid_without_looking_for_a_different_expirati
     client.get_calendar.assert_called()
     client.get_option_contracts.assert_not_called()
     cycle.assert_not_called()
+
+
+
+@pytest.mark.parametrize("defect", ["wide", "duplicate", "stale"])
+def test_b2_rejects_unreliable_vertical_evidence(defect):
+    from dataclasses import replace
+    from lockean_lite.beta_session import select_vertical
+    from lockean_lite.option_quote_snapshot import OptionQuoteSnapshot
+
+    expiry = date(2024, 1, 5)
+    buy = OptionQuoteSnapshot("long", "SPY", "call", Decimal(470), expiry, Decimal(".99"), Decimal("1.00"), NOW, "alpaca")
+    sell = OptionQuoteSnapshot("short", "SPY", "call", Decimal(471), expiry, Decimal(".70"), Decimal(".71"), NOW, "alpaca")
+    quotes = [buy, sell]
+    if defect == "wide":
+        quotes[0] = replace(buy, bid_price=Decimal(".10"))
+    elif defect == "duplicate":
+        quotes.append(replace(buy, contract_symbol="ambiguous"))
+    else:
+        quotes[0] = replace(buy, quote_timestamp=NOW - timedelta(seconds=61))
+    assert select_vertical(quotes, "call", expiry, Decimal(470), Decimal(100), as_of=NOW) is None
+
+
+@pytest.mark.parametrize(("status", "filled", "qty", "entry", "expected"), [
+    ("partially_filled", "1", "2", "34", "share_fill_position_mismatch"),
+    ("canceled", "1", "3", "34.16", "share_fill_position_mismatch"),
+    ("canceled", "1", "3", "34.17", None),
+    ("rejected", "0", "2", "34", None),
+    ("filled", "3", "5", "34.30", "share_fill_order_mismatch"),
+])
+def test_b4_reconciles_pending_share_buy(beta, status, filled, qty, entry, expected):
+    module, _, _, trading = beta
+    stock = module.StockHistoricalDataClient.return_value
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    position = SimpleNamespace(symbol="SH", side="long", qty=qty, avg_entry_price=entry, current_price="34.15")
+    trading.get_all_positions.return_value = [position]
+    trading.get_order_by_id.return_value = SimpleNamespace(
+        id="buy", symbol="SH", status=status, side="buy", qty="2", filled_qty=filled,
+        limit_price="34.50", filled_avg_price="34.50" if filled != "0" else None,
+    )
+    floor = Decimal("34.02")
+    original = module.ShareProfitState(
+        NOW.date(), Decimal(34), Decimal(2), Decimal("34.20"), Decimal(".68"), floor, Decimal(35),
+        expected_add_quantity=Decimal(4), pending_order_id="buy", pending_limit=Decimal("34.50"),
+        pending_base_quantity=Decimal(2), pending_base_entry=Decimal(34),
+    )
+    state = {"SH": original}
+    report = module._monitor_share_exits(trading, stock, NOW, config(), state)
+    assert (report.reason if report else None) == expected
+    if expected:
+        assert state["SH"] == original
+    else:
+        assert state["SH"].pending_order_id is None
+        assert state["SH"].active_tranches == (2 if filled == "1" else 1)
+        assert state["SH"].stop_floor >= floor
+    trading.submit_order.assert_not_called()
+
+
+
+def test_b4_broker_pending_buy_blocks_new_entries_even_without_visible_position(beta):
+    module, _, _, trading = beta
+    trading.get_all_positions.return_value = []
+    trading.get_orders.return_value = []
+    trading.get_order_by_id.return_value = SimpleNamespace(
+        id="first", symbol="SH", side="buy", status="new", filled_qty="0",
+        qty="2", limit_price="34", filled_avg_price=None,
+    )
+    state = {"SH": module.ShareProfitState(
+        NOW.date(), Decimal(34), Decimal(0), Decimal(34), Decimal(".68"), Decimal("33.32"), Decimal(35),
+        expected_add_quantity=Decimal(2), pending_order_id="first", pending_limit=Decimal(34),
+    )}
+    report = module._monitor_share_exits(trading, None, NOW, config(), state)
+    assert report is not None and report.reason == "share_fill_reconciliation_pending"
+    assert state["SH"].pending_order_id == "first"
+    trading.submit_order.assert_not_called()

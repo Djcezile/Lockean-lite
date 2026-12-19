@@ -483,7 +483,11 @@ def paper_telemetry_broker(monkeypatch):
 def test_paper_action_refreshes_telemetry_even_on_hold(monkeypatch, paper_telemetry_broker, button, backend):
     client = paper_telemetry_broker
 
-    def action(config):
+    def action(config, **kwargs):
+        if backend == "run_single_beta_cycle":
+            assert kwargs["profit_state"] is app.session_state["share_profit_state"]
+        else:
+            assert not kwargs
         client.get_account.return_value.equity = "100151"
         client.get_orders.return_value[0].status = "filled"
         return BetaCycleReport("HOLD", "test_hold", "No new order.")
