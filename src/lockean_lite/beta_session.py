@@ -47,6 +47,7 @@ from lockean_lite.lockean_authority import (
 )
 from lockean_lite.market_evidence import MarketBar
 from lockean_lite.filled_spread_basis import recover_open_spread_entry_basis
+from lockean_lite.session_sync import bound_account
 from lockean_lite.trade_journal import OptionTuning, journal_id
 from lockean_lite.option_leg import OptionLeg
 from lockean_lite.position_exit_manager import identify_history_reconciled_debit_spreads
@@ -782,7 +783,7 @@ def _open_locked_paper_client(config: BetaSessionConfig, resources: ExitStack):
     resources.callback(_close_client, trading._session.close)
     configure_beta_alpaca_timeouts(trading)
     account_id = trading.get_account().id
-    if not account_id:
+    if not account_id or (bound_account() is not None and journal_id(account_id) != bound_account()):
         raise ValueError("account_identity_unavailable")
     lock = _ACCOUNT_LOCKS[hash(account_id) % len(_ACCOUNT_LOCKS)]
     if not lock.acquire(blocking=False):
@@ -1587,23 +1588,42 @@ def _reconcile_pending_share_buys(trading, holdings, profit_state):
 def _cancel_sh_remainder_before_exit(trading, visible_qty):
     orders = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True))
     if len(orders) >= 500:
-        return "share_close_pending_order"
+        return _hold("share_close_pending_order")
     for order in orders:
         if not _managed_sh_buy(order):
             continue
-        if not _unfilled_entry_order(order):
-            return "share_close_pending_order"
+        if not getattr(order, "id", None) or not _unfilled_entry_order(order):
+            return _hold("share_close_pending_order")
+        cancellation = _request_order_cancellations(
+            trading, [order], status="STALE_ORDER_CANCELED", reason="paper_entry_cancellation_requested",
+            description="SH buy remainder",
+        )
+        if cancellation.status == "SUBMISSION_UNCONFIRMED":
+            return cancellation
         try:
-            trading.cancel_order_by_id(order.id)
             confirmed = trading.get_order_by_id(order.id)
+            status = _broker_field(confirmed, "status")
+            terminal = status in {"canceled", "expired", "filled", "rejected"}
+            working = status in {"new", "accepted", "pending_new", "partially_filled", "pending_cancel"}
+            requested = Decimal(str(order.qty))
+            prior_fill = Decimal(str(order.filled_qty))
+            filled = Decimal(str(confirmed.filled_qty))
             if (
                 str(confirmed.id) != str(order.id) or not _managed_sh_buy(confirmed)
-                or _broker_field(confirmed, "status") not in {"canceled", "expired", "filled"}
-                or Decimal(str(confirmed.filled_qty)) > visible_qty
+                or not (terminal or working) or not requested.is_finite() or requested <= 0
+                or Decimal(str(confirmed.qty)) != requested or not prior_fill.is_finite()
+                or not filled.is_finite() or filled != filled.to_integral_value()
+                or not 0 <= prior_fill <= filled <= requested
+                or (status == "filled" and filled != requested)
+                or (status == "partially_filled" and not 0 < filled < requested)
+                or (status == "rejected" and filled != 0)
             ):
-                return "share_close_pending_order"
+                raise ValueError("share_cancel_order_mismatch")
+            if working or filled > visible_qty:
+                return _hold("share_close_pending_order")
         except Exception:
-            return "share_close_pending_order"
+            return BetaCycleReport("SUBMISSION_UNCONFIRMED", "paper_cancel_unconfirmed",
+                                   "Alpaca did not verify cancellation of the SH buy remainder.")
     return None
 
 
@@ -1678,7 +1698,7 @@ def _monitor_share_exits(
         if position.symbol == "SH":
             cancel_hold = _cancel_sh_remainder_before_exit(trading, quantity)
             if cancel_hold:
-                return replace(_hold(cancel_hold), **fields)
+                return replace(cancel_hold, **fields)
             refreshed = trading.get_all_positions()
             entry_hold = _reconcile_pending_share_buys(trading, refreshed, profit_state)
             sells = getattr(profit_state.get(position.symbol), "protective_sells", ())
@@ -1847,6 +1867,18 @@ def _sh_entry_tranche(
     return None, InverseEtfTranche(quantity, entry, state.stop_floor)
 
 
+def _proposal_summary(proposal):
+    return {
+        "symbol": proposal.symbol, "strategy": proposal.strategy, "quantity": proposal.contracts,
+        "limit": str(proposal.net_debit) if proposal.net_debit is not None else None,
+        "legs": [
+            {"type": leg.option_type, "side": leg.side, "strike": str(leg.strike),
+             "expiration": leg.expiration.isoformat()}
+            for leg in proposal.legs
+        ],
+    }
+
+
 def _run_inverse_etf_entry(
     *, symbol=INVERSE_ETF_SYMBOL, trading, stock, risk_limit: Decimal, recheck_entry, rationale: str,
     as_of: datetime | None = None, share_cap: int = 250, take_profit_rate: Decimal = Decimal("0.015"),
@@ -1937,6 +1969,7 @@ def _run_inverse_etf_entry(
     receipt = decision.authorization_receipt
     fields = dict(
         authority_status=decision.status, ai_decision="TRADE", ai_rationale=rationale,
+        proposal=_proposal_summary(proposal),
         authority_rules_evaluated=(decision.reason,),
         receipt_fingerprint=receipt.proposal_fingerprint if receipt else None,
         worst_case_principal=f"{principal + existing * price:.2f}",
@@ -2407,6 +2440,7 @@ def run_single_beta_cycle(
 
             quotes = None
             sized = None
+            proposed = None
             spot = None
 
             def record_spy_price(completed_close, intraday):
@@ -2453,7 +2487,8 @@ def run_single_beta_cycle(
                 return fresh
 
             def size(proposal):
-                nonlocal sized
+                nonlocal sized, proposed
+                proposed = _proposal_summary(proposal)
                 if issue := quote_issue(proposal):
                     raise ValueError(issue)
                 bearish = proposal.legs[0].option_type == "put"
@@ -2733,6 +2768,7 @@ def run_single_beta_cycle(
                 ai_decision=diagnostics.get("agent_decision"),
                 ai_rationale=diagnostics.get("agent_rationale"),
                 regime=regime,
+                proposal=_proposal_summary(sized) if sized is not None else proposed,
             )
     except Exception as error:
         return _error_report(error)

@@ -20,3 +20,16 @@ The dashboard writes private, account-scoped events to `data/session_journal.jso
 Streamlit Community Cloud may clear local files when it restarts. To retain the full journal on that host, set `LOCKEAN_JOURNAL_DATABASE_URL` as a top-level Streamlit app secret pointing to a private PostgreSQL database. Use a database account that can create and write the journal table. PostgreSQL must present a trusted certificate for its hostname. If your host uses a private certificate authority, include its location as sslrootcert in the connection settings. The app still keeps the local JSONL copy. It rebuilds tracked option fills and completed trades from Alpaca when the broker returned enough confirmed records. Older trades from before the journal was enabled and prices the app never observed can be missing.
 
 Profit and loss uses confirmed fills before fees. An order submission alone never counts as a trade. Automatic adjustments use account-specific completed option trades after any reset and skip trades that touch the protected research period. The daily stop-count reset affects confirmed stop exits for the current paper session. The daily dollar loss limit and the check for pending stops still apply.
+
+
+## Shared autonomous paper workspace
+
+Run the dashboard and the CLI launcher on the **same Windows or Linux host** with the same `LOCKEAN_SESSION_ROOT`. Both default to their checkout directory. This keeps the private profile at `config/active_strategy.json`, the account writer lease under `logs/`, and the default journal under `data/`. Keep the shared workspace private. Browser clients can be remote as long as the Streamlit server and CLI run on the same host.
+
+A native OS lock owns the paper-writing slot for each account. The metadata file shows the owner PID, mode, start time, and heartbeat. A dead process releases native ownership. The next writer logs stale metadata recovery. Stop Auto-Session before starting the CLI on the same account. If an order outcome is unclear or a writer dies mid-action, check the actual Alpaca paper orders and use **I checked my paper orders** in the Control Room before resuming. A crash outside a broker action does not require this check.
+
+Local PID locks do not coordinate a Streamlit Cloud server with a CLI running on a different machine. Use separate paper accounts for those deployments or run both writers on the same host. A shared PostgreSQL journal can share results between hosts, and does not provide cross-host writer exclusion.
+
+Connect the paper account in Streamlit, pick a deterministic preset or saved custom strategy, and click **Save as Autonomous Profile**. The launcher reads the profile for its own verified account. Passing `--mode profit_first` uses the fixed approved policy. Without a saved profile it also uses profit-first, unless you pass `--mode profile` to explicitly require a profile. Invalid profiles block startup. Profiles carry strategy and instrument preferences, and the CLI retains conservative paper risk limits.
+
+For synced history, both writers need the same journal path or the same `LOCKEAN_JOURNAL_DATABASE_URL`. The authenticated Decision & Authority Log shows CLI regime and receipt details, broker-confirmed fills, and realized paper P&L alongside Streamlit results. The public historical demo remains separate from account history.

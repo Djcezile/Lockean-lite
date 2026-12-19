@@ -40,7 +40,7 @@ from functools import lru_cache
 from html import escape
 from io import StringIO
 from urllib.parse import urlencode
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import altair as alt
@@ -53,7 +53,7 @@ from requests.exceptions import Timeout
 
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
 from lockean_lite.backtest_runner import (
-    STRATEGY_LABELS, BacktestConfig, StrategyConfig, run_historical_backtest,
+    STRATEGY_LABELS, BacktestConfig, StrategyConfig, resolve_strategy, run_historical_backtest,
 )
 from lockean_lite import beta_session
 from lockean_lite.autonomous_session import DEFAULT_EOD_ENTRY_CUTOFF_MINUTES
@@ -64,8 +64,13 @@ from lockean_lite.beta_session import (
 )
 from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.forward_ledger import load_ledger
+from lockean_lite.session_sync import (
+    ReconciliationRequired, SessionBusy, StrategyProfile, acquire_session, inspect_session_state,
+    runtime_root, save_profile,
+)
 from lockean_lite.trade_journal import (
-    TradeJournal, broker_journal_events, completed_trades, journal_id, latest_broker_records, trade_breakdown, tune_options,
+    TradeJournal, authorized_share_close_hashes, broker_journal_events, completed_trades, csv_text,
+    journal_id, latest_broker_records, pending_submission_ids, trade_breakdown, tune_options, unconfirmed_submission,
 )
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 
@@ -521,6 +526,7 @@ def live_control_room(config: BetaSessionConfig) -> None:
             "or queue a paper decision cycle for next market open."
         )
     render_cycle_action(config, clock)
+    watch_paper_writer()
     if st.session_state.get("active_auto_session") is not None:
         monitor_auto_session(config)
     else:
@@ -854,7 +860,72 @@ def cancel_queued_cycle() -> None:
     st.session_state.pop("queued_paper_cycle", None)
 
 
+def _paper_writer_account(config):
+    account = st.session_state.get("journal_account")
+    if account:
+        return account
+    with paper_client(config) as client:
+        account_id = client.get_account().id
+        if not isinstance(account_id, (str, UUID)) or not account_id:
+            raise ValueError("account_identity_unavailable")
+        return journal_id(account_id)
+
+
+def _require_reconciled_writer(lease):
+    try:
+        needs_review = lease.mutation_token() is not None or unconfirmed_submission(session_journal().read(lease.account))
+    except Exception as error:
+        raise SessionBusy() from error
+    if needs_review:
+        st.session_state.paper_reconciliation_required = True
+        raise ReconciliationRequired()
+
+
+def _ensure_auto_writer(config):
+    account = _paper_writer_account(config)
+    lease = st.session_state.get("auto_writer_lease")
+    if lease is None or lease.account != account or lease.stream.closed:
+        if lease is not None:
+            lease.close()
+        lease = acquire_session(runtime_root(ROOT_DIR), account, "streamlit")
+        try:
+            _require_reconciled_writer(lease)
+        except BaseException:
+            lease.close()
+            raise
+        st.session_state.auto_writer_lease = lease
+    lease.heartbeat()
+    return lease
+
+
+@contextmanager
+def _paper_writer(config):
+    lease = st.session_state.get("auto_writer_lease")
+    if lease is not None:
+        if lease.account != _paper_writer_account(config):
+            raise SessionBusy()
+        with lease.bound():
+            yield lease
+        return
+    try:
+        one_shot = acquire_session(runtime_root(ROOT_DIR), _paper_writer_account(config), "streamlit")
+    except (OSError, ValueError) as error:
+        if isinstance(error, SessionBusy):
+            raise
+        raise SessionBusy() from error
+    with one_shot, one_shot.bound():
+        _require_reconciled_writer(one_shot)
+        yield one_shot
+
+
+def _locked_paper_report():
+    return BetaCycleReport("HOLD", "concurrent_session_active", "Another paper session controls this account.")
+
+
 def stop_auto_session(reason: str = "Stopped because session settings changed.") -> None:
+    lease = st.session_state.pop("auto_writer_lease", None)
+    if lease is not None:
+        lease.close()
     if st.session_state.pop("active_auto_session", None) is not None:
         st.session_state.auto_session_stop = reason
 
@@ -868,7 +939,7 @@ def clear_paper_session() -> None:
     reset_cycle_scheduling()
     for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_day_trade_status", "paper_daily_stop_losses", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "option_profit_state", "live_decisions", "backtest_result",
                  "journal_account", "journal_rows", "journal_checked_at", "journal_warning", "journal_ranges", "journal_pending",
-                 "stop_loss_reset_at"):
+                 "stop_loss_reset_at", "paper_reconciliation_required", "paper_reconciliation_snapshot"):
         st.session_state.pop(name, None)
 
 
@@ -880,7 +951,7 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
     try:
         with paper_client(config) as client:
             account = client.get_account()
-            if account.id is None:
+            if not isinstance(account.id, (str, UUID)) or not account.id:
                 raise ValueError("missing paper account id")
             account_key = journal_id(account.id)
             old_account = st.session_state.get("journal_account")
@@ -1253,17 +1324,22 @@ def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True,
         st.text("2. Generating signal proposal")
         st.text("3. Verifying Lockean Authority & risk caps")
         st.text("4. Routing to Alpaca Paper Execution Gateway")
-        try:
+        def execute():
             if eod_only:
-                report = run_single_beta_cycle(config, eod_only=True)
-            elif not rerun:
-                report = run_single_beta_cycle(
-                    config, monitor_share_exits=True,
-                    profit_state=st.session_state.setdefault("share_profit_state", {}),
-                    option_profit_state=st.session_state.setdefault("option_profit_state", {}),
-                )
-            else:
-                report = run_single_beta_cycle(config, profit_state=st.session_state.setdefault("share_profit_state", {}))
+                return run_single_beta_cycle(config, eod_only=True)
+            profit_state = st.session_state.setdefault("share_profit_state", {})
+            if rerun:
+                return run_single_beta_cycle(config, profit_state=profit_state)
+            return run_single_beta_cycle(
+                config, monitor_share_exits=True, profit_state=profit_state,
+                option_profit_state=st.session_state.setdefault("option_profit_state", {}),
+            )
+
+        try:
+            with _paper_writer(config) as lease:
+                report = lease.run_mutation(execute)
+        except SessionBusy:
+            report = _locked_paper_report()
         except Exception:
             report = BetaCycleReport(
                 "SUBMISSION_UNCONFIRMED", "cycle_interrupted",
@@ -1291,7 +1367,7 @@ def audit_checkout_sha() -> str | None:
 
 def session_journal() -> TradeJournal:
     path = os.environ.get("LOCKEAN_JOURNAL_PATH", "").strip()
-    return TradeJournal(Path(path) if path else ROOT_DIR / "data" / "session_journal.jsonl",
+    return TradeJournal(Path(path) if path else runtime_root(ROOT_DIR) / "data" / "session_journal.jsonl",
                         os.environ.get("LOCKEAN_JOURNAL_DATABASE_URL", "").strip())
 
 
@@ -1320,6 +1396,8 @@ def refresh_trade_journal(client) -> None:
         store = session_journal()
         records = store.read(account)
         st.session_state.journal_rows = records
+        if unconfirmed_submission(records):
+            st.session_state.paper_reconciliation_required = True
         events = broker_journal_events(client, records)
         if events:
             store.append(account, events)
@@ -1416,10 +1494,7 @@ def with_journal_settings(config):
                 "kind": "adjustment", "event_id": uuid4().hex, "strategy_key": strategy, "notes": messages,
                 "at": now.isoformat(), "explanation": " ".join(messages) or "Automatic adjustments ended. Your settings are in use.",
             })
-    close_hashes = frozenset(
-        key for row in records if row["kind"] == "decision"
-        for key in row.get("share_close_order_hashes", ())
-    )
+    close_hashes = authorized_share_close_hashes(records)
     return replace(config, option_tuning=tuning, option_observer=observe_option_gain,
                    share_close_account=st.session_state.journal_account, share_close_order_hashes=close_hashes,
                    stop_loss_reset_at=st.session_state.get("stop_loss_reset_at"),
@@ -1709,10 +1784,14 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
         st.rerun()
 
     try:
+        _ensure_auto_writer(config)
         clock = read_auto_clock(config)
         now = clock.timestamp.astimezone(NEW_YORK)
+    except SessionBusy:
+        stop_auto_session("Another paper session controls this account.")
+        st.rerun()
     except Exception:
-        stop_auto_session("Could not verify the Alpaca market clock.")
+        stop_auto_session("Could not verify session ownership or the Alpaca market clock.")
         st.rerun()
 
     reason = auto_session_breaker(session, market_open=clock.is_open)
@@ -1749,9 +1828,17 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
 
     protection = st.session_state.setdefault("share_profit_state", {})
     # Poll exits on the fragment's 10-second cadence, independently of entry cycles.
-    report = None if cutoff else beta_session.monitor_beta_share_exits(
-        with_journal_settings(config), protection, option_profit_state=st.session_state.setdefault("option_profit_state", {}),
-    )
+    report = None
+    if not cutoff:
+        try:
+            with _paper_writer(config) as lease:
+                report = lease.run_mutation(lambda: beta_session.monitor_beta_share_exits(
+                    with_journal_settings(config), protection,
+                    option_profit_state=st.session_state.setdefault("option_profit_state", {}),
+                ))
+        except (SessionBusy, OSError):
+            stop_auto_session("Paper ownership or the last order could not be verified.")
+            st.rerun()
     if report is not None:
         if config.auto_flatten_eod and report.reason == "end_of_day_entry_cutoff":
             st.session_state.active_auto_session = replace(session, eod_poll=now)
@@ -1809,6 +1896,7 @@ def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
                     if not clock.is_open or clock.timestamp >= clock.next_close:
                         st.info("Alpaca reports the market is closed.")
                     else:
+                        _ensure_auto_writer(config)
                         session = AutoSession(
                             cadence * 60, cap, clock.timestamp.astimezone(NEW_YORK).date(),
                         )
@@ -1816,8 +1904,10 @@ def render_auto_session(config: BetaSessionConfig, *, blocked: bool) -> None:
                         st.session_state.auto_session_progress = session
                         st.session_state.pop("auto_session_stop", None)
                         st.rerun()
+                except SessionBusy:
+                    st.warning("Another paper session controls this account.")
                 except Exception:
-                    st.error("Could not verify the Alpaca market clock.")
+                    st.error("Could not verify session ownership or the Alpaca market clock.")
             reason = st.session_state.get("auto_session_stop")
             if reason and "auto_session_progress" in st.session_state:
                 session = st.session_state.auto_session_progress
@@ -1862,6 +1952,29 @@ def position_lifecycle_guide() -> None:
         )
 
 
+def _visible_paper_writer():
+    account = st.session_state.get("journal_account")
+    if st.session_state.get("paper_connection") != "verified" or not account or st.session_state.get("auto_writer_lease"):
+        return None, None
+    try:
+        return inspect_session_state(runtime_root(ROOT_DIR), account)
+    except (OSError, ValueError):
+        return {"pid": None, "mode": "unavailable"}, None
+
+
+def _writer_signature(owner, marker):
+    return (owner["mode"], owner["pid"], marker) if owner else (None, None, marker)
+
+
+@st.fragment(run_every=10)
+def watch_paper_writer():
+    owner, marker = _visible_paper_writer()
+    previous = st.session_state.get("visible_paper_writer")
+    signature = _writer_signature(owner, marker)
+    if signature != previous:
+        st.rerun()
+
+
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
     required_fields = {
@@ -1879,27 +1992,65 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
     connected = st.session_state.get("paper_connection") == "verified"
+    account = st.session_state.get("journal_account")
+    root = runtime_root(ROOT_DIR)
     if st.session_state.get("paper_reconciliation_required"):
+        stop_auto_session("Check the previous paper order before continuing.")
+    owner, marker = _visible_paper_writer()
+    if marker:
+        st.session_state.paper_reconciliation_required = True
+    if st.session_state.get("paper_reconciliation_required") and owner is None:
         st.warning("The previous order outcome is unconfirmed. Check your Alpaca paper orders before continuing.")
-        if st.button("I checked my paper orders"):
-            st.session_state.paper_reconciliation_required = False
-            st.rerun()
-
+        records = st.session_state.get("journal_rows", [])
+        current = (account, marker, tuple(sorted(pending_submission_ids(records))))
+        previous = st.session_state.get("paper_reconciliation_snapshot")
+        st.session_state.paper_reconciliation_snapshot = current
+        if st.button("I checked my paper orders", disabled=not account or marker == "unavailable"):
+            try:
+                if previous != current:
+                    raise ReconciliationRequired()
+                with acquire_session(root, account, "streamlit") as lease:
+                    journal = session_journal()
+                    actual = tuple(sorted(pending_submission_ids(journal.read(account))))
+                    if lease.mutation_token() != marker or actual != current[2]:
+                        raise ReconciliationRequired()
+                    journal.append(account, [{"kind": "submission_reconciled", "event_id": uuid4().hex,
+                                               "at": datetime.now(NEW_YORK).isoformat(), "submission_ids": list(actual)}])
+                    if marker is not None:
+                        lease.clear_mutation(marker)
+                    st.session_state.journal_rows = journal.read(account)
+                    st.session_state.paper_reconciliation_required = False
+                st.rerun()
+            except Exception:
+                st.warning("The order record changed or could not be saved. Refresh paper telemetry and review it again.")
+    st.session_state.visible_paper_writer = _writer_signature(owner, marker)
+    writer_busy = owner is not None
+    if owner:
+        if owner["mode"] == "cli":
+            st.info(f"Autonomous CLI Session Active (PID {owner['pid']}) — Trading controls locked to telemetry mode")
+        elif owner["mode"] == "unavailable":
+            st.warning("Could not verify paper session ownership. Trading controls are paused.")
+        else:
+            st.info("Another paper session controls this account. Trading controls are locked to telemetry mode.")
     needs_openai = config.signal_mode == "ai_provider" and not config.openai_key
-    blocked = not connected or needs_openai or st.session_state.get("paper_reconciliation_required", False)
+    blocked = writer_busy or not connected or needs_openai or st.session_state.get("paper_reconciliation_required", False)
     cycle_disabled = blocked or st.session_state.get("active_auto_session") is not None
     st.caption("Signal → Authority review → approved paper submission")
     execute, flatten, cancel = st.columns(3)
     if execute.button("Execute 1 Automated SPY Cycle (Paper)", type="primary", disabled=cycle_disabled) and not cycle_disabled:
         run_and_record_paper_cycle(config)
-    exit_locked = not connected or st.session_state.get("paper_reconciliation_required", False)
+    exit_locked = writer_busy or not connected or st.session_state.get("paper_reconciliation_required", False)
     if flatten.button(
         "Flatten Open Positions Now",
         disabled=exit_locked,
     ) and not exit_locked:
         reset_cycle_scheduling()
         with st.spinner("Requesting paper share closes…"):
-            report = beta_session.flatten_beta_positions(config)
+            try:
+                with _paper_writer(config) as lease:
+                    report = lease.run_mutation(lambda: beta_session.flatten_beta_positions(config))
+            except (SessionBusy, OSError):
+                report = _locked_paper_report()
         record_paper_report(config, report)
         st.rerun()
 
@@ -1910,7 +2061,11 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     ) and not exit_locked:
         reset_cycle_scheduling()
         with st.spinner("Requesting paper order cancellations…"):
-            report = beta_session.cancel_beta_open_orders(config)
+            try:
+                with _paper_writer(config) as lease:
+                    report = lease.run_mutation(lambda: beta_session.cancel_beta_open_orders(config))
+            except (SessionBusy, OSError):
+                report = _locked_paper_report()
         record_paper_report(config, report)
         st.rerun()
 
@@ -2176,6 +2331,23 @@ def render_trade_journal() -> None:
         st.warning(warning)
     records = st.session_state.get("journal_rows", [])
     trades = completed_trades(records)
+    cli_sessions = [row for row in records if row["kind"] == "session" and row.get("source") == "cli"]
+    cli_decisions = [row for row in records if row["kind"] == "decision" and row.get("source") == "cli"]
+    if cli_decisions:
+        with st.expander("Autonomous CLI Sessions · Verified Session Explorer"):
+            if cli_sessions:
+                totals = []
+                for row in cli_sessions:
+                    closed = [trade for trade in trades if trade.get("session_id") == row["session_id"]]
+                    pnl = sum((Decimal(trade["net_pnl"]) for trade in closed if trade.get("net_pnl") is not None),
+                              Decimal(0))
+                    totals.append({"Time": row["at"], "Strategy": row["strategy"],
+                                   "Confirmed closed trades": len(closed), "Realized P&L before fees ($)": str(pnl)})
+                st.dataframe(totals, hide_index=True, width="stretch")
+            st.dataframe([{"Time": row["at"], "Strategy": row["strategy"], "Market regime": row.get("regime"),
+                           "Result": row["status"], "Authority": row.get("authority"),
+                           "Receipt fingerprint": row.get("receipt_fingerprint")} for row in cli_decisions[-30:]],
+                         hide_index=True, width="stretch")
     events = [row for row in records if row["kind"] in {"decision", "adjustment", "tuning_reset", "stop_reset"}]
     latest = latest_broker_records(records)
     events.extend(row for (kind, _), row in latest.items() if kind == "fill")
@@ -2191,6 +2363,8 @@ def render_trade_journal() -> None:
     for row in sorted([*events, *trades], key=lambda item: item["at"], reverse=True):
         exports.append({
             "Time": row["at"], "Event": event_names[row["kind"]], "Strategy": row.get("strategy"),
+            "Session source": "CLI" if row.get("source") == "cli" else "Streamlit",
+            "Market regime": row.get("regime"), "Receipt fingerprint": row.get("receipt_fingerprint"),
             "Market direction": row.get("direction"), "What happened": row.get("explanation") or row.get("exit_reason"),
             "Safety review": {"AUTHORIZED": "Approved", "REJECTED": "Rejected"}.get(row.get("authority")),
             "Contracts": row.get("contracts"), "Shares": row.get("shares"),
@@ -2202,7 +2376,9 @@ def render_trade_journal() -> None:
         csv_output = StringIO()
         writer = csv.DictWriter(csv_output, fieldnames=list(exports[0]))
         writer.writeheader()
-        writer.writerows(exports)
+        text_columns = {"Strategy", "What happened", "Market regime"}
+        writer.writerows({key: csv_text(value) if key in text_columns else value for key, value in row.items()}
+                         for row in exports)
         csv_panel, json_panel = st.columns(2)
         csv_panel.download_button("Download Trade History (CSV)", csv_output.getvalue(), "trade-history.csv", "text/csv")
         json_panel.download_button("Download Trade History (JSON)", json.dumps(exports, indent=2),
@@ -2317,6 +2493,15 @@ with st.sidebar:
             st.session_state.pop(name, None)
         st.rerun()
 config = select_strategy(config)
+if st.session_state.get("paper_connection") == "verified" and st.session_state.get("journal_account"):
+    if st.button("Save as Autonomous Profile", disabled=config.signal_mode == "ai_provider" and config.strategy is None):
+        try:
+            strategy = config.strategy or resolve_strategy(config.signal_mode)
+            profile = StrategyProfile(strategy, config.instrument_mode, config.allow_short)
+            save_profile(runtime_root(ROOT_DIR), st.session_state.journal_account, profile)
+            st.success("Saved this strategy for the autonomous paper launcher on this host.")
+        except (OSError, ValueError):
+            st.error("Could not save the autonomous profile. Check the strategy settings and existing profile file.")
 live, sandbox, log = st.tabs(
     [LIVE_TAB, "Strategy Backtest Sandbox", DECISION_LOG_TAB],
     key="dashboard_tab", on_change="rerun",

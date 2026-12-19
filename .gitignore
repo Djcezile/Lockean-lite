@@ -30,3 +30,8 @@ docs/demo_evidence/*.mp4
 # Private paper trading journal
 /data/session_journal.jsonl
 /.streamlit/secrets.toml
+
+# Private autonomous strategy profile and journal coordination
+/config/active_strategy.json
+/config/active_strategy.guard
+/data/session_journal.jsonl.guard

@@ -16,6 +16,9 @@ from alpaca.trading.enums import QueryOrderStatus
 from alpaca.trading.requests import GetOrdersRequest
 
 
+from lockean_lite.session_sync import file_guard
+
+
 NEW_YORK = ZoneInfo("America/New_York")
 PROTECTED_START = date(2026, 10, 20)
 PROTECTED_END = date(2026, 12, 31)
@@ -54,7 +57,7 @@ class TradeJournal:
                 return [row[0] for row in conn.execute(
                     "SELECT payload FROM lockean_beta_journal_v1 WHERE account = %s", (account,),
                 )]
-        with _LOCK:
+        with _LOCK, file_guard(self.path.with_suffix(self.path.suffix + ".guard")):
             return list(self._read_file(account).values())
 
     def _read_file(self, account):
@@ -81,7 +84,7 @@ class TradeJournal:
                         "INSERT INTO lockean_beta_journal_v1 VALUES (%s, %s, %s::jsonb) ON CONFLICT DO NOTHING",
                         [(account, event_id, json.dumps(row)) for event_id, row in rows.items()],
                     )
-        with _LOCK:
+        with _LOCK, file_guard(self.path.with_suffix(self.path.suffix + ".guard")):
             known = self._read_file(account)
             lines = [json.dumps(row, separators=(",", ":")) for key, row in rows.items() if key not in known]
             if lines:
@@ -219,6 +222,35 @@ def _unmatched_fill(order):
     )
 
 
+def pending_submission_ids(records):
+    uncertain = {row["event_id"] for row in records
+                 if row["kind"] == "decision" and row.get("status") == "SUBMISSION_UNCONFIRMED"}
+    checked = {event_id for row in records if row["kind"] == "submission_reconciled"
+               for event_id in row.get("submission_ids", ())}
+    return uncertain - checked
+
+
+def unconfirmed_submission(records):
+    return bool(pending_submission_ids(records))
+
+
+def csv_text(value):
+    if isinstance(value, str) and (value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@"))):
+        return "'" + value
+    return value
+
+
+def authorized_share_close_hashes(records):
+    return frozenset(
+        key for row in records if row["kind"] == "decision" and row.get("authority") == "AUTHORIZED"
+        for key in row.get("share_close_order_hashes", ())
+    )
+
+
+def _session_attribution(decision):
+    return {key: decision[key] for key in ("source", "session_id") if decision.get(key)}
+
+
 def _sh_events(orders, decisions):
     """Link confirmed cumulative SH fills without attributing an unknown lot."""
     fills = []
@@ -244,6 +276,7 @@ def _sh_events(orders, decisions):
         decision = decisions.get(key, {})
         if side == "buy" and at and decision.get("status") == "SUBMITTED":
             output.append({
+                **_session_attribution(decision),
                 "kind": "fill", "trade": key, "at": at.isoformat(), "shares": str(units),
                 "debit": str(price) if price is not None else None, "instrument": "SH",
                 "strategy": decision["strategy"], "strategy_key": decision.get("strategy_key"),
@@ -293,6 +326,7 @@ def _sh_events(orders, decisions):
                 for sell in exits
             )
             output.append({
+                **_session_attribution(decision),
                 "kind": "trade", "trade": first[5], "at": at.isoformat(), "closed_at": at.isoformat(),
                 "entry_at": first[0].isoformat(), "shares": str(shares), "instrument": "SH",
                 "entry_price": str(cost / shares) if cost is not None else None,
@@ -330,6 +364,7 @@ def broker_journal_events(client, records):
             decision = decisions.get(fill.key)
             if fill.opening and fill.filled and decision and decision["status"] == "SUBMITTED":
                 output.append({
+                    **_session_attribution(decision),
                     "kind": "fill", "event_id": "fill:" + fill.key + (":unpriced" if fill.price is None else ""),
                     "trade": fill.key,
                     "at": fill.filled.isoformat(), "contracts": fill.units,
@@ -379,6 +414,7 @@ def broker_journal_events(client, records):
                 cost = entry.price * entry.units if entry.price is not None else None
                 gain = (credit - cost) if credit is not None and cost is not None else None
                 output.append({
+                    **_session_attribution(decision),
                     "kind": "trade", "event_id": "trade:" + entry.key + (":unpriced" if gain is None else ""),
                     "trade": entry.key,
                     "at": fill.filled.isoformat(), "closed_at": fill.filled.isoformat(),

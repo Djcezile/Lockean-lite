@@ -2755,3 +2755,24 @@ def test_b4_working_protective_sell_blocks_duplicate_when_buy_lookup_recovers(be
     result = module._monitor_share_exits(trading, stock, NOW + timedelta(seconds=10), config(), state)
     assert (result.status, result.reason) == ("HOLD", "share_close_pending_order")
     trading.submit_order.assert_called_once()
+
+
+
+@pytest.mark.parametrize("failure", ["timeout", "wrong_order", "invalid_filled_quantity"])
+def test_b5_ambiguous_remainder_cancellation_stays_unconfirmed(beta, failure):
+    module, trading, stock = _b4_stop_fixture(beta)
+    from alpaca.trading.enums import QueryOrderStatus
+
+    buy = SimpleNamespace(id="buy", symbol="SH", status="partially_filled", side="buy", type="limit",
+                          client_order_id="ll-beta-sh-in-tested", qty="2", filled_qty="1",
+                          limit_price="34", filled_avg_price="34")
+    trading.get_order_by_id.return_value = buy
+    trading.get_orders.side_effect = lambda *, filter: [buy] if filter.status == QueryOrderStatus.OPEN else []
+    if failure == "timeout":
+        trading.cancel_order_by_id.side_effect = TimeoutError
+    else:
+        invalid = {"id": "other"} if failure == "wrong_order" else {"status": "filled", "filled_qty": "0"}
+        trading.get_order_by_id.side_effect = [buy, SimpleNamespace(**(vars(buy) | invalid))]
+    result = module._monitor_share_exits(trading, stock, NOW, config(), _b4_pending_first(module))
+    assert result.status == "SUBMISSION_UNCONFIRMED"
+    trading.submit_order.assert_not_called()
