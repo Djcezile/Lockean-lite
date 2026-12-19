@@ -1471,6 +1471,45 @@ def _share_profit_levels(config: BetaSessionConfig) -> tuple[Decimal, Decimal]:
     return take / 100, trail / 100
 
 
+def _read_protective_sell(trading, symbol, order_id, authorized_qty):
+    sell = trading.get_order_by_id(order_id)
+    status = _broker_field(sell, "status")
+    terminal = status in {"filled", "canceled", "expired", "rejected"}
+    working = status in {"new", "accepted", "pending_new", "partially_filled", "pending_cancel"}
+    quantity, filled = Decimal(str(sell.qty)), Decimal(str(sell.filled_qty))
+    if (
+        str(sell.id) != order_id or sell.symbol != symbol or _broker_field(sell, "side") != "sell"
+        or quantity != authorized_qty or not filled.is_finite() or not 0 <= filled <= quantity
+        or not (terminal or working)
+        or (status == "filled" and filled != quantity) or (status == "rejected" and filled != 0)
+    ):
+        raise ValueError("share_fill_order_mismatch")
+    return terminal, filled
+
+
+def _protective_sell_retry_hold(trading, symbol, sells, visible_qty):
+    if not sells:
+        return None
+    # Bound a retry by the original close quantity minus confirmed fills.
+    # A fully filled close can disappear from open orders before inventory updates.
+    remaining = sells[0][1]
+    seen = set()
+    for order_id, authorized_qty in sells:
+        if order_id in seen or authorized_qty > remaining:
+            return "share_fill_order_mismatch"
+        seen.add(order_id)
+        try:
+            terminal, filled = _read_protective_sell(trading, symbol, order_id, authorized_qty)
+        except (AttributeError, ArithmeticError, TypeError, ValueError):
+            return "share_fill_order_mismatch"
+        except Exception:
+            return "share_fill_order_unavailable"
+        if not terminal:
+            return "share_close_pending_order"
+        remaining -= filled
+    return "share_fill_position_mismatch" if visible_qty > remaining else None
+
+
 def _reconcile_share_buy(trading, symbol, state, position):
     """Use cumulative fills for the authorized buy and verify their visible position."""
     try:
@@ -1495,20 +1534,9 @@ def _reconcile_share_buy(trading, symbol, state, position):
         sold = Decimal(0)
         sell_pending = False
         for sell_id, authorized_qty in getattr(state, "protective_sells", ()):
-            sell = trading.get_order_by_id(sell_id)
-            sell_status = _broker_field(sell, "status")
-            sell_qty, sold_qty = Decimal(str(sell.qty)), Decimal(str(sell.filled_qty))
-            if (
-                str(sell.id) != sell_id or sell.symbol != symbol or _broker_field(sell, "side") != "sell"
-                or sell_qty != authorized_qty or not sold_qty.is_finite() or not 0 <= sold_qty <= sell_qty
-                or sell_status not in {"new", "accepted", "pending_new", "partially_filled", "pending_cancel",
-                                       "filled", "canceled", "expired", "rejected"}
-                or (sell_status == "filled" and sold_qty != sell_qty)
-                or (sell_status == "rejected" and sold_qty != 0)
-            ):
-                return state, "share_fill_order_mismatch"
+            terminal_sell, sold_qty = _read_protective_sell(trading, symbol, sell_id, authorized_qty)
             sold += sold_qty
-            sell_pending |= sell_status not in {"filled", "canceled", "expired", "rejected"}
+            sell_pending |= not terminal_sell
         purchased = state.pending_base_quantity + filled
         quantity = purchased - sold
         actual_qty = Decimal(str(position.qty)) if position is not None else Decimal(0)
@@ -1653,8 +1681,9 @@ def _monitor_share_exits(
                 return replace(_hold(cancel_hold), **fields)
             refreshed = trading.get_all_positions()
             entry_hold = _reconcile_pending_share_buys(trading, refreshed, profit_state)
-            if entry_hold and getattr(profit_state.get(position.symbol), "protective_sells", ()):
-                return replace(_hold(entry_hold), **fields)
+            sells = getattr(profit_state.get(position.symbol), "protective_sells", ())
+            if retry_hold := _protective_sell_retry_hold(trading, position.symbol, sells, quantity):
+                return replace(_hold(retry_hold), **fields)
         holding, reason = _read_share_holding(trading, position.symbol)
         if holding is None:
             return replace(_hold(reason), **fields)

@@ -2686,3 +2686,72 @@ def test_b4_journal_does_not_realize_profit_from_unknown_partial_fill_ordering()
     decision = {"kind": "decision", "order": journal_id("buy"), "status": "SUBMITTED",
                 "option_entry": False, "strategy": "Example"}
     assert [row["kind"] for row in broker_journal_events(client, [decision])] == ["fill"]
+
+
+
+@pytest.mark.parametrize(("status", "filled", "retry"), [
+    ("canceled", "0", True),
+    ("canceled", "1", True),
+    ("expired", "0", True),
+    ("rejected", "0", True),
+    ("new", "0", False),
+    ("partially_filled", "1", False),
+    ("filled", "2", False),
+])
+def test_b4_protective_sell_retry_checks_previous_order_while_buy_unavailable(beta, status, filled, retry):
+    module, trading, stock = _b4_stop_fixture(beta)
+    position = trading.get_all_positions.return_value[0]
+    position.qty = position.qty_available = "2"
+    state = _b4_pending_first(module)
+    sell = SimpleNamespace(id="stop", symbol="SH", side="sell", status=status, qty="2", filled_qty=filled)
+
+    def read_order(order_id):
+        if order_id == "buy":
+            raise TimeoutError
+        assert order_id == "stop"
+        return sell
+
+    trading.get_order_by_id.side_effect = read_order
+    trading.submit_order.side_effect = [SimpleNamespace(id="stop"), SimpleNamespace(id="retry")]
+    first = module._monitor_share_exits(trading, stock, NOW, config(), state)
+    assert first.status == "RISK_STOP_EXIT"
+    assert state["SH"].protective_sells == (("stop", Decimal(2)),)
+
+    remaining = 2 - int(filled) if filled != "2" else 2
+    position.qty = position.qty_available = str(remaining)
+    second = module._monitor_share_exits(trading, stock, NOW + timedelta(seconds=10), config(), state)
+    trading.get_order_by_id.assert_any_call("stop")
+    if retry:
+        assert second.status == "RISK_STOP_EXIT"
+        assert trading.submit_order.call_count == 2
+        assert trading.submit_order.call_args.kwargs["order_data"].qty == remaining
+        assert state["SH"].protective_sells[-1] == ("retry", Decimal(remaining))
+    else:
+        assert second.status == "HOLD"
+        trading.submit_order.assert_called_once()
+    assert state["SH"].pending_order_id == "buy"
+    if status in {"new", "partially_filled"}:
+        sell.status = "canceled"
+        third = module._monitor_share_exits(trading, stock, NOW + timedelta(seconds=20), config(), state)
+        assert third.status == "RISK_STOP_EXIT"
+        assert trading.submit_order.call_count == 2
+        assert trading.submit_order.call_args.kwargs["order_data"].qty == remaining
+
+
+
+def test_b4_working_protective_sell_blocks_duplicate_when_buy_lookup_recovers(beta):
+    module, trading, stock = _b4_stop_fixture(beta)
+    position = trading.get_all_positions.return_value[0]
+    position.qty = position.qty_available = "2"
+    state = _b4_pending_first(module)
+    trading.get_order_by_id.side_effect = TimeoutError
+    assert module._monitor_share_exits(trading, stock, NOW, config(), state).status == "RISK_STOP_EXIT"
+
+    buy = SimpleNamespace(id="buy", symbol="SH", side="buy", status="filled", qty="2",
+                          filled_qty="2", filled_avg_price="34", limit_price="34")
+    sell = SimpleNamespace(id="stop", symbol="SH", side="sell", status="partially_filled", qty="2", filled_qty="1")
+    trading.get_order_by_id.side_effect = {"buy": buy, "stop": sell}.__getitem__
+    position.qty = position.qty_available = "1"
+    result = module._monitor_share_exits(trading, stock, NOW + timedelta(seconds=10), config(), state)
+    assert (result.status, result.reason) == ("HOLD", "share_close_pending_order")
+    trading.submit_order.assert_called_once()
