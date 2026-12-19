@@ -253,9 +253,11 @@ def test_baseline_paper_cycle_runs_without_openai(beta, monkeypatch, rising):
     ))
     quotes = Mock(return_value=[
         SimpleNamespace(underlying_symbol="SPY", option_type="call", strike=Decimal("475"),
-                        ask_price=Decimal("2"), bid_price=Decimal("1.9"), expiration=date(2024, 1, 5)),
+                        ask_price=Decimal("2"), bid_price=Decimal("1.9"), expiration=date(2024, 1, 5),
+                        contract_symbol="long", quote_timestamp=NOW, source="alpaca"),
         SimpleNamespace(underlying_symbol="SPY", option_type="call", strike=Decimal("480"),
-                        ask_price=Decimal("1.1"), bid_price=Decimal("1"), expiration=date(2024, 1, 5)),
+                        ask_price=Decimal("1.1"), bid_price=Decimal("1"), expiration=date(2024, 1, 5),
+                        contract_symbol="short", quote_timestamp=NOW, source="alpaca"),
     ])
     monkeypatch.setattr(module, "read_spy_daily_evidence", daily)
     monkeypatch.setattr(module, "read_spy_directional_candidate_quotes", quotes)
@@ -1108,6 +1110,10 @@ def test_sh_pyramid_requires_profit_floor_and_combined_principal(beta, floor, bu
         assert order.client_order_id.startswith(SH_ADD_ORDER_PREFIX)
         assert report.worst_case_principal == "138.00"
         assert state["SH"].expected_add_quantity == 4
+        trading.get_order_by_id.return_value = SimpleNamespace(
+            id="second-tranche", symbol="SH", side="buy", qty="2", filled_qty="2",
+            status="filled", limit_price="34.50", filled_avg_price="34.50",
+        )
         trading.get_all_positions.return_value[0].qty = "4"
         trading.get_all_positions.return_value[0].avg_entry_price = "34.25"
         trading.get_all_positions.return_value[0].current_price = "34.40"
@@ -1180,6 +1186,29 @@ def test_auto_initial_sh_order_reserves_capacity_for_second_tranche(beta):
     order = trading.submit_order.call_args.kwargs["order_data"]
     assert order.qty == 2 and order.client_order_id.startswith(SH_INITIAL_ORDER_PREFIX)
     assert report.worst_case_principal == "68.00"
+
+
+def test_b4_delayed_first_fill_preserves_pending_order(beta):
+    module, _, _, trading = beta
+    stock = module.StockHistoricalDataClient.return_value
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    state = {"SH": module.ShareProfitState(
+        NOW.date(), Decimal(34), Decimal(0), Decimal(34), Decimal(".68"), Decimal("33.32"), Decimal(35),
+        expected_add_quantity=Decimal(2), pending_order_id="first", pending_limit=Decimal(34),
+    )}
+    trading.get_all_positions.return_value = []
+    trading.get_order_by_id.return_value = SimpleNamespace(
+        id="first", symbol="SH", side="buy", status="filled", filled_qty="2",
+        qty="2", limit_price="34", filled_avg_price="33.99",
+    )
+    assert module._monitor_share_exits(trading, stock, NOW, config(), state).reason == "share_fill_position_mismatch"
+    assert module._sh_entry_tranche(trading, state["SH"], NOW, 2)[0] == "share_fill_reconciliation_pending"
+    trading.get_all_positions.return_value = [
+        SimpleNamespace(symbol="SH", side="long", qty="2", avg_entry_price="33.99", current_price="34")
+    ]
+    assert module._monitor_share_exits(trading, stock, NOW, config(), state) is None
+    assert state["SH"].quantity == 2 and state["SH"].pending_order_id is None
+    trading.submit_order.assert_not_called()
 
 
 def test_beta_clock_retry_is_bounded(monkeypatch):
@@ -2381,3 +2410,348 @@ def test_b1_explicit_holiday_is_invalid_without_looking_for_a_different_expirati
     client.get_calendar.assert_called()
     client.get_option_contracts.assert_not_called()
     cycle.assert_not_called()
+
+
+
+@pytest.mark.parametrize("defect", ["wide", "duplicate", "stale"])
+def test_b2_rejects_unreliable_vertical_evidence(defect):
+    from dataclasses import replace
+    from lockean_lite.beta_session import select_vertical
+    from lockean_lite.option_quote_snapshot import OptionQuoteSnapshot
+
+    expiry = date(2024, 1, 5)
+    buy = OptionQuoteSnapshot("long", "SPY", "call", Decimal(470), expiry, Decimal(".99"), Decimal("1.00"), NOW, "alpaca")
+    sell = OptionQuoteSnapshot("short", "SPY", "call", Decimal(471), expiry, Decimal(".70"), Decimal(".71"), NOW, "alpaca")
+    quotes = [buy, sell]
+    if defect == "wide":
+        quotes[0] = replace(buy, bid_price=Decimal(".10"))
+    elif defect == "duplicate":
+        quotes.append(replace(buy, contract_symbol="ambiguous"))
+    else:
+        quotes[0] = replace(buy, quote_timestamp=NOW - timedelta(seconds=61))
+    assert select_vertical(quotes, "call", expiry, Decimal(470), Decimal(100), as_of=NOW) is None
+
+
+@pytest.mark.parametrize(("status", "filled", "qty", "entry", "expected"), [
+    ("partially_filled", "1", "2", "34", "share_fill_position_mismatch"),
+    ("canceled", "1", "3", "34.16", "share_fill_position_mismatch"),
+    ("canceled", "1", "3", "34.17", None),
+    ("rejected", "0", "2", "34", None),
+    ("filled", "3", "5", "34.30", "share_fill_order_mismatch"),
+])
+def test_b4_reconciles_pending_share_buy(beta, status, filled, qty, entry, expected):
+    module, _, _, trading = beta
+    stock = module.StockHistoricalDataClient.return_value
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    position = SimpleNamespace(symbol="SH", side="long", qty=qty, avg_entry_price=entry, current_price="34.15")
+    trading.get_all_positions.return_value = [position]
+    trading.get_order_by_id.return_value = SimpleNamespace(
+        id="buy", symbol="SH", status=status, side="buy", qty="2", filled_qty=filled,
+        limit_price="34.50", filled_avg_price="34.50" if filled != "0" else None,
+    )
+    floor = Decimal("34.02")
+    original = module.ShareProfitState(
+        NOW.date(), Decimal(34), Decimal(2), Decimal("34.20"), Decimal(".68"), floor, Decimal(35),
+        expected_add_quantity=Decimal(4), pending_order_id="buy", pending_limit=Decimal("34.50"),
+        pending_base_quantity=Decimal(2), pending_base_entry=Decimal(34),
+    )
+    state = {"SH": original}
+    report = module._monitor_share_exits(trading, stock, NOW, config(), state)
+    assert (report.reason if report else None) == expected
+    if expected:
+        assert state["SH"] == original
+    else:
+        assert state["SH"].pending_order_id is None
+        assert state["SH"].active_tranches == (2 if filled == "1" else 1)
+        assert state["SH"].stop_floor >= floor
+    trading.submit_order.assert_not_called()
+
+
+
+def test_b4_broker_pending_buy_blocks_new_entries_even_without_visible_position(beta):
+    module, _, _, trading = beta
+    trading.get_all_positions.return_value = []
+    trading.get_orders.return_value = []
+    trading.get_order_by_id.return_value = SimpleNamespace(
+        id="first", symbol="SH", side="buy", status="new", filled_qty="0",
+        qty="2", limit_price="34", filled_avg_price=None,
+    )
+    state = {"SH": module.ShareProfitState(
+        NOW.date(), Decimal(34), Decimal(0), Decimal(34), Decimal(".68"), Decimal("33.32"), Decimal(35),
+        expected_add_quantity=Decimal(2), pending_order_id="first", pending_limit=Decimal(34),
+    )}
+    report = module._monitor_share_exits(trading, None, NOW, config(), state)
+    assert report is not None and report.reason == "share_fill_reconciliation_pending"
+    assert state["SH"].pending_order_id == "first"
+    trading.submit_order.assert_not_called()
+
+
+
+def _b4_pending_first(module):
+    return {"SH": module.ShareProfitState(
+        NOW.date(), Decimal(34), Decimal(1), Decimal(34), Decimal(".68"), Decimal("33.32"), Decimal(35),
+        expected_add_quantity=Decimal(2), pending_order_id="buy", pending_limit=Decimal(34),
+    )}
+
+
+def _b4_stop_fixture(beta):
+    module, _, _, trading = beta
+    stock = module.StockHistoricalDataClient.return_value
+    trading.get_all_positions.return_value = [
+        SimpleNamespace(symbol="SH", side="long", qty="1", qty_available="1", avg_entry_price="34", current_price="32"),
+    ]
+    trading._base_url = "https://paper-api.alpaca.markets"
+    trading.get_account.return_value = SimpleNamespace(
+        status="ACTIVE", currency="USD", cash="1000", equity="100000", trading_blocked=False,
+    )
+    trading.submit_order.return_value = SimpleNamespace(id="stop")
+    return module, trading, stock
+
+
+def test_b4_stop_survives_unavailable_buy_details(beta):
+    module, trading, stock = _b4_stop_fixture(beta)
+    trading.get_order_by_id.side_effect = TimeoutError
+    state = _b4_pending_first(module)
+    report = module._monitor_share_exits(trading, stock, NOW, config(), state)
+    assert report.status == "RISK_STOP_EXIT"
+    trading.submit_order.assert_called_once()
+
+    buy = SimpleNamespace(id="buy", symbol="SH", side="buy", status="canceled", qty="2",
+                          filled_qty="1", filled_avg_price="34", limit_price="34")
+    sell = SimpleNamespace(id="stop", symbol="SH", side="sell", status="filled", qty="1", filled_qty="1")
+    trading.get_order_by_id.side_effect = {"buy": buy, "stop": sell}.__getitem__
+    trading.get_all_positions.return_value = []
+    assert module._monitor_share_exits(trading, stock, NOW, config(), state) is None
+    assert state == {}
+    trading.submit_order.assert_called_once()
+
+
+def test_b4_partial_buy_cancels_remainder_before_stop_and_reconciles_net_position(beta):
+    module, trading, stock = _b4_stop_fixture(beta)
+    from alpaca.trading.enums import QueryOrderStatus
+
+    buy = SimpleNamespace(id="buy", symbol="SH", status="partially_filled", side="buy", type="limit",
+                          client_order_id="ll-beta-sh-in-tested", qty="2", filled_qty="1",
+                          limit_price="34", filled_avg_price="34")
+    trading.get_orders.side_effect = lambda *, filter: (
+        [buy] if filter.status == QueryOrderStatus.OPEN and buy.status == "partially_filled" else []
+    )
+    trading.get_order_by_id.return_value = buy
+    trading.cancel_order_by_id.side_effect = lambda _: setattr(buy, "status", "canceled")
+    state = _b4_pending_first(module)
+    report = module._monitor_share_exits(trading, stock, NOW, config(), state)
+    assert report.status == "RISK_STOP_EXIT"
+    trading.cancel_order_by_id.assert_called_once_with("buy")
+    assert state["SH"].pending_order_id is None
+    trading.get_all_positions.return_value = []
+    assert module._monitor_share_exits(trading, stock, NOW, config(), state) is None
+    trading.submit_order.assert_called_once()
+
+
+def test_b4_restart_blocks_delayed_visible_holdings(beta):
+    module, _, _, trading = beta
+    from alpaca.trading.enums import QueryOrderStatus
+
+    order = SimpleNamespace(id="first", status="canceled", symbol="SH", side="buy",
+                            client_order_id="ll-beta-sh-in-restart", filled_qty="1", filled_at=NOW)
+    trading.get_orders.side_effect = lambda *, filter: [] if filter.status == QueryOrderStatus.OPEN else [order]
+    assert module._sh_entry_tranche(trading, None, NOW, 2)[0] == "share_fill_position_mismatch"
+
+
+@pytest.mark.parametrize(("minute", "guard", "expected"), [
+    (34, [], "opening_option_entry_cooldown"),
+    (45, ["bullish_intraday_put_block"], "bullish_intraday_put_block"),
+    (45, [None, "bullish_intraday_put_block"], "bullish_intraday_put_block"),
+])
+@pytest.mark.parametrize("add_on", [False, True])
+def test_b2_sh_checks_bearish_guard_and_opening_pause(beta, minute, guard, expected, add_on):
+    module, _, _, trading = beta
+    from lockean_lite.portfolio_gate import PortfolioEntryDecision
+
+    now = NOW.replace(hour=14, minute=minute)
+    trading._base_url = "https://paper-api.alpaca.markets"
+    trading.get_clock.return_value.timestamp = now
+    trading.get_account.return_value = SimpleNamespace(
+        status="ACTIVE", currency="USD", cash="1000", equity="100000", trading_blocked=False,
+    )
+    module.bear_put_trend_block.side_effect = guard
+    stock = module.StockHistoricalDataClient.return_value
+    stock.get_stock_latest_quote.return_value = {"SH": SimpleNamespace(
+        symbol="SH", bid_price="33.99", ask_price="34.00", timestamp=datetime.now(timezone.utc),
+    )}
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    state = None
+    if add_on:
+        trading.get_all_positions.return_value = [SimpleNamespace(
+            symbol="SH", side="long", qty="1", avg_entry_price="33",
+        )]
+        trading.get_orders.side_effect = lambda *, filter: [
+            SimpleNamespace(symbol="SH", side="buy", client_order_id="ll-beta-sh-in-first",
+                            filled_qty="1", filled_avg_price="33")
+        ] if filter.symbols else []
+        state = {"SH": module.ShareProfitState(
+            now.date(), Decimal(33), Decimal(1), Decimal(34), Decimal(".5"), Decimal("33.05"), Decimal(35),
+        )}
+    report = module._run_inverse_etf_entry(
+        trading=trading, stock=stock, risk_limit=Decimal(150), as_of=now, profit_state=state,
+        recheck_entry=lambda: PortfolioEntryDecision(True, "market_open"), rationale="Bearish", config=config(),
+    )
+    assert report.reason == expected
+    assert module.bear_put_trend_block.call_count == len(guard)
+    trading.submit_order.assert_not_called()
+
+
+def test_b4_journal_reconciles_confirmed_equity_fills_only():
+    from lockean_lite.trade_journal import broker_journal_events, journal_id
+
+    buy = SimpleNamespace(id="buy", symbol="SH", side="buy", status="canceled", filled_qty="2",
+                          filled_avg_price="34", filled_at=NOW, submitted_at=NOW - timedelta(minutes=1))
+    sell = SimpleNamespace(id="sell", symbol="SH", side="sell", status="filled", filled_qty="2",
+                           filled_avg_price="33.50", filled_at=NOW + timedelta(minutes=3))
+    unfilled = SimpleNamespace(id="unfilled", symbol="SH", side="buy", status="canceled", filled_qty="0")
+    client = Mock()
+    sell.submitted_at = NOW + timedelta(minutes=2)
+    client.get_orders.return_value = [sell, buy, unfilled]
+    decisions = [{"kind": "decision", "order": journal_id(order), "status": "SUBMITTED",
+                  "option_entry": False, "share_symbol": "SH", "strategy": "Example"} for order in ("buy", "unfilled")]
+    events = broker_journal_events(client, decisions)
+    assert len(events) == 2
+    fill, trade = events
+    assert fill["kind"] == "fill" and Decimal(fill["shares"]) == 2 and Decimal(fill["debit"]) == 34
+    assert Decimal(trade["shares"]) == 2 and Decimal(trade["exit_price"]) == Decimal("33.50")
+    assert Decimal(trade["net_pnl"]) == Decimal("-1.00")
+
+
+
+def test_b4_restart_leaves_live_sh_entry_as_conflicting_exposure(beta):
+    module, _, _, trading = beta
+    trading.get_orders.return_value = [SimpleNamespace(
+        id="live", symbol="SH", side="buy", status="partially_filled",
+        client_order_id="ll-beta-sh-in-restart", filled_qty="1", qty="2",
+    )]
+    trading.get_all_positions.return_value = [
+        SimpleNamespace(symbol="SH", side="long", qty="1", avg_entry_price="34"),
+    ]
+    assert module._sh_entry_tranche(trading, None, NOW, 2)[0] == "inverse_etf_exposure_conflict"
+    trading.submit_order.assert_not_called()
+
+
+def test_b4_sh_journal_uses_total_cost_of_both_tranches():
+    from lockean_lite.trade_journal import broker_journal_events, journal_id
+
+    def order(key, side, qty, price, minute):
+        return SimpleNamespace(id=key, symbol="SH", side=side, filled_qty=qty, filled_avg_price=price,
+                               filled_at=NOW + timedelta(minutes=minute),
+                               submitted_at=NOW + timedelta(minutes=minute, seconds=-15))
+    client = Mock()
+    client.get_orders.return_value = [
+        order("b1", "buy", "1", "34", 0), order("b2", "buy", "2", "36", 1),
+        order("s1", "sell", "1", "34", 2), order("s2", "sell", "2", "35", 3),
+    ]
+    decisions = [{"kind": "decision", "order": journal_id(key), "status": "SUBMITTED",
+                  "option_entry": False, "strategy": "Example"} for key in ("b1", "b2")]
+    trades = [row for row in broker_journal_events(client, decisions) if row["kind"] == "trade"]
+    assert len(trades) == 1
+    assert Decimal(trades[0]["shares"]) == 3
+    assert Decimal(trades[0]["net_pnl"]) == -2
+
+
+
+def test_b4_restart_does_not_net_an_unattributed_sell(beta):
+    module, _, _, trading = beta
+    from alpaca.trading.enums import QueryOrderStatus
+
+    orders = [
+        SimpleNamespace(id="buy", symbol="SH", side="buy", client_order_id="ll-beta-sh-in-restart",
+                        filled_qty="1", filled_at=NOW - timedelta(minutes=1)),
+        SimpleNamespace(id="sell", symbol="SH", side="sell", filled_qty="1", filled_at=NOW),
+    ]
+    trading.get_orders.side_effect = lambda *, filter: [] if filter.status == QueryOrderStatus.OPEN else orders
+    assert module._sh_entry_tranche(trading, None, NOW, 2)[0] == "share_fill_position_mismatch"
+    from lockean_lite.trade_journal import journal_id
+
+    assert module._sh_entry_tranche(trading, None, NOW, 2, close_hashes={journal_id("sell")}) == (None, None)
+
+
+def test_b4_journal_does_not_realize_profit_from_unknown_partial_fill_ordering():
+    from lockean_lite.trade_journal import broker_journal_events, journal_id
+
+    client = Mock()
+    client.get_orders.return_value = [
+        SimpleNamespace(id="buy", symbol="SH", side="buy", status="canceled", filled_qty="1",
+                        filled_avg_price="34", updated_at=NOW),
+        SimpleNamespace(id="sell", symbol="SH", side="sell", status="filled", filled_qty="1",
+                        filled_avg_price="35", filled_at=NOW + timedelta(minutes=1)),
+    ]
+    decision = {"kind": "decision", "order": journal_id("buy"), "status": "SUBMITTED",
+                "option_entry": False, "strategy": "Example"}
+    assert [row["kind"] for row in broker_journal_events(client, [decision])] == ["fill"]
+
+
+
+@pytest.mark.parametrize(("status", "filled", "retry"), [
+    ("canceled", "0", True),
+    ("canceled", "1", True),
+    ("expired", "0", True),
+    ("rejected", "0", True),
+    ("new", "0", False),
+    ("partially_filled", "1", False),
+    ("filled", "2", False),
+])
+def test_b4_protective_sell_retry_checks_previous_order_while_buy_unavailable(beta, status, filled, retry):
+    module, trading, stock = _b4_stop_fixture(beta)
+    position = trading.get_all_positions.return_value[0]
+    position.qty = position.qty_available = "2"
+    state = _b4_pending_first(module)
+    sell = SimpleNamespace(id="stop", symbol="SH", side="sell", status=status, qty="2", filled_qty=filled)
+
+    def read_order(order_id):
+        if order_id == "buy":
+            raise TimeoutError
+        assert order_id == "stop"
+        return sell
+
+    trading.get_order_by_id.side_effect = read_order
+    trading.submit_order.side_effect = [SimpleNamespace(id="stop"), SimpleNamespace(id="retry")]
+    first = module._monitor_share_exits(trading, stock, NOW, config(), state)
+    assert first.status == "RISK_STOP_EXIT"
+    assert state["SH"].protective_sells == (("stop", Decimal(2)),)
+
+    remaining = 2 - int(filled) if filled != "2" else 2
+    position.qty = position.qty_available = str(remaining)
+    second = module._monitor_share_exits(trading, stock, NOW + timedelta(seconds=10), config(), state)
+    trading.get_order_by_id.assert_any_call("stop")
+    if retry:
+        assert second.status == "RISK_STOP_EXIT"
+        assert trading.submit_order.call_count == 2
+        assert trading.submit_order.call_args.kwargs["order_data"].qty == remaining
+        assert state["SH"].protective_sells[-1] == ("retry", Decimal(remaining))
+    else:
+        assert second.status == "HOLD"
+        trading.submit_order.assert_called_once()
+    assert state["SH"].pending_order_id == "buy"
+    if status in {"new", "partially_filled"}:
+        sell.status = "canceled"
+        third = module._monitor_share_exits(trading, stock, NOW + timedelta(seconds=20), config(), state)
+        assert third.status == "RISK_STOP_EXIT"
+        assert trading.submit_order.call_count == 2
+        assert trading.submit_order.call_args.kwargs["order_data"].qty == remaining
+
+
+
+def test_b4_working_protective_sell_blocks_duplicate_when_buy_lookup_recovers(beta):
+    module, trading, stock = _b4_stop_fixture(beta)
+    position = trading.get_all_positions.return_value[0]
+    position.qty = position.qty_available = "2"
+    state = _b4_pending_first(module)
+    trading.get_order_by_id.side_effect = TimeoutError
+    assert module._monitor_share_exits(trading, stock, NOW, config(), state).status == "RISK_STOP_EXIT"
+
+    buy = SimpleNamespace(id="buy", symbol="SH", side="buy", status="filled", qty="2",
+                          filled_qty="2", filled_avg_price="34", limit_price="34")
+    sell = SimpleNamespace(id="stop", symbol="SH", side="sell", status="partially_filled", qty="2", filled_qty="1")
+    trading.get_order_by_id.side_effect = {"buy": buy, "stop": sell}.__getitem__
+    position.qty = position.qty_available = "1"
+    result = module._monitor_share_exits(trading, stock, NOW + timedelta(seconds=10), config(), state)
+    assert (result.status, result.reason) == ("HOLD", "share_close_pending_order")
+    trading.submit_order.assert_called_once()

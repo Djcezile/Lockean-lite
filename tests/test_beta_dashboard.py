@@ -277,7 +277,11 @@ def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monke
     assert "queued_paper_cycle" not in app.session_state
     cycle.assert_not_called()
 
-def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
+@pytest.mark.parametrize("missing_fields", [
+    {"signal_mode", "share_position_cap"},
+    {"share_close_account", "share_close_order_hashes"},
+])
+def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch, missing_fields):
     from copy import copy
     from dataclasses import fields, make_dataclass
     from lockean_lite.beta_session import BetaSessionConfig
@@ -285,7 +289,7 @@ def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch):
     legacy_config = make_dataclass("LegacyBetaSessionConfig", [
         (item.name, item.type, copy(item))
         for item in fields(BetaSessionConfig)
-        if item.name not in {"signal_mode", "share_position_cap"}
+        if item.name not in missing_fields
     ])
     cycle = Mock()
     monkeypatch.setattr("lockean_lite.beta_session.BetaSessionConfig", legacy_config)
@@ -483,7 +487,11 @@ def paper_telemetry_broker(monkeypatch):
 def test_paper_action_refreshes_telemetry_even_on_hold(monkeypatch, paper_telemetry_broker, button, backend):
     client = paper_telemetry_broker
 
-    def action(config):
+    def action(config, **kwargs):
+        if backend == "run_single_beta_cycle":
+            assert kwargs["profit_state"] is app.session_state["share_profit_state"]
+        else:
+            assert not kwargs
         client.get_account.return_value.equity = "100151"
         client.get_orders.return_value[0].status = "filled"
         return BetaCycleReport("HOLD", "test_hold", "No new order.")

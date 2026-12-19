@@ -219,10 +219,98 @@ def _unmatched_fill(order):
     )
 
 
+def _sh_events(orders, decisions):
+    """Link confirmed cumulative SH fills without attributing an unknown lot."""
+    fills = []
+    output = []
+    for order in orders:
+        if getattr(order, "symbol", None) != "SH" or getattr(order, "legs", None):
+            continue
+        side = _text(getattr(order, "side", None))
+        units = _number(getattr(order, "filled_qty", None))
+        if units is None or units <= 0:
+            continue
+        broker_id = getattr(order, "id", None)
+        if not broker_id or side not in {"buy", "sell"}:
+            return []
+        price = _number(getattr(order, "filled_avg_price", None))
+        price = price if price is not None and price > 0 else None
+        filled = _instant(getattr(order, "filled_at", None))
+        # Terminal partials may lack a final fill timestamp. The update is an upper bound,
+        # so require non-overlapping order intervals before attributing any close.
+        at = filled or _instant(getattr(order, "updated_at", None))
+        submitted = _instant(getattr(order, "submitted_at", None))
+        key = journal_id(broker_id)
+        decision = decisions.get(key, {})
+        if side == "buy" and at and decision.get("status") == "SUBMITTED":
+            output.append({
+                "kind": "fill", "trade": key, "at": at.isoformat(), "shares": str(units),
+                "debit": str(price) if price is not None else None, "instrument": "SH",
+                "strategy": decision["strategy"], "strategy_key": decision.get("strategy_key"),
+                "direction": "Bearish",
+            })
+        fills.append((at, submitted, side, units, price, key))
+
+    if (any(at is None or (submitted is not None and submitted > at) for at, submitted, *_ in fills)
+            or len({row[5] for row in fills}) != len(fills)):
+        return output
+    fills.sort(key=lambda row: row[0])
+    if any(previous[0] >= current[0] or (previous[2] != current[2]
+                                        and (current[1] is None or current[1] < previous[0]))
+           for previous, current in zip(fills, fills[1:])):
+        return output
+    entries = []
+    exits = []
+    remaining = Decimal(0)
+    for row in fills:
+        at, submitted, side, units, price, key = row
+        if side == "buy":
+            entries.append(row)
+            remaining += units
+            continue
+        if units > remaining or any(
+            at <= buy[0] or (submitted is not None and submitted < buy[0]) for buy in entries
+        ):
+            entries.clear()
+            exits.clear()
+            remaining = Decimal(0)
+            continue
+        remaining -= units
+        exits.append(row)
+        if remaining:
+            continue
+        first = entries[0]
+        decision = decisions.get(first[5], {})
+        if decision.get("status") == "SUBMITTED" and all(
+            decisions.get(buy[5], {}).get("status") == "SUBMITTED" for buy in entries
+        ):
+            shares = sum(buy[3] for buy in entries)
+            cost = sum(buy[3] * buy[4] for buy in entries) if all(buy[4] is not None for buy in entries) else None
+            credit = sum(sell[3] * sell[4] for sell in exits) if all(sell[4] is not None for sell in exits) else None
+            gain = credit - cost if credit is not None and cost is not None else None
+            reasons = dict.fromkeys(
+                _EXIT_REASONS.get(decisions.get(sell[5], {}).get("status"), "Broker confirmed a close")
+                for sell in exits
+            )
+            output.append({
+                "kind": "trade", "trade": first[5], "at": at.isoformat(), "closed_at": at.isoformat(),
+                "entry_at": first[0].isoformat(), "shares": str(shares), "instrument": "SH",
+                "entry_price": str(cost / shares) if cost is not None else None,
+                "exit_price": str(credit / shares) if credit is not None else None,
+                "strategy": decision["strategy"], "strategy_key": decision.get("strategy_key"),
+                "direction": "Bearish", "exit_reason": ", ".join(reasons),
+                "net_pnl": str(gain) if gain is not None else None,
+                "exit_gain": str(gain * 100 / cost) if gain is not None else None,
+            })
+        entries.clear()
+        exits.clear()
+    return output
+
+
 def broker_journal_events(client, records):
-    """Rebuild confirmed option entries and closes for locally recorded submissions."""
+    """Rebuild confirmed option and SH fills for locally recorded submissions."""
     decisions = {row["order"]: row for row in records if row["kind"] == "decision" and row.get("order")}
-    if not any(row.get("option_entry", row["status"] == "SUBMITTED") for row in decisions.values()):
+    if not any(row["status"] == "SUBMITTED" for row in decisions.values()):
         return []
     orders = client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, nested=True))
     if len(orders) >= 500:
@@ -235,7 +323,7 @@ def broker_journal_events(client, records):
             groups[fill.long, fill.short][fill.key] = fill
         elif (unknown := _unmatched_fill(order)) is not None:
             unmatched.append(unknown)
-    output = []
+    output = _sh_events(orders, decisions)
     for (long, short), by_id in groups.items():
         fills = list(by_id.values())
         for fill in fills:
@@ -356,7 +444,7 @@ def _eligible(row, now, after):
 
 def tune_options(trades, *, now, after=None):
     """Use confirmed results known at the time of tuning, with bounded changes."""
-    recent = sorted((row for row in trades if _eligible(row, now, after)),
+    recent = sorted((row for row in trades if row.get("instrument") != "SH" and _eligible(row, now, after)),
                     key=lambda row: _instant(row["closed_at"]), reverse=True)[:20]
     if len(recent) < 8:
         return {}
