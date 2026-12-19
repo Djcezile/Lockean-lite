@@ -1395,6 +1395,7 @@ def tuner_explanations(tuning):
 def with_journal_settings(config):
     if not all(hasattr(config, field) for field in (
         "option_tuning", "option_observer", "stop_loss_reset_at", "stop_loss_reset_account",
+        "share_close_account", "share_close_order_hashes",
     )):
         return config
     if st.session_state.get("paper_connection") != "verified" or not st.session_state.get("journal_account"):
@@ -1415,7 +1416,12 @@ def with_journal_settings(config):
                 "kind": "adjustment", "event_id": uuid4().hex, "strategy_key": strategy, "notes": messages,
                 "at": now.isoformat(), "explanation": " ".join(messages) or "Automatic adjustments ended. Your settings are in use.",
             })
+    close_hashes = frozenset(
+        key for row in records if row["kind"] == "decision"
+        for key in row.get("share_close_order_hashes", ())
+    )
     return replace(config, option_tuning=tuning, option_observer=observe_option_gain,
+                   share_close_account=st.session_state.journal_account, share_close_order_hashes=close_hashes,
                    stop_loss_reset_at=st.session_state.get("stop_loss_reset_at"),
                    stop_loss_reset_account=st.session_state.journal_account)
 
@@ -1442,11 +1448,15 @@ def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> N
     now = datetime.now(NEW_YORK)
     st.session_state.live_decisions = (*records[-19:], (now, report))
     order_id = report.paper_order_id
+    close_hashes = []
+    if order_id and report.reason == "paper_share_close_submitted" and report.authority_status == "AUTHORIZED":
+        close_hashes = [journal_id(value.strip()) for value in order_id.split(",") if value.strip()]
     flush_journal_rows({
         "kind": "decision", "event_id": uuid4().hex, "at": now.isoformat(),
         "strategy": public_strategy_label(config), "strategy_key": strategy_history_key(config),
         "order": journal_id(order_id) if order_id else None, "status": report.status,
         "option_entry": report.status == "SUBMITTED" and not report.share_symbol,
+        "share_close_order_hashes": close_hashes,
         "explanation": journal_decision_text(report), "authority": report.authority_status,
     })
     if report.status == "SUBMISSION_UNCONFIRMED":
@@ -1859,6 +1869,7 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         "option_take_profit_pct", "option_stop_loss_pct", "max_open_option_tranches",
         "option_trailing_activate_pct", "option_trailing_drawdown_pct",
         "stop_loss_reset_at", "stop_loss_reset_account", "option_tuning", "option_observer",
+        "share_close_account", "share_close_order_hashes",
         "signal_mode", "strategy", "require_profit_first_trend", "allow_short", "auto_flatten_eod",
         "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct",
         "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches",
@@ -2182,7 +2193,8 @@ def render_trade_journal() -> None:
             "Time": row["at"], "Event": event_names[row["kind"]], "Strategy": row.get("strategy"),
             "Market direction": row.get("direction"), "What happened": row.get("explanation") or row.get("exit_reason"),
             "Safety review": {"AUTHORIZED": "Approved", "REJECTED": "Rejected"}.get(row.get("authority")),
-            "Contracts": row.get("contracts"), "Opening price": row.get("debit"),
+            "Contracts": row.get("contracts"), "Shares": row.get("shares"),
+            "Opening price": row.get("entry_price", row.get("debit")), "Exit price": row.get("exit_price"),
             "Peak gain (%)": row.get("peak_gain"), "Worst dip (%)": row.get("worst_dip"),
             "Exit gain (%)": row.get("exit_gain"), "Profit or loss before fees ($)": row.get("net_pnl"),
         })
