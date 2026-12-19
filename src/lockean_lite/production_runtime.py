@@ -26,7 +26,7 @@ from lockean_lite.alpaca_credentials import (
     load_alpaca_credentials_from_environment,
 )
 from lockean_lite.alpaca_option_quote_adapter import (
-    read_spy_directional_candidate_quotes,
+    EMPTY_OPTION_CHAIN, OptionDiscoveryError, read_spy_directional_candidate_quotes,
 )
 from lockean_lite.autonomous_cycle import (
     AutonomousTradeCycleResult,
@@ -105,6 +105,7 @@ class SessionCycleClients:
     allow_empty_chain: bool = False
     beta_pdt_swing: bool = False
     observe_spy_price: Callable | None = None
+    option_quote_clock: Callable[[], datetime] | None = None
 
 
 def _get_default_vix_source():
@@ -359,14 +360,15 @@ def run_production_autonomous_cycle(
                 raise ValueError(evidence.reason)
         if session_clients is not None and session_clients.shares_only:
             return ()
+        quote_clock = session_clients.option_quote_clock if session_clients else None
         try:
             quotes = read_spy_directional_candidate_quotes(
                 trading_client=trading_client, option_data_client=option_data_client,
                 expiration=expiration, minimum_strike=minimum_strike, maximum_strike=maximum_strike,
+                **({"quote_clock": quote_clock} if quote_clock is not None else {}),
             )
-        except ValueError as error:
-            if not (session_clients and session_clients.allow_empty_chain
-                    and str(error) == "option_candidate_universe_empty"):
+        except OptionDiscoveryError as error:
+            if not (quote_clock is not None and session_clients.allow_empty_chain and str(error) == EMPTY_OPTION_CHAIN):
                 raise
             quotes = ()
         if session_clients and session_clients.observe_quotes:
