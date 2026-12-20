@@ -165,10 +165,8 @@ def _profile_event(config, report, now, session_id, git_commit):
     }
 
 
-def _sync_profile_journal(journal, client, account, pending):
+def _sync_profile_journal(journal, client, account):
     try:
-        journal.append(account, pending)
-        pending.clear()
         records = journal.read(account)
         revisions = broker_journal_events(client, records)
         journal.append(account, revisions)
@@ -179,20 +177,29 @@ def _sync_profile_journal(journal, client, account, pending):
 
 
 def run_profile_tick(config, client, journal, account, now, *, cycle=None, session_id=None, git_commit=None,
-                     pending=None, **cycle_args):
+                     lease=None, reconcile=True, **cycle_args):
     if cycle is None:
         cycle = run_single_beta_cycle
-    report = cycle(config, **cycle_args)
-    event = _profile_event(config, report, now, session_id, git_commit)
-    if pending is None:
-        journal.append(account, [event])
-        journal.append(account, broker_journal_events(client, journal.read(account)))
+
+    def action():
+        return cycle(config, **cycle_args)
+
+    def persist(report):
+        if report is not None:
+            journal.append(account, [_profile_event(config, report, now, session_id, git_commit)])
+
+    if lease is not None:
+        report = lease.run_mutation(action, persist=persist)
     else:
-        pending.append(event)
+        report = action()
+        persist(report)
+    if reconcile:
+        journal.append(account, broker_journal_events(client, journal.read(account)))
     return report
 
 
-def run_adaptive_session(client, creds, profile, journal, account, completed_through, git_commit, *, lease=None):
+def run_adaptive_session(client, creds, profile, journal, account, completed_through, git_commit, *, lease=None,
+                         expiration=None):
     """Use the beta entry and protection paths under the launcher writer lease."""
     config = BetaSessionConfig(
         alpaca_key=creds.api_key, alpaca_secret=creds.secret_key,
@@ -210,13 +217,7 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
     next_cycle = None
     session_date = None
     outcomes = {}
-    pending = []
     market_timezone = ZoneInfo("America/New_York")
-
-    def evaluate(cfg, **kwargs):
-        if lease is None:
-            return run_single_beta_cycle(cfg, **kwargs)
-        return lease.run_mutation(lambda: run_single_beta_cycle(cfg, **kwargs))
 
     while True:
         try:
@@ -242,7 +243,7 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
             print("SESSION RUN RESULT: ABORTED | market_date_changed")
             return 1
         session_date = now.date()
-        records = _sync_profile_journal(journal, client, account, pending)
+        records = _sync_profile_journal(journal, client, account)
         if records is not None:
             if unconfirmed_submission(records):
                 print("SESSION PAUSED: reconcile the previous unconfirmed paper submission before restarting.")
@@ -251,32 +252,31 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
                              share_close_order_hashes=authorized_share_close_hashes(records))
         remaining = clock.next_close - now
         common = dict(profit_state=share_state, option_profit_state=option_state)
+        cycle = run_single_beta_cycle
+        entry_cycle = False
         if remaining <= timedelta(minutes=5):
-            report = run_profile_tick(config, client, journal, account, now, eod_only=True, cycle=evaluate,
-                                      session_id=session_id, git_commit=git_commit, pending=pending, **common)
+            cycle_args = {"eod_only": True}
         elif records is not None and remaining > timedelta(minutes=30) and (next_cycle is None or now >= next_cycle):
-            report = run_profile_tick(config, client, journal, account, now, completed_through=completed_through,
-                                      monitor_share_exits=True, cycle=evaluate, session_id=session_id, git_commit=git_commit,
-                                      pending=pending, **common)
+            cycle_args = {"completed_through": completed_through, "expiration": expiration, "monitor_share_exits": True}
+            entry_cycle = True
+        else:
+            cycle = monitor_beta_share_exits
+            cycle_args = {}
+        report = run_profile_tick(
+            config, client, journal, account, now, cycle=cycle, lease=lease, reconcile=False,
+            session_id=session_id, git_commit=git_commit, **common, **cycle_args,
+        )
+        if entry_cycle:
             interval = 1800 if report.status == "SUBMITTED" else 900
             next_cycle = now + timedelta(seconds=interval)
-        else:
-            def monitor():
-                return monitor_beta_share_exits(config, share_state, option_profit_state=option_state)
-            report = lease.run_mutation(monitor) if lease is not None else monitor()
-            if report:
-                pending.append(_profile_event(config, report, now, session_id, git_commit))
         if report:
             outcomes[report.status] = outcomes.get(report.status, 0) + 1
             print(f"PROFILE CYCLE: {report.status} | {report.reason}")
             if report.status == "SUBMISSION_UNCONFIRMED":
-                _sync_profile_journal(journal, client, account, pending)
                 print("SESSION PAUSED: reconcile the previous unconfirmed paper submission before restarting.")
                 return 2
-        if pending:
-            _sync_profile_journal(journal, client, account, pending)
         sleep(30)
-    records = _sync_profile_journal(journal, client, account, pending)
+    records = _sync_profile_journal(journal, client, account)
     if records is None:
         return 1
     trades = [row for row in completed_trades(records) if row.get("session_id") == session_id]
@@ -290,7 +290,7 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
     return 0
 
 
-def _run_account_session(repo_root, arguments, mode, completed_through, source_state):
+def _run_account_session(repo_root, arguments, mode, completed_through, source_state, *, expiration=None):
     creds = load_alpaca_credentials_from_environment()
     root = runtime_root(repo_root)
     client = create_paper_trading_client(creds.api_key, creds.secret_key, base_url=creds.base_url)
@@ -319,12 +319,11 @@ def _run_account_session(repo_root, arguments, mode, completed_through, source_s
                 print("SESSION START BLOCKED: invalid_autonomous_profile")
                 return 2
             if profile is None:
-                if mode == "profile":
-                    print("SESSION START BLOCKED: autonomous_profile_missing")
-                    return 2
-                return lease.run_mutation(lambda: autonomous_session.main(arguments))
+                print("SESSION START BLOCKED: autonomous_profile_missing")
+                return 2
             return run_adaptive_session(
-                client, creds, profile, journal, account, completed_through, source_state.git_commit, lease=lease,
+                client, creds, profile, journal, account, completed_through, source_state.git_commit,
+                lease=lease, expiration=expiration,
             )
     finally:
         client._session.close()
@@ -389,7 +388,8 @@ def run_logged_session(
         with redirect_stdout(tee), redirect_stderr(tee):
             try:
                 exit_code = (session_main(arguments) if session_main is not None else
-                             _run_account_session(Path(repo_root), arguments, mode, completed_through, source_state))
+                             _run_account_session(Path(repo_root), arguments, mode, completed_through, source_state,
+                                                  expiration=expiration))
             except KeyboardInterrupt:
                 print(
                     "SESSION RUN RESULT: INTERRUPTED | "
@@ -445,8 +445,8 @@ def main(argv=None) -> int:
         required=True,
         type=date.fromisoformat,
     )
-    parser.add_argument("--mode", choices=("profit_first", "profile"), default=None,
-                        help="Use the fixed profit-first policy or require a saved autonomous profile.")
+    parser.add_argument("--mode", choices=("profit_first", "profile"), default="profile",
+                        help="Require a saved autonomous profile (default) or explicitly use the fixed profit-first policy.")
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[2]

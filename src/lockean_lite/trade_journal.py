@@ -16,7 +16,7 @@ from alpaca.trading.enums import QueryOrderStatus
 from alpaca.trading.requests import GetOrdersRequest
 
 
-from lockean_lite.session_sync import file_guard
+from lockean_lite.session_sync import file_guard, sync_parent_directory
 
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -79,6 +79,7 @@ class TradeJournal:
             return
         if self.database_url:
             with self._database() as conn:
+                conn.execute("SET LOCAL synchronous_commit = on")
                 with conn.cursor() as cursor:
                     cursor.executemany(
                         "INSERT INTO lockean_beta_journal_v1 VALUES (%s, %s, %s::jsonb) ON CONFLICT DO NOTHING",
@@ -87,10 +88,9 @@ class TradeJournal:
         with _LOCK, file_guard(self.path.with_suffix(self.path.suffix + ".guard")):
             known = self._read_file(account)
             lines = [json.dumps(row, separators=(",", ":")) for key, row in rows.items() if key not in known]
-            if lines:
-                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
-                with os.fdopen(fd, "a+b") as stream:
+            fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
+            with os.fdopen(fd, "a+b") as stream:
+                if lines:
                     # A preceding crash can leave a short last line.
                     prefix = b""
                     if stream.seek(0, os.SEEK_END):
@@ -98,8 +98,10 @@ class TradeJournal:
                         if stream.read(1) != b"\n":
                             prefix = b"\n"
                     stream.write(prefix + ("\n".join(lines) + "\n").encode())
-                    stream.flush()
-                    os.fsync(stream.fileno())
+                # A retry may see bytes left by an earlier failed sync.
+                stream.flush()
+                os.fsync(stream.fileno())
+            sync_parent_directory(self.path)
 
 
 def _text(value):

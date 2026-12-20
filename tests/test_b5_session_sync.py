@@ -108,31 +108,36 @@ def test_cli_live_streamlit_owner_blocks_legacy_and_profile_modes(tmp_path, monk
     profile_runner.assert_not_called()
 
 
-def test_native_lock_recovers_a_terminated_process(tmp_path):
+@pytest.mark.parametrize("submitted", [False, True])
+def test_native_lock_recovers_a_terminated_process(tmp_path, submitted):
     from pathlib import Path
     import os
     import subprocess
     import sys
     import time
-    from lockean_lite.session_sync import SessionBusy, acquire_session, inspect_session
+    from lockean_lite.session_sync import ReconciliationRequired, SessionBusy, acquire_session, inspect_session, pending_mutation
 
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
     trigger = tmp_path / "end-process"
     program = """
 import os, sys, time
 from pathlib import Path
+from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.session_sync import acquire_session
 root = Path(sys.argv[1])
 lease = acquire_session(root, sys.argv[2], "cli")
+if sys.argv[3] == "1":
+    lease.run_mutation(lambda: BetaCycleReport("SUBMITTED", "paper_order_submitted", "Accepted", "buy"))
+(root / "ready").touch()
 deadline = time.monotonic() + 20
 while not (root / "end-process").exists() and time.monotonic() < deadline:
     time.sleep(.025)
 os._exit(0)
 """
-    with subprocess.Popen([sys.executable, "-c", program, str(tmp_path), ACCOUNT], env=env) as child:
+    with subprocess.Popen([sys.executable, "-c", program, str(tmp_path), ACCOUNT, str(int(submitted))], env=env) as child:
         try:
             deadline = time.monotonic() + 10
-            while (inspect_session(tmp_path, ACCOUNT) or {}).get("mode") != "cli":
+            while not (tmp_path / "ready").exists():
                 assert child.poll() is None and time.monotonic() < deadline
                 time.sleep(.025)
             with pytest.raises(SessionBusy):
@@ -140,14 +145,21 @@ os._exit(0)
         finally:
             trigger.touch()
             child.wait(timeout=25)
-    with acquire_session(tmp_path, ACCOUNT, "streamlit"):
+    with acquire_session(tmp_path, ACCOUNT, "streamlit") as lease:
         assert inspect_session(tmp_path, ACCOUNT)["mode"] == "streamlit"
+        if submitted:
+            assert pending_mutation(tmp_path, ACCOUNT)
+            with pytest.raises(ReconciliationRequired):
+                lease.run_mutation(lambda: pytest.fail("must reconcile before trading"))
+        else:
+            assert pending_mutation(tmp_path, ACCOUNT) is None
 
 
 def test_cli_profile_mode_uses_beta_and_publishes_completed_session(tmp_path, monkeypatch):
     from lockean_lite import session_launcher
-    from lockean_lite.session_sync import StrategyProfile, save_profile
+    from lockean_lite.session_sync import StrategyProfile, pending_mutation, save_profile
 
+    monkeypatch.delenv("LOCKEAN_SESSION_ROOT", raising=False)
     profile = StrategyProfile(resolve_strategy("auto_regime"), "options_with_sh", True)
     save_profile(tmp_path, ACCOUNT, profile)
     client = Mock()
@@ -168,7 +180,10 @@ def test_cli_profile_mode_uses_beta_and_publishes_completed_session(tmp_path, mo
     beta = Mock(return_value=BetaCycleReport("HOLD", "no_trade", "No trade", regime="ADX 20 ATR 2"))
     monkeypatch.setattr(session_launcher, "run_single_beta_cycle", beta)
     source = session_launcher.SourceState("a" * 40, "clean")
-    assert session_launcher._run_account_session(tmp_path, [], None, NOW.date(), source) == 0
+    expiration = NOW.date().replace(day=5)
+    assert session_launcher._run_account_session(tmp_path, [], None, NOW.date(), source, expiration=expiration) == 0
+    assert beta.call_args.kwargs["expiration"] == expiration
+    assert pending_mutation(tmp_path, ACCOUNT) is None
     cfg = beta.call_args.args[0]
     assert cfg.strategy == profile.strategy and cfg.instrument_mode == profile.instrument_mode
     assert cfg.share_position_cap == cfg.max_position_cap == 1
@@ -250,3 +265,102 @@ def test_reconciliation_acknowledges_exact_report_ids():
                "submission_ids": ["first"]}
     assert not unconfirmed_submission([first, checked])
     assert unconfirmed_submission([first, second, checked])
+
+
+
+def test_cli_submitted_order_retains_marker_when_journal_append_fails(tmp_path, monkeypatch):
+    from lockean_lite import session_launcher
+    from lockean_lite.session_sync import ReconciliationRequired, StrategyProfile, acquire_session, pending_mutation, save_profile
+
+    save_profile(tmp_path, ACCOUNT, StrategyProfile(resolve_strategy("auto_regime"), "options_with_sh", True))
+    client = Mock()
+    monkeypatch.setattr(session_launcher, "create_paper_trading_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(session_launcher, "configure_beta_alpaca_timeouts", Mock())
+    monkeypatch.setattr(session_launcher, "load_alpaca_credentials_from_environment", lambda: SimpleNamespace(
+        api_key="paper-key", secret_key="paper-secret", base_url="https://paper-api.alpaca.markets",
+    ))
+    client.get_account.return_value.id = "paper-account"
+    client.get_clock.side_effect = [
+        SimpleNamespace(is_open=True, timestamp=NOW, next_close=NOW.replace(hour=21)),
+        SimpleNamespace(is_open=False, timestamp=NOW.replace(hour=21), next_close=NOW.replace(hour=21)),
+    ]
+    monkeypatch.delenv("LOCKEAN_SESSION_ROOT", raising=False)
+    monkeypatch.delenv("LOCKEAN_JOURNAL_PATH", raising=False)
+    monkeypatch.delenv("LOCKEAN_JOURNAL_DATABASE_URL", raising=False)
+    monkeypatch.setattr(session_launcher, "sleep", Mock())
+    cycle = Mock(return_value=BetaCycleReport("SUBMITTED", "paper_order_submitted", "Accepted", "buy"))
+    monkeypatch.setattr(session_launcher, "run_single_beta_cycle", cycle)
+    checks = []
+
+    def interrupted_append(self, account, events):
+        if events:
+            checks.append(bool(pending_mutation(tmp_path, account)))
+            raise OSError("journal unavailable")
+
+    monkeypatch.setattr(TradeJournal, "append", interrupted_append)
+    code, _ = session_launcher.run_logged_session(
+        repo_root=tmp_path, day_number=1, completed_through=NOW.date(), expiration=NOW.date(),
+        now=NOW, mode="profile",
+    )
+    assert code != 0
+    cycle.assert_called_once()
+    assert checks and all(checks)
+    assert pending_mutation(tmp_path, ACCOUNT)
+    with acquire_session(tmp_path, ACCOUNT, "streamlit") as lease:
+        with pytest.raises(ReconciliationRequired):
+            lease.run_mutation(lambda: pytest.fail("must reconcile before trading"))
+
+
+@pytest.mark.parametrize("mode", [None, "profile", "profit_first"])
+@pytest.mark.parametrize("profile_state", ["missing", "corrupt", "other_account"])
+def test_launcher_requires_account_profile_unless_profit_first_is_explicit(tmp_path, monkeypatch, mode, profile_state):
+    from lockean_lite import session_launcher
+    from lockean_lite.session_sync import StrategyProfile, save_profile
+
+    if profile_state == "corrupt":
+        path = tmp_path / "config" / "active_strategy.json"
+        path.parent.mkdir()
+        path.write_text("{bad", encoding="utf-8")
+    elif profile_state == "other_account":
+        save_profile(tmp_path, journal_id("other"), StrategyProfile(resolve_strategy("auto_regime"), "options_with_sh", True))
+    monkeypatch.delenv("LOCKEAN_SESSION_ROOT", raising=False)
+    monkeypatch.delenv("LOCKEAN_JOURNAL_PATH", raising=False)
+    monkeypatch.delenv("LOCKEAN_JOURNAL_DATABASE_URL", raising=False)
+    client = Mock()
+    client.get_account.return_value.id = "paper-account"
+    monkeypatch.setattr(session_launcher, "create_paper_trading_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(session_launcher, "configure_beta_alpaca_timeouts", Mock())
+    monkeypatch.setattr(session_launcher, "load_alpaca_credentials_from_environment", lambda: SimpleNamespace(
+        api_key="paper-key", secret_key="paper-secret", base_url="https://paper-api.alpaca.markets",
+    ))
+    legacy = Mock(return_value=0)
+    adaptive = Mock(return_value=0)
+    monkeypatch.setattr(session_launcher.autonomous_session, "main", legacy)
+    monkeypatch.setattr(session_launcher, "run_adaptive_session", adaptive)
+    source = session_launcher.SourceState("a" * 40, "clean")
+    assert session_launcher._run_account_session(tmp_path, [], mode, NOW.date(), source) == (0 if mode == "profit_first" else 2)
+    assert legacy.call_count == int(mode == "profit_first")
+    adaptive.assert_not_called()
+
+
+def test_windows_wrapper_requires_profile_mode():
+    from pathlib import Path
+
+    wrapper = Path(__file__).resolve().parents[1] / "ops" / "windows" / "Run-LockeanLite.ps1"
+    launcher = wrapper.read_text(encoding="utf-8").split("& $python -m lockean_lite.session_launcher", 1)[1]
+    assert "--mode profile" in launcher.split("$runExit", 1)[0]
+
+
+
+def test_journal_retry_syncs_existing_event_after_prior_sync_failure(tmp_path, monkeypatch):
+    from lockean_lite import trade_journal
+
+    journal = TradeJournal(tmp_path / "journal.jsonl")
+    event = {"event_id": "accepted", "kind": "decision", "status": "SUBMITTED"}
+    fsync = Mock(side_effect=[OSError("sync failed"), None, None])
+    monkeypatch.setattr(trade_journal.os, "fsync", fsync)
+    with pytest.raises(OSError, match="sync failed"):
+        journal.append(ACCOUNT, [event])
+    assert journal.read(ACCOUNT)[0]["event_id"] == "accepted"
+    journal.append(ACCOUNT, [event])
+    assert fsync.call_count >= 2

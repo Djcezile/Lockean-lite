@@ -918,6 +918,23 @@ def _paper_writer(config):
         yield one_shot
 
 
+def _journal_paper_action(config, action, *, should_record=None):
+    def persist(report):
+        if report is not None and (should_record is None or should_record(report)):
+            return record_paper_report(config, report)
+
+    with _paper_writer(config) as lease:
+        report = lease.run_mutation(action, persist=persist)
+        if lease.mutation_token() is not None:
+            st.session_state.paper_reconciliation_required = True
+    return report
+
+
+def _refresh_paper_after_action(config):
+    if st.session_state.get("paper_connection") == "verified":
+        refresh_paper_connection(config)
+
+
 def _locked_paper_report():
     return BetaCycleReport("HOLD", "concurrent_session_active", "Another paper session controls this account.")
 
@@ -1336,16 +1353,17 @@ def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True,
             )
 
         try:
-            with _paper_writer(config) as lease:
-                report = lease.run_mutation(execute)
+            report = _journal_paper_action(config, execute)
         except SessionBusy:
             report = _locked_paper_report()
+            record_paper_report(config, report)
         except Exception:
             report = BetaCycleReport(
                 "SUBMISSION_UNCONFIRMED", "cycle_interrupted",
                 "The cycle was interrupted. Check Alpaca paper orders before retrying.",
             )
-    record_paper_report(config, report)
+            record_paper_report(config, report)
+    _refresh_paper_after_action(config)
     if rerun:
         st.rerun()
     return report
@@ -1378,7 +1396,10 @@ def append_journal_rows(rows) -> bool:
     try:
         store = session_journal()
         store.append(account, rows)
-        st.session_state.journal_rows = store.read(account)
+        records = store.read(account)
+        if not {row["event_id"] for row in rows} <= {row["event_id"] for row in records}:
+            raise ValueError("paper_journal_write_unverified")
+        st.session_state.journal_rows = records
         return True
     except Exception:
         st.session_state.journal_warning = "Trade history could not be saved or loaded. Paper safety checks are still active."
@@ -1451,9 +1472,12 @@ def observe_option_gain(order_ids, credit, instant):
 
 def flush_journal_rows(*rows):
     pending = st.session_state.pop("journal_pending", [])
-    if (pending or rows) and not append_journal_rows([*pending, *rows]) and st.session_state.get("journal_account"):
+    if not (pending or rows) or append_journal_rows([*pending, *rows]):
+        return True
+    if st.session_state.get("journal_account"):
         # Keep unsaved events in this browser session while the store is unavailable.
         st.session_state.journal_pending = [*pending, *rows]
+    return False
 
 
 def tuner_explanations(tuning):
@@ -1512,7 +1536,7 @@ def journal_decision_text(report):
     }.get(report.status, "No new trade was sent because a required check did not pass.")
 
 
-def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> None:
+def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> bool:
     records = st.session_state.get("live_decisions", ())
     metadata = {item.name for item in fields(report)}
     if {"git_commit_sha", "strategy_mode"}.issubset(metadata):
@@ -1526,7 +1550,7 @@ def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> N
     close_hashes = []
     if order_id and report.reason == "paper_share_close_submitted" and report.authority_status == "AUTHORIZED":
         close_hashes = [journal_id(value.strip()) for value in order_id.split(",") if value.strip()]
-    flush_journal_rows({
+    persisted = flush_journal_rows({
         "kind": "decision", "event_id": uuid4().hex, "at": now.isoformat(),
         "strategy": public_strategy_label(config), "strategy_key": strategy_history_key(config),
         "order": journal_id(order_id) if order_id else None, "status": report.status,
@@ -1536,8 +1560,7 @@ def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> N
     })
     if report.status == "SUBMISSION_UNCONFIRMED":
         st.session_state.paper_reconciliation_required = True
-    if st.session_state.get("paper_connection") == "verified":
-        refresh_paper_connection(config)
+    return persisted
 
 
 @st.fragment(run_every=30)
@@ -1831,11 +1854,14 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
     report = None
     if not cutoff:
         try:
-            with _paper_writer(config) as lease:
-                report = lease.run_mutation(lambda: beta_session.monitor_beta_share_exits(
+            report = _journal_paper_action(
+                config, lambda: beta_session.monitor_beta_share_exits(
                     with_journal_settings(config), protection,
                     option_profit_state=st.session_state.setdefault("option_profit_state", {}),
-                ))
+                ),
+                should_record=lambda report: report.status != "HOLD"
+                or bool(auto_session_breaker(session, market_open=True, report=report)),
+            )
         except (SessionBusy, OSError):
             stop_auto_session("Paper ownership or the last order could not be verified.")
             st.rerun()
@@ -1850,7 +1876,7 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
         if report.reason.startswith(("spread_", "pdt_")):
             st.warning(instrument_text(report.message))
         if report.status != "HOLD" or reason:
-            record_paper_report(config, report)
+            _refresh_paper_after_action(config)
         if reason:
             apply_breaker(session, report, reason)
             if not session.exit_only or "active_auto_session" not in st.session_state:
@@ -2011,11 +2037,14 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
                     raise ReconciliationRequired()
                 with acquire_session(root, account, "streamlit") as lease:
                     journal = session_journal()
+                    if not flush_journal_rows():
+                        raise ReconciliationRequired()
                     actual = tuple(sorted(pending_submission_ids(journal.read(account))))
                     if lease.mutation_token() != marker or actual != current[2]:
                         raise ReconciliationRequired()
                     journal.append(account, [{"kind": "submission_reconciled", "event_id": uuid4().hex,
-                                               "at": datetime.now(NEW_YORK).isoformat(), "submission_ids": list(actual)}])
+                                               "at": datetime.now(NEW_YORK).isoformat(), "submission_ids": list(actual),
+                                               "recovery_marker": marker}])
                     if marker is not None:
                         lease.clear_mutation(marker)
                     st.session_state.journal_rows = journal.read(account)
@@ -2047,11 +2076,10 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         reset_cycle_scheduling()
         with st.spinner("Requesting paper share closes…"):
             try:
-                with _paper_writer(config) as lease:
-                    report = lease.run_mutation(lambda: beta_session.flatten_beta_positions(config))
+                _journal_paper_action(config, lambda: beta_session.flatten_beta_positions(config))
             except (SessionBusy, OSError):
-                report = _locked_paper_report()
-        record_paper_report(config, report)
+                record_paper_report(config, _locked_paper_report())
+        _refresh_paper_after_action(config)
         st.rerun()
 
     if cancel.button(
@@ -2062,11 +2090,10 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         reset_cycle_scheduling()
         with st.spinner("Requesting paper order cancellations…"):
             try:
-                with _paper_writer(config) as lease:
-                    report = lease.run_mutation(lambda: beta_session.cancel_beta_open_orders(config))
+                _journal_paper_action(config, lambda: beta_session.cancel_beta_open_orders(config))
             except (SessionBusy, OSError):
-                report = _locked_paper_report()
-        record_paper_report(config, report)
+                record_paper_report(config, _locked_paper_report())
+        _refresh_paper_after_action(config)
         st.rerun()
 
     render_auto_session(config, blocked=blocked)

@@ -46,6 +46,15 @@ def _instant():
     return datetime.now(timezone.utc).isoformat()
 
 
+def sync_parent_directory(path):
+    if os.name != "nt":
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
 def _atomic_json(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
@@ -60,6 +69,7 @@ def _atomic_json(path, data):
             raise
     try:
         os.replace(temporary, path)
+        sync_parent_directory(path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -212,14 +222,22 @@ class SessionLease:
             raise ReconciliationRequired()
         self.path.with_suffix(".pending").unlink()
 
-    def run_mutation(self, action):
+    def run_mutation(self, action, *, persist=None):
+        """Keep recovery intent until any accepted broker action is journaled."""
+
         if self.stream.closed or self.mutation_token() is not None:
             raise ReconciliationRequired()
         token = uuid4().hex
         _atomic_json(self.path.with_suffix(".pending"), {"token": token, "started_at": _instant()})
         result = action()
-        uncertain = getattr(result, "status", None) == "SUBMISSION_UNCONFIRMED"
-        if not uncertain and (type(result) is not int or result == 0):
+        status = getattr(result, "status", None)
+        journaled = persist(result) is not False if persist is not None else False
+        requires_journal = status is not None and status != "HOLD"
+        if (
+            status != "SUBMISSION_UNCONFIRMED"
+            and (not requires_journal or journaled)
+            and (type(result) is not int or result == 0)
+        ):
             self.clear_mutation(token)
         return result
 

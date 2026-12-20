@@ -825,3 +825,37 @@ def test_cli_ownership_disables_live_orders_and_strategy_profile_round_trips(
     profile = load_profile(tmp_path, account)
     assert profile.strategy.base_rule_type == "auto_regime"
     assert profile.instrument_mode == "options_with_sh"
+
+
+
+@pytest.mark.parametrize("journal_fails", [False, True])
+def test_dashboard_submitted_order_marker_waits_for_journal(
+    tmp_path, monkeypatch, paper_telemetry_broker, journal_fails,
+):
+    from lockean_lite.session_sync import pending_mutation
+    from lockean_lite.trade_journal import TradeJournal
+
+    account = journal_id("paper-account")
+    observed = []
+    original_append = TradeJournal.append
+
+    def fail_after_submission(self, account_key, rows):
+        if any(row.get("status") == "SUBMITTED" for row in rows):
+            observed.append(pending_mutation(tmp_path, account_key))
+            if journal_fails:
+                raise OSError("journal unavailable")
+        return original_append(self, account_key, rows)
+
+    monkeypatch.setattr(TradeJournal, "append", fail_after_submission)
+    cycle = Mock(return_value=BetaCycleReport("SUBMITTED", "paper_order_submitted", "Accepted", "buy"))
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    app = open_demo()
+    app.session_state["paper_connection"] = "verified"
+    app.session_state["journal_account"] = account
+    app.run()
+    control(app.button, "Execute 1 Automated SPY Cycle (Paper)").click().run()
+    assert not app.exception
+    cycle.assert_called_once()
+    assert observed and observed[0]
+    assert pending_mutation(tmp_path, account) == (observed[0] if journal_fails else None)
+    assert control(app.button, "Execute 1 Automated SPY Cycle (Paper)").disabled == journal_fails
