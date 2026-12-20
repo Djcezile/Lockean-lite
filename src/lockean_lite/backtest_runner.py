@@ -127,7 +127,7 @@ def route_auto_regime(bars: tuple[MarketBar, ...]) -> tuple[str, str] | None:
         mode, label = "momentum_breakout", "Trending, volatility expanding"
     else:
         mode, label = "baseline_rule", "Steady trend"
-    return mode, f"Regime: {label} (ADX {adx:.1f}) → {STRATEGY_LABELS[mode]}"
+    return mode, f"Regime: {label} (ADX {adx:.1f}, ATR {atr[-1]:.2f}) → {STRATEGY_LABELS[mode]}"
 
 
 def evaluate_strategy_signal(

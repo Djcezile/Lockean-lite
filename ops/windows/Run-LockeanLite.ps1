@@ -160,6 +160,7 @@ public static class LockeanSystemAwake {
     $runnerStarted = Get-Date
     Write-Audit 'START: Launching approved Alpaca PAPER-only session runner.'
     & $python -m lockean_lite.session_launcher `
+        --mode profile `
         --day-number ([int]$plan.day_number) `
         --completed-through ([string]$plan.completed_through) `
         --expiration ([string]$plan.expiration) `

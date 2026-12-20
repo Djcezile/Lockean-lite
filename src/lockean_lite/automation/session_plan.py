@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time as market_time, timedelta
+from decimal import Decimal
 import json
 from pathlib import Path
 import re
@@ -76,7 +78,7 @@ class BetaExpiration:
 
 
 def resolve_beta_expiration(today: date, requested: date | None, read_calendar) -> BetaExpiration:
-    """Resolve a beta entry expiry without changing the scheduled planner."""
+    """Resolve a weekly expiry from verified exchange calendar evidence."""
     target = following_friday(today) if requested is None else requested
     if target < today or target.weekday() >= 5:
         raise PlanError("option_expiration_invalid")
@@ -145,9 +147,10 @@ def _beta_calendar_instant(value, day):
 def make_plan(
     today: date,
     market_dates: set[date],
-    available_expirations: set[date],
+    available_expirations: set[date] | Callable[[date], set[date]],
     log_directory: Path,
     *,
+    read_calendar=None,
     market_open: str | None = None,
     market_close: str | None = None,
 ) -> dict:
@@ -162,8 +165,13 @@ def make_plan(
     if not previous:
         raise PlanError("previous_market_session_unavailable")
 
-    target = following_friday(today)
-    if target not in available_expirations:
+    if read_calendar is None:
+        raise PlanError("option_calendar_unverified")
+    target = resolve_beta_expiration(today, None, read_calendar).expiration
+    if target == today:
+        raise PlanError("swing_same_day_expiration_blocked")
+    listed = available_expirations(target) if callable(available_expirations) else available_expirations
+    if target not in listed:
         raise PlanError("spy_target_expiration_unverified")
 
     result = {
@@ -270,38 +278,44 @@ def broker_plan(today: date, log_directory: Path) -> dict:
     )
 
     client = create_paper_trading_client_from_environment()
-    calendar = tuple(
-        client.get_calendar(
-            GetCalendarRequest(start=today - timedelta(days=21), end=today)
+    def read_calendar(start, end):
+        return client.get_calendar(GetCalendarRequest(start=start, end=end))
+
+    def listed_expirations(target):
+        contracts = client.get_option_contracts(
+            GetOptionContractsRequest(
+                underlying_symbols=["SPY"], expiration_date=target, type=ContractType.CALL, limit=100,
+            )
         )
-    )
+        listed = set()
+        symbols = set()
+        for contract in contracts.option_contracts:
+            try:
+                symbol = contract.symbol
+                strike = Decimal(str(contract.strike_price))
+                if (
+                    contract.expiration_date != target or contract.underlying_symbol != "SPY"
+                    or contract.type != ContractType.CALL or type(contract.tradable) is not bool
+                    or not re.fullmatch(rf"SPY{target:%y%m%d}C[0-9]{{8}}", symbol)
+                    or not strike.is_finite() or strike <= 0 or strike * 1000 != int(symbol[10:])
+                    or symbol in symbols
+                ):
+                    raise ValueError
+            except (AttributeError, ArithmeticError, TypeError, ValueError) as error:
+                raise PlanError("option_contract_metadata_invalid") from error
+            symbols.add(symbol)
+            if contract.tradable:
+                listed.add(target)
+        return listed
+
+    calendar = tuple(read_calendar(today - timedelta(days=21), today))
     market_dates = {_as_date(item.date) for item in calendar}
     session = market_session_from_calendar(today, calendar)
-
-    if session["status"] == "CLOSED":
-        return make_plan(today, market_dates, set(), log_directory)
-
-    target = following_friday(today)
-    contracts = client.get_option_contracts(
-        GetOptionContractsRequest(
-            underlying_symbols=["SPY"],
-            expiration_date=target,
-            type=ContractType.CALL,
-            limit=100,
-        )
-    )
-    available_expirations = {
-        _as_date(contract.expiration_date)
-        for contract in contracts.option_contracts
-        if getattr(contract, "tradable", False)
-    }
     return make_plan(
-        today,
-        market_dates,
-        available_expirations,
-        log_directory,
-        market_open=session["market_open"],
-        market_close=session["market_close"],
+        today, market_dates, listed_expirations, log_directory,
+        read_calendar=read_calendar,
+        market_open=session.get("market_open"),
+        market_close=session.get("market_close"),
     )
 
 
@@ -323,9 +337,9 @@ def retry_broker_plan(
     for attempt in range(1, max_attempts + 1):
         try:
             plan = broker_runner(today, log_directory)
-        except PlanError:
-            raise
         except Exception as error:
+            if isinstance(error, PlanError) and str(error) != "option_provider_error":
+                raise
             if attempt >= max_attempts:
                 raise BrokerUnavailable(attempt) from error
             sleep_fn(delay_seconds)

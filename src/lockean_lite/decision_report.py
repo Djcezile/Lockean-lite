@@ -224,3 +224,4 @@ class BetaCycleReport:
     receipt_fingerprint: str | None = None
     git_commit_sha: str | None = None
     strategy_mode: str | None = None
+    proposal: dict | None = None
