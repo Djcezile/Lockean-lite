@@ -1,7 +1,7 @@
 """Account-scoped paper journal, broker reconciliation, and option tuning."""
 from collections import defaultdict, deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -16,6 +16,8 @@ from alpaca.trading.enums import QueryOrderStatus
 from alpaca.trading.requests import GetOrdersRequest
 
 
+from lockean_lite.backtest_runner import resolve_strategy
+from lockean_lite.risk_policy import SessionEquity, positive_decimal
 from lockean_lite.session_sync import file_guard, sync_parent_directory
 
 
@@ -34,6 +36,13 @@ _EXIT_REASONS = {
 
 def journal_id(value):
     return sha256(str(value).encode()).hexdigest()
+
+
+def strategy_journal_key(config):
+    strategy = config.strategy
+    if strategy is None or strategy == resolve_strategy(config.signal_mode):
+        return config.signal_mode
+    return journal_id(json.dumps(asdict(strategy), sort_keys=True))
 
 
 class TradeJournal:
@@ -72,6 +81,20 @@ class TradeJournal:
                     if isinstance(row, dict) and row.get("version") == 1 and row.get("account") == account:
                         events[row["event_id"]] = row
         return events
+
+    def session_equity(self, account, market_date, *, observed_equity=None):
+        """Use the first durable, verified balance for this account and trading date."""
+        event_id = f"session-equity:{market_date.isoformat()}"
+        rows = self.read(account)
+        if not any(row["event_id"] == event_id for row in rows) and positive_decimal(observed_equity) is not None:
+            self.append(account, [{
+                "kind": "session_equity", "event_id": event_id,
+                "at": datetime.now(timezone.utc).isoformat(), "equity": str(observed_equity),
+            }])
+            rows = self.read(account)
+        row = next((row for row in rows if row["event_id"] == event_id and row["kind"] == "session_equity"), None)
+        amount = positive_decimal(row.get("equity")) if row is not None else None
+        return SessionEquity(account, market_date, amount) if amount is not None else None
 
     def append(self, account, events):
         rows = {event["event_id"]: {**event, "account": account, "version": 1} for event in events}

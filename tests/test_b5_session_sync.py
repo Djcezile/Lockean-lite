@@ -39,13 +39,22 @@ def test_stale_pid_is_recovered(tmp_path, monkeypatch, caplog):
     assert "stale_session_lock_recovered" in caplog.text
 
 
+def _profile(**changes):
+    from lockean_lite.beta_session import BetaSessionConfig
+    from lockean_lite.session_sync import StrategyProfile
+
+    return StrategyProfile.from_config(resolve_strategy("auto_regime"), BetaSessionConfig(**changes))
+
+
 def test_strategy_profile_round_trip_and_corruption(tmp_path):
     from lockean_lite.session_sync import StrategyProfile, load_profile, save_profile
 
-    profile = StrategyProfile(resolve_strategy("auto_regime"), "options_with_sh", True)
+    profile = _profile()
     save_profile(tmp_path, ACCOUNT, profile)
     assert load_profile(tmp_path, ACCOUNT) == profile
-    assert load_profile(tmp_path, journal_id("other")) is None
+    from lockean_lite.session_sync import ProfileValidationError
+    with pytest.raises(ProfileValidationError, match="autonomous_profile_account_mismatch"):
+        load_profile(tmp_path, journal_id("other"))
     (tmp_path / "config" / "active_strategy.json").write_text("{invalid")
     with pytest.raises(ValueError, match="invalid_autonomous_profile"):
         load_profile(tmp_path, ACCOUNT)
@@ -160,10 +169,12 @@ def test_cli_profile_mode_uses_beta_and_publishes_completed_session(tmp_path, mo
     from lockean_lite.session_sync import StrategyProfile, pending_mutation, save_profile
 
     monkeypatch.delenv("LOCKEAN_SESSION_ROOT", raising=False)
-    profile = StrategyProfile(resolve_strategy("auto_regime"), "options_with_sh", True)
+    profile = _profile(max_position_cap=6, share_position_cap=71, max_open_option_tranches=2,
+                       maximum_allowed_loss=275, daily_loss_halt=630, execution_style="pdt_swing",
+                       option_stop_loss_pct=31, enable_auto_tuning=False)
     save_profile(tmp_path, ACCOUNT, profile)
     client = Mock()
-    client.get_account.return_value.id = "paper-account"
+    client.get_account.return_value = SimpleNamespace(id="paper-account", equity="21000")
     client.get_clock.side_effect = [
         SimpleNamespace(is_open=True, timestamp=NOW, next_close=NOW.replace(hour=21)),
         SimpleNamespace(is_open=False, timestamp=NOW.replace(hour=21), next_close=NOW.replace(hour=21)),
@@ -186,12 +197,19 @@ def test_cli_profile_mode_uses_beta_and_publishes_completed_session(tmp_path, mo
     assert pending_mutation(tmp_path, ACCOUNT) is None
     cfg = beta.call_args.args[0]
     assert cfg.strategy == profile.strategy and cfg.instrument_mode == profile.instrument_mode
-    assert cfg.share_position_cap == cfg.max_position_cap == 1
+    assert cfg.share_position_cap == 71 and cfg.max_position_cap == 6
+    assert cfg.max_open_option_tranches == 2 and cfg.option_stop_loss_pct == 31
+    assert cfg.maximum_allowed_loss == 275 and cfg.daily_loss_halt == 630
+    assert cfg.risk_policy_version == 2 and not cfg.enable_auto_tuning
     assert beta.call_args.kwargs["monitor_share_exits"]
     rows = TradeJournal(tmp_path / "data" / "session_journal.jsonl").read(ACCOUNT)
-    assert [row["kind"] for row in rows] == ["decision", "session"]
-    assert rows[0]["regime"] == "ADX 20 ATR 2"
-    assert rows[0]["session_id"] == rows[1]["session_id"]
+    assert [row["kind"] for row in rows] == ["session_equity", "session_effective_config", "decision", "session"]
+    effective, decision = rows[1:3]
+    assert decision["regime"] == "ADX 20 ATR 2"
+    assert effective["session_id"] == decision["session_id"] == rows[3]["session_id"]
+    assert effective["reference_equity"] == {"current": "21000", "session_start": "21000"}
+    assert effective["effective_settings"]["per_proposal_max_loss"] == "275.00"
+    assert "paper-test-key" not in str(effective) and "paper-test-secret" not in str(effective)
 
 
 
@@ -208,7 +226,7 @@ def test_cli_uncertain_submission_stops_later_paper_mutations(tmp_path, monkeypa
         SimpleNamespace(is_open=False, timestamp=NOW.replace(hour=21), next_close=NOW.replace(hour=21)),
     ]
     creds = SimpleNamespace(api_key="paper-key", secret_key="paper-secret")
-    profile = StrategyProfile(resolve_strategy("auto_regime"), "options_with_sh", True)
+    profile = _profile()
     beta = Mock(return_value=BetaCycleReport("SUBMISSION_UNCONFIRMED", "paper_submission_unconfirmed", "Ambiguous"))
     monitor = Mock(return_value=None)
     monkeypatch.setattr(session_launcher, "run_single_beta_cycle", beta)
@@ -218,9 +236,10 @@ def test_cli_uncertain_submission_stops_later_paper_mutations(tmp_path, monkeypa
     assert session_launcher.run_adaptive_session(client, creds, profile, journal, ACCOUNT, NOW.date(), None) == 2
     beta.assert_called_once()
     monitor.assert_not_called()
-    assert journal.read(ACCOUNT)[0]["status"] == "SUBMISSION_UNCONFIRMED"
+    row = next(row for row in journal.read(ACCOUNT) if row["kind"] == "decision")
+    assert row["status"] == "SUBMISSION_UNCONFIRMED"
     assert unconfirmed_submission(journal.read(ACCOUNT))
-    submission_id = journal.read(ACCOUNT)[0]["event_id"]
+    submission_id = row["event_id"]
     journal.append(ACCOUNT, [{"kind": "submission_reconciled", "event_id": "manual-check",
                               "at": NOW.replace(minute=1).isoformat(), "submission_ids": [submission_id]}])
     assert not unconfirmed_submission(journal.read(ACCOUNT))
@@ -272,7 +291,7 @@ def test_cli_submitted_order_retains_marker_when_journal_append_fails(tmp_path, 
     from lockean_lite import session_launcher
     from lockean_lite.session_sync import ReconciliationRequired, StrategyProfile, acquire_session, pending_mutation, save_profile
 
-    save_profile(tmp_path, ACCOUNT, StrategyProfile(resolve_strategy("auto_regime"), "options_with_sh", True))
+    save_profile(tmp_path, ACCOUNT, _profile())
     client = Mock()
     monkeypatch.setattr(session_launcher, "create_paper_trading_client", lambda *args, **kwargs: client)
     monkeypatch.setattr(session_launcher, "configure_beta_alpaca_timeouts", Mock())
@@ -293,10 +312,12 @@ def test_cli_submitted_order_retains_marker_when_journal_append_fails(tmp_path, 
     checks = []
 
     def interrupted_append(self, account, events):
-        if events:
+        if any(event.get("status") == "SUBMITTED" for event in events):
             checks.append(bool(pending_mutation(tmp_path, account)))
             raise OSError("journal unavailable")
+        return original_append(self, account, events)
 
+    original_append = TradeJournal.append
     monkeypatch.setattr(TradeJournal, "append", interrupted_append)
     code, _ = session_launcher.run_logged_session(
         repo_root=tmp_path, day_number=1, completed_through=NOW.date(), expiration=NOW.date(),
@@ -322,7 +343,7 @@ def test_launcher_requires_account_profile_unless_profit_first_is_explicit(tmp_p
         path.parent.mkdir()
         path.write_text("{bad", encoding="utf-8")
     elif profile_state == "other_account":
-        save_profile(tmp_path, journal_id("other"), StrategyProfile(resolve_strategy("auto_regime"), "options_with_sh", True))
+        save_profile(tmp_path, journal_id("other"), _profile())
     monkeypatch.delenv("LOCKEAN_SESSION_ROOT", raising=False)
     monkeypatch.delenv("LOCKEAN_JOURNAL_PATH", raising=False)
     monkeypatch.delenv("LOCKEAN_JOURNAL_DATABASE_URL", raising=False)
@@ -364,3 +385,41 @@ def test_journal_retry_syncs_existing_event_after_prior_sync_failure(tmp_path, m
     assert journal.read(ACCOUNT)[0]["event_id"] == "accepted"
     journal.append(ACCOUNT, [event])
     assert fsync.call_count >= 2
+
+
+
+def test_b6_profile_rejects_legacy_without_substituting_settings(tmp_path):
+    from lockean_lite import session_sync
+
+    path = tmp_path / "config" / "active_strategy.json"
+    path.parent.mkdir()
+    path.write_text('{"version":1,"accounts":{}}', encoding="utf-8")
+    assert hasattr(session_sync, "ProfileValidationError")
+    with pytest.raises(session_sync.ProfileValidationError, match="^autonomous_profile_upgrade_required$"):
+        session_sync.load_profile(tmp_path, ACCOUNT)
+
+
+
+def test_b6_cli_keeps_protective_monitoring_when_eod_auto_flatten_is_off(tmp_path, monkeypatch):
+    from lockean_lite import session_launcher
+
+    client = Mock()
+    client.get_account.return_value.equity = "97000"
+    client.get_orders.return_value = []
+    actual_close = NOW.replace(hour=21)
+    client.get_clock.side_effect = [
+        SimpleNamespace(is_open=True, timestamp=actual_close.replace(hour=20, minute=58), next_close=actual_close),
+        SimpleNamespace(is_open=False, timestamp=actual_close, next_close=actual_close),
+    ]
+    cycle = Mock(return_value=BetaCycleReport("HOLD", "auto_flatten_disabled", "Exit disabled"))
+    monitor = Mock(return_value=None)
+    monkeypatch.setattr(session_launcher, "run_single_beta_cycle", cycle)
+    monkeypatch.setattr(session_launcher, "monitor_beta_share_exits", monitor)
+    monkeypatch.setattr(session_launcher, "sleep", Mock())
+    creds = SimpleNamespace(api_key="paper-key", secret_key="paper-secret")
+    assert session_launcher.run_adaptive_session(
+        client, creds, _profile(auto_flatten_eod=False), TradeJournal(tmp_path / "journal.jsonl"),
+        ACCOUNT, NOW.date(), None,
+    ) == 0
+    cycle.assert_not_called()
+    monitor.assert_called_once()

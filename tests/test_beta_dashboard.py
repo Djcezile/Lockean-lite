@@ -284,6 +284,8 @@ def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monke
 @pytest.mark.parametrize("missing_fields", [
     {"signal_mode", "share_position_cap"},
     {"share_close_account", "share_close_order_hashes"},
+    {"risk_sizing_mode", "risk_policy_version", "session_equity", "per_proposal_equity_pct",
+     "daily_loss_equity_pct", "enable_auto_tuning"},
 ])
 def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch, missing_fields):
     from copy import copy
@@ -875,3 +877,46 @@ def test_dashboard_submitted_order_marker_waits_for_journal(
     assert observed and observed[0]
     assert pending_mutation(tmp_path, account) == (observed[0] if journal_fails else None)
     assert control(app.button, "Execute 1 Automated SPY Cycle (Paper)").disabled == journal_fails
+
+
+
+def test_b6_dashboard_saves_percent_profile_for_cli(monkeypatch, tmp_path):
+    from lockean_lite.session_sync import load_profile
+
+    monkeypatch.setenv("LOCKEAN_ENABLE_AUTONOMOUS_PROFILE", "1")
+    app = open_demo()
+    account = journal_id("paper-account")
+    app.session_state["paper_connection"] = "verified"
+    app.session_state["journal_account"] = account
+    app.session_state["risk_equity_sample"] = (Decimal("97000"), datetime.now(timezone.utc))
+    app.run()
+    control(app.radio, "How to set risk").set_value("equity_pct").run()
+    assert any("$970.00 max per trade" in item.value for item in app.caption)
+    assert any("fast price jump" in item.value for item in app.caption)
+    control(app.slider, "Daily loss limit (% of starting balance)").set_value(3.0).run()
+    control(app.slider, "Position Cap").set_value(7).run()
+    control(app.button, "Save as Autonomous Profile").click().run()
+    assert not app.exception
+    saved = load_profile(tmp_path, account)
+    assert saved.risk_sizing_mode == "equity_pct"
+    assert saved.per_proposal_equity_pct == Decimal("1")
+    assert saved.daily_loss_equity_pct == Decimal("3")
+    assert saved.max_position_cap == 7
+    assert saved.config_settings()["risk_policy_version"] == 2
+    assert any(item.label == "Saved auto-trading plan" for item in app.expander)
+
+
+
+def test_b6_upgrade_requires_rearming_before_new_risk_limits(monkeypatch):
+    cycle = Mock()
+    monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
+    app = open_demo()
+    app.session_state["paper_connection"] = "verified"
+    app.session_state["journal_account"] = journal_id("paper-account")
+    app.session_state["risk_policy_v2_ready"] = False
+    app.session_state["queued_paper_cycle"] = datetime.now(timezone.utc)
+    app.run()
+    assert not app.exception
+    assert "queued_paper_cycle" not in app.session_state
+    assert any("Review the new paper risk settings" in item.value for item in app.warning)
+    cycle.assert_not_called()

@@ -34,7 +34,7 @@ import re
 import subprocess
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import lru_cache
 from html import escape
@@ -64,13 +64,14 @@ from lockean_lite.beta_session import (
 )
 from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.forward_ledger import load_ledger
+from lockean_lite.risk_policy import fresh_equity, positive_decimal, resolve_config_budgets
 from lockean_lite.session_sync import (
-    ReconciliationRequired, SessionBusy, StrategyProfile, acquire_session, inspect_session_state,
-    runtime_root, save_profile,
+    PROFILE_SCHEMA_VERSION, ProfileValidationError, ReconciliationRequired, SessionBusy, StrategyProfile,
+    acquire_session, inspect_session_state, load_profile, runtime_root, save_profile,
 )
 from lockean_lite.trade_journal import (
     TradeJournal, authorized_share_close_hashes, broker_journal_events, completed_trades, csv_text,
-    journal_id, latest_broker_records, pending_submission_ids, trade_breakdown, tune_options, unconfirmed_submission,
+    journal_id, latest_broker_records, pending_submission_ids, strategy_journal_key, trade_breakdown, tune_options, unconfirmed_submission,
 )
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 
@@ -344,6 +345,8 @@ PLAIN_DECISIONS = {
     "stop_loss_exit_pending": "New entries pause while a stop-loss order is open.",
     "pdt_day_trade_limit_reached": "Lockean’s day-trade budget is exhausted. A same-day close can remain open overnight.",
     "pdt_history_unavailable": "Alpaca order history did not establish the remaining day-trade budget.",
+    "invalid_or_unavailable_equity": "We could not verify your paper balance. New trades are paused. Existing trades can still be closed.",
+    "equity_risk_budget_decreased": "Your balance went down and lowered the amount available for this trade. We’ll check again next cycle.",
     "opening_option_entry_cooldown": "New option spreads pause during the opening cooldown.",
     "bullish_intraday_put_block": "Bear put blocked because SPY is above its session average and its short-term trend is rising.",
     "intraday_put_guard_unavailable": "Bear put held because current SPY trend data is unavailable.",
@@ -805,11 +808,19 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
             ),
             unsafe_allow_html=True,
         )
+    proposal_amount = money(config.maximum_allowed_loss)
+    daily_amount = "-" + money(config.daily_loss_halt)
+    if getattr(config, "risk_sizing_mode", "fixed_dollars") == "equity_pct":
+        try:
+            budgets = _risk_preview(config)
+            proposal_amount, daily_amount = money(budgets.per_proposal_max_loss), "-" + money(budgets.daily_loss_halt)
+        except ValueError:
+            proposal_amount = daily_amount = "Balance needed"
     with c2:
         st.markdown(
             tile(
                 "Per-Proposal Max Loss",
-                money(config.maximum_allowed_loss),
+                proposal_amount,
                 "Enforced by Lockean Authority",
                 GREEN,
             ),
@@ -819,7 +830,7 @@ def render_paper_telemetry(config: BetaSessionConfig) -> None:
         st.markdown(
             tile(
                 "Daily Loss Halt",
-                "-" + money(config.daily_loss_halt),
+                daily_amount,
                 "Blocks additional entries",
                 RED,
             ),
@@ -956,17 +967,20 @@ def clear_paper_session() -> None:
     reset_cycle_scheduling()
     for name in ("history_checked", "equity_ticks", "equity_day", "managed_units", "paper_day_trade_status", "paper_daily_stop_losses", "paper_connection", "paper_telemetry", "paper_market_news", "share_profit_state", "option_profit_state", "live_decisions", "backtest_result",
                  "journal_account", "journal_rows", "journal_checked_at", "journal_warning", "journal_ranges", "journal_pending",
-                 "stop_loss_reset_at", "paper_reconciliation_required", "paper_reconciliation_snapshot"):
+                 "stop_loss_reset_at", "paper_reconciliation_required", "paper_reconciliation_snapshot",
+                 "risk_equity_sample", "risk_session_equity"):
         st.session_state.pop(name, None)
 
 
 def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
     st.session_state.pop("paper_telemetry", None)
+    st.session_state.pop("risk_equity_sample", None)
     st.session_state.pop("paper_day_trade_status", None)
     st.session_state.pop("paper_daily_stop_losses", None)
     st.session_state.paper_connection = "checking"
     try:
         with paper_client(config) as client:
+            observed_at = datetime.now(timezone.utc)
             account = client.get_account()
             if not isinstance(account.id, (str, UUID)) or not account.id:
                 raise ValueError("missing paper account id")
@@ -992,6 +1006,16 @@ def refresh_paper_connection(config: BetaSessionConfig, *, clock=None) -> None:
             if not isinstance(instant, datetime) or instant.utcoffset() is None:
                 instant = datetime.now(NEW_YORK)
             instant = instant.astimezone(NEW_YORK)
+            observed = fresh_equity(getattr(account, "equity", None), observed_at, datetime.now(timezone.utc))
+            st.session_state.risk_equity_sample = (observed, observed_at)
+            reference = st.session_state.get("risk_session_equity")
+            if clock.is_open and (reference is None or reference.market_date != instant.date()):
+                try:
+                    st.session_state.risk_session_equity = session_journal().session_equity(
+                        account_key, instant.date(), observed_equity=observed,
+                    )
+                except Exception:
+                    st.session_state.pop("risk_session_equity", None)
             record_equity(client, snapshot, instant)
             try:
                 st.session_state.paper_daily_stop_losses = beta_session.read_daily_stop_loss_status(
@@ -1032,6 +1056,65 @@ def set_daily_stop_limit(widget_key):
     cancel_queued_cycle()
 
 
+B6_RISK_FIELDS = {
+    "risk_policy_version", "risk_sizing_mode", "per_proposal_equity_pct", "daily_loss_equity_pct",
+    "session_equity", "enable_auto_tuning",
+}
+RISK_BUDGET_DISCLOSURE = (
+    "These are target limits. A fast price jump or a fill at a worse price can make losses larger."
+)
+_SIMPLE_RISK_OVERRIDES = {
+    "per_proposal_ceiling_clamped": "The per-trade amount was reduced to the app’s safety limit.",
+    "daily_loss_ceiling_clamped": "The daily loss amount was reduced to the app’s safety limit.",
+    "active_day_trading_ineligible": "Small-account protection applies until your verified balance is at least $25,000.",
+    "invalid_or_unavailable_equity": "Refresh your paper account. New trades need a current balance and a recorded session balance.",
+    "active_share_exit_defaults": "Active day trading uses its existing quicker exit settings for fund shares.",
+    "risk_budget_below_cent": "The calculated amount is below one cent. Increase the amount before opening a trade.",
+}
+
+
+def _risk_preview(config, *, projection=False):
+    equity, observed_at = st.session_state.get("risk_equity_sample", (None, None))
+    reference = st.session_state.get("risk_session_equity")
+    if reference and (reference.account != st.session_state.get("journal_account")
+                      or reference.market_date != datetime.now(NEW_YORK).date()):
+        reference = None
+    start = reference.equity if reference else (equity if projection else None)
+    return resolve_config_budgets(config, equity, observed_at, datetime.now(timezone.utc), start)
+
+
+def render_risk_preview(config):
+    if config.risk_sizing_mode != "equity_pct":
+        return
+    try:
+        budgets = _risk_preview(config)
+        projection = False
+    except ValueError:
+        try:
+            budgets = _risk_preview(config, projection=True)
+            projection = True
+        except ValueError as error:
+            code = str(error)
+            st.caption(code if advanced_mode() else _SIMPLE_RISK_OVERRIDES.get(code, "Verify your paper balance to preview the dollar amounts."))
+            st.caption(RISK_BUDGET_DISCLOSURE)
+            return
+    equity = budgets.current_equity
+    requested = equity * config.per_proposal_equity_pct / 100
+    prefix = f"{config.per_proposal_equity_pct}% of your {money(equity)} balance"
+    if "per_proposal_ceiling_clamped" in budgets.active_overrides:
+        st.caption(f"{prefix} is {money(requested)}. The max per trade is capped at {money(budgets.per_proposal_max_loss)}.")
+    else:
+        st.caption(f"{prefix} = {money(budgets.per_proposal_max_loss)} max per trade.")
+    if projection:
+        st.caption("The daily amount will appear after the first verified balance is recorded during the session.")
+    else:
+        st.caption(f"Daily loss limit is {money(budgets.daily_loss_halt)} using your {money(budgets.session_start_equity)} session-start balance.")
+    for code in budgets.active_overrides:
+        if not projection or code != "daily_loss_ceiling_clamped":
+            st.caption(code if advanced_mode() else _SIMPLE_RISK_OVERRIDES[code])
+    st.caption(RISK_BUDGET_DISCLOSURE)
+
+
 def sidebar_controls() -> BetaSessionConfig:
     with st.sidebar:
         st.markdown(f'<div class="workspace-brand">{brand_logo(32, decorative=True)}Lockean Lite</div>',
@@ -1054,17 +1137,37 @@ def sidebar_controls() -> BetaSessionConfig:
                 help="Equity below $25,000 always uses Lockean’s five-session day-trade limit.",
             )
         st.subheader("Risk Limits")
+        if not st.session_state.get("risk_policy_v2_ready"):
+            was_armed = st.session_state.get("active_auto_session") or st.session_state.get("queued_paper_cycle")
+            reset_cycle_scheduling()
+            st.session_state.risk_policy_v2_ready = True
+            if was_armed:
+                st.warning("Review the new paper risk settings before starting or queuing another cycle.")
         if not st.session_state.get("share_pyramid_v1"):
             reset_cycle_scheduling()
             st.session_state.share_pyramid_v1 = True
         if not st.session_state.get("daily_loss_slider_v2"):
             reset_cycle_scheduling()
             st.session_state.daily_loss_slider_v2 = True
+        risk_modes = {"fixed_dollars": "Set Risk in Dollars ($)", "equity_pct": "Set Risk as % of Account"}
+        risk_mode = "fixed_dollars"
+        supports_risk_policy = B6_RISK_FIELDS.issubset(BetaSessionConfig.__dataclass_fields__)
+        if supports_risk_policy:
+            risk_mode = st.radio("How to set risk" if not advanced_mode() else "Risk sizing mode",
+                                 tuple(risk_modes), format_func=risk_modes.__getitem__, on_change=reset_cycle_scheduling)
+        proposal_pct, daily_pct = 1.0, 2.0
+        if risk_mode == "equity_pct":
+            proposal_pct = st.slider("Max per trade (% of balance)", 0.01, 100.0, 1.0, step=0.01,
+                                     on_change=cancel_queued_cycle)
+            daily_pct = st.slider("Daily loss limit (% of starting balance)", 0.01, 100.0, 2.0, step=0.01,
+                                  on_change=cancel_queued_cycle)
         proposal_loss = st.slider(
             "Per-Proposal Max Loss", 25, 5000, 150, step=5, format="$%d", on_change=cancel_queued_cycle,
+            disabled=risk_mode == "equity_pct",
             help="Caps total debit for a spread or principal for a share entry.",
         )
-        daily_loss = st.slider("Daily Loss Halt", 50, 10000, 750, step=50, format="$%d", on_change=cancel_queued_cycle)
+        daily_loss = st.slider("Daily Loss Halt", 50, 10000, 750, step=50, format="$%d", on_change=cancel_queued_cycle,
+                               disabled=risk_mode == "equity_pct")
         if not st.session_state.get("share_profit_controls_v1"):
             reset_cycle_scheduling()
             st.session_state.share_profit_controls_v1 = True
@@ -1086,7 +1189,9 @@ def sidebar_controls() -> BetaSessionConfig:
             telemetry = st.session_state.get("paper_telemetry")
             default_stops = 1
             if telemetry and hasattr(beta_session, "execution_profile") and hasattr(defaults, "max_daily_stop_losses"):
-                profile = beta_session.execution_profile(replace(defaults, execution_style=style), telemetry[0].equity)
+                profile = beta_session.execution_profile(
+                    replace(defaults, execution_style=style), positive_decimal(telemetry[0].equity) or Decimal(0),
+                )
                 default_stops = profile.max_daily_stop_losses
             override = st.session_state.get("daily_stop_limit_override")
             stop_key = f"daily_stop_limit_{default_stops}"
@@ -1176,11 +1281,18 @@ def sidebar_controls() -> BetaSessionConfig:
             config = replace(config, allow_short=allow_short)
         if hasattr(config, "require_profit_first_trend"):
             config = replace(config, require_profit_first_trend=require_trend)
-        st.toggle(
+        auto_tuning = st.toggle(
             "Auto-Adjust Strategy Settings", value=True, key="enable_strategy_tuning",
             on_change=cancel_queued_cycle,
             help="Uses at least eight eligible completed trades to adjust option settings. Your safety limits still apply.",
         )
+        if supports_risk_policy:
+            config = replace(config, risk_policy_version=2, risk_sizing_mode=risk_mode,
+                             per_proposal_equity_pct=Decimal(str(proposal_pct)),
+                             daily_loss_equity_pct=Decimal(str(daily_pct)),
+                             session_equity=st.session_state.get("risk_session_equity"),
+                             enable_auto_tuning=auto_tuning)
+            render_risk_preview(config)
         verified = bool(st.session_state.get("paper_connection") == "verified" and st.session_state.get("journal_account"))
         if st.button("Reset Auto-Adjustments", disabled=not verified):
             cancel_queued_cycle()
@@ -1429,10 +1541,7 @@ def refresh_trade_journal(client) -> None:
 
 
 def strategy_history_key(config):
-    strategy = getattr(config, "strategy", None)
-    if strategy is None:
-        return config.signal_mode
-    return journal_id(json.dumps(asdict(strategy), sort_keys=True))
+    return strategy_journal_key(config)
 
 
 def public_strategy_label(config):
@@ -1505,7 +1614,7 @@ def with_journal_settings(config):
     records = st.session_state.get("journal_rows", [])
     now = datetime.now(NEW_YORK)
     tuning = {}
-    if st.session_state.get("enable_strategy_tuning", True) and not st.session_state.get("journal_warning"):
+    if getattr(config, "enable_auto_tuning", st.session_state.get("enable_strategy_tuning", True)) and not st.session_state.get("journal_warning"):
         strategy = strategy_history_key(config)
         reset = max((row["at"] for row in records if row["kind"] == "tuning_reset"), default=None)
         trades = [row for row in completed_trades(records) if row.get("strategy_key") == strategy]
@@ -2003,7 +2112,7 @@ def watch_paper_writer():
 
 def render_cycle_action(config: BetaSessionConfig, clock) -> None:
     # A Cloud source refresh can briefly leave an older backend in memory.
-    required_fields = {
+    required_fields = B6_RISK_FIELDS | {
         "instrument_mode", "execution_style", "opening_option_cooldown_minutes", "max_daily_stop_losses",
         "option_take_profit_pct", "option_stop_loss_pct", "max_open_option_tranches",
         "option_trailing_activate_pct", "option_trailing_drawdown_pct",
@@ -2347,6 +2456,59 @@ def render_forward_ledger() -> None:
     } for day in ledger["days"]], hide_index=True, width="stretch")
 
 
+def render_autonomous_profile(config):
+    root, account = runtime_root(ROOT_DIR), st.session_state.journal_account
+    saved = None
+    try:
+        saved = load_profile(root, account)
+    except ProfileValidationError as error:
+        code = str(error)
+        if code != "autonomous_profile_missing":
+            st.info(
+                code if advanced_mode() else
+                "Choose your current settings and save the plan again for this paper account. "
+                "If the profile file is damaged, restore it before saving."
+            )
+    if st.button("Save as Autonomous Profile", disabled=config.signal_mode == "ai_provider" and config.strategy is None):
+        try:
+            strategy = config.strategy or resolve_strategy(config.signal_mode)
+            saved = StrategyProfile.from_config(strategy, config)
+            save_profile(root, account, saved)
+            st.success("Saved this strategy for the autonomous paper launcher on this host.")
+        except (OSError, ValueError, AttributeError) as error:
+            code = str(error) if isinstance(error, ProfileValidationError) else "autonomous_profile_save_failed"
+            saved = None
+            st.error(code if advanced_mode() else "Could not save the plan. Check that the local profile file is valid and writable.")
+    if saved is None:
+        return
+    try:
+        budgets = _risk_preview(BetaSessionConfig(**saved.config_settings()))
+    except ValueError as error:
+        budgets, effective_settings, overrides = None, None, [str(error)]
+    else:
+        effective_settings, overrides = saved.effective_settings(budgets)
+    if advanced_mode():
+        with st.expander("Saved vs. Effective Runtime Settings"):
+            st.json({
+                "profile_schema_version": PROFILE_SCHEMA_VERSION, "saved_settings": saved.sanitized_settings(),
+                "reference_equity": {
+                    "current": str(budgets.current_equity) if budgets and budgets.current_equity is not None else None,
+                    "session_start": str(budgets.session_start_equity) if budgets and budgets.session_start_equity is not None else None,
+                },
+                "effective_settings": effective_settings, "active_overrides": list(overrides),
+            })
+    else:
+        with st.expander("Saved auto-trading plan"):
+            label = PLAIN_STRATEGIES.get(saved.strategy.base_rule_type, "Your selected strategy")
+            st.write(f"Strategy: {label}. The launcher uses the saved plan for this paper account.")
+            if budgets:
+                style = "active day trading" if budgets.execution_style == "active_scalp" else "small-account protection"
+                st.write(f"Up to {money(budgets.per_proposal_max_loss)} per trade and {money(budgets.daily_loss_halt)} in daily losses. Uses {style}.")
+            for code in overrides:
+                st.caption(_SIMPLE_RISK_OVERRIDES.get(code, "Check the paper account and save the plan again."))
+            st.caption(RISK_BUDGET_DISCLOSURE)
+
+
 def render_trade_journal() -> None:
     st.subheader("Trade History")
     if st.session_state.get("paper_connection") != "verified":
@@ -2358,6 +2520,12 @@ def render_trade_journal() -> None:
         st.warning(warning)
     records = st.session_state.get("journal_rows", [])
     trades = completed_trades(records)
+    effective = max((row for row in records if row["kind"] == "session_effective_config"),
+                    key=lambda row: row["at"], default=None)
+    if effective and advanced_mode():
+        with st.expander("Last Autonomous Session · Saved vs. Effective Runtime Settings"):
+            st.json({key: effective[key] for key in ("profile_schema_version", "saved_settings",
+                     "effective_settings", "reference_equity", "active_overrides")})
     cli_sessions = [row for row in records if row["kind"] == "session" and row.get("source") == "cli"]
     cli_decisions = [row for row in records if row["kind"] == "decision" and row.get("source") == "cli"]
     if cli_decisions:
@@ -2522,17 +2690,11 @@ with st.sidebar:
 config = select_strategy(config)
 if (
     os.getenv("LOCKEAN_ENABLE_AUTONOMOUS_PROFILE", "").strip() == "1"
+    and B6_RISK_FIELDS.issubset(BetaSessionConfig.__dataclass_fields__)
     and st.session_state.get("paper_connection") == "verified"
     and st.session_state.get("journal_account")
 ):
-    if st.button("Save as Autonomous Profile", disabled=config.signal_mode == "ai_provider" and config.strategy is None):
-        try:
-            strategy = config.strategy or resolve_strategy(config.signal_mode)
-            profile = StrategyProfile(strategy, config.instrument_mode, config.allow_short)
-            save_profile(runtime_root(ROOT_DIR), st.session_state.journal_account, profile)
-            st.success("Saved this strategy for the autonomous paper launcher on this host.")
-        except (OSError, ValueError):
-            st.error("Could not save the autonomous profile. Check the strategy settings and existing profile file.")
+    render_autonomous_profile(config)
 live, sandbox, log = st.tabs(
     [LIVE_TAB, "Strategy Backtest Sandbox", DECISION_LOG_TAB],
     key="dashboard_tab", on_change="rerun",

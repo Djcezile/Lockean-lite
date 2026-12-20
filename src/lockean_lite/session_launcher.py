@@ -1,7 +1,7 @@
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import os
@@ -19,9 +19,11 @@ from lockean_lite.alpaca_credentials import load_alpaca_credentials_from_environ
 from lockean_lite.beta_session import (
     BetaSessionConfig, configure_beta_alpaca_timeouts, monitor_beta_share_exits, run_single_beta_cycle,
 )
-from lockean_lite.session_sync import SessionBusy, acquire_session, load_profile, runtime_root
+from lockean_lite.risk_policy import fresh_equity, read_equity_sample, resolve_config_budgets
+from lockean_lite.session_sync import PROFILE_SCHEMA_VERSION, ProfileValidationError, SessionBusy, acquire_session, load_profile, runtime_root
 from lockean_lite.trade_journal import (
-    TradeJournal, authorized_share_close_hashes, broker_journal_events, completed_trades, journal_id, unconfirmed_submission,
+    TradeJournal, authorized_share_close_hashes, broker_journal_events, completed_trades, journal_id,
+    strategy_journal_key, tune_options, unconfirmed_submission,
 )
 from lockean_lite.safe_error_reporting import safe_exception_reason
 
@@ -155,7 +157,7 @@ def _profile_event(config, report, now, session_id, git_commit):
         "kind": "decision", "event_id": uuid4().hex, "at": now.isoformat(),
         "source": "cli", "session_id": session_id, "git_commit": git_commit,
         "strategy": config.strategy.strategy_name if config.strategy else config.signal_mode,
-        "strategy_key": None, "status": report.status, "reason": report.reason,
+        "strategy_key": strategy_journal_key(config), "status": report.status, "reason": report.reason,
         "order": journal_id(order_id) if order_id else None, "option_entry": report.status == "SUBMITTED" and not report.share_symbol,
         "share_symbol": report.share_symbol, "share_quantity": report.share_quantity,
         "share_close_order_hashes": close_hashes, "authority": report.authority_status,
@@ -198,20 +200,37 @@ def run_profile_tick(config, client, journal, account, now, *, cycle=None, sessi
     return report
 
 
+def _effective_config_event(config, profile, now, session_id, equity, observed_at):
+    start = config.session_equity.equity if config.session_equity else None
+    event = {
+        "kind": "session_effective_config", "event_id": uuid4().hex, "at": now.isoformat(),
+        "source": "cli", "session_id": session_id, "profile_schema_version": PROFILE_SCHEMA_VERSION,
+        "saved_settings": profile.sanitized_settings(),
+        "reference_equity": {
+            "current": str(equity) if equity is not None else None,
+            "session_start": str(start) if start is not None else None,
+        },
+        "active_overrides": [], "effective_settings": None,
+    }
+    try:
+        budgets = resolve_config_budgets(config, equity, observed_at, datetime.now(timezone.utc), start)
+    except ValueError as error:
+        event["active_overrides"] = [str(error)]
+    else:
+        event["reference_equity"]["current"] = str(budgets.current_equity) if budgets.current_equity is not None else None
+        event["effective_settings"], event["active_overrides"] = profile.effective_settings(budgets)
+    return event
+
+
 def run_adaptive_session(client, creds, profile, journal, account, completed_through, git_commit, *, lease=None,
                          expiration=None):
     """Use the beta entry and protection paths under the launcher writer lease."""
     config = BetaSessionConfig(
         alpaca_key=creds.api_key, alpaca_secret=creds.secret_key,
         openai_key=os.environ.get("OPENAI_API_KEY", ""),
-        strategy=profile.strategy, signal_mode=profile.strategy.base_rule_type,
-        instrument_mode=profile.instrument_mode, allow_short=profile.allow_short,
-        max_position_cap=1, max_open_option_tranches=1, share_position_cap=1, max_tranches=1,
-        maximum_allowed_loss=Decimal(150), daily_loss_halt=Decimal(150),
-        max_daily_stop_losses=1, execution_style="pdt_swing",
-        option_take_profit_pct=Decimal(30), option_stop_loss_pct=Decimal(20),
-        post_exit_cooldown_seconds=1800, stale_entry_cancel_seconds=240,
+        **profile.config_settings(),
     )
+    journal_started = False
     session_id = uuid4().hex
     share_state, option_state = {}, {}
     next_cycle = None
@@ -250,11 +269,32 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
                 return 2
             config = replace(config, share_close_account=account,
                              share_close_order_hashes=authorized_share_close_hashes(records))
+            if not journal_started:
+                equity, observed_at = read_equity_sample(client)
+                observed = fresh_equity(equity, observed_at, datetime.now(timezone.utc))
+                reference = journal.session_equity(account, session_date, observed_equity=observed)
+                config = replace(config, session_equity=reference)
+                journal.append(account, [_effective_config_event(config, profile, now, session_id, equity, observed_at)])
+                journal_started = True
+            if config.risk_sizing_mode == "equity_pct" and config.session_equity is None:
+                # A startup outage cannot establish a baseline until the broker supplies evidence.
+                equity, observed_at = read_equity_sample(client)
+                observed = fresh_equity(equity, observed_at, datetime.now(timezone.utc))
+                reference = journal.session_equity(account, session_date, observed_equity=observed)
+                if reference is not None:
+                    config = replace(config, session_equity=reference)
+                    journal.append(account, [_effective_config_event(config, profile, now, session_id, equity, observed_at)])
+            if config.enable_auto_tuning:
+                key = strategy_journal_key(config)
+                reset = max((datetime.fromisoformat(row["at"]) for row in records if row["kind"] == "tuning_reset"),
+                            default=None)
+                trades = [row for row in completed_trades(records) if row.get("strategy_key") == key]
+                config = replace(config, option_tuning=tune_options(trades, now=now, after=reset))
         remaining = clock.next_close - now
         common = dict(profit_state=share_state, option_profit_state=option_state)
         cycle = run_single_beta_cycle
         entry_cycle = False
-        if remaining <= timedelta(minutes=5):
+        if config.auto_flatten_eod and remaining <= timedelta(minutes=5):
             cycle_args = {"eod_only": True}
         elif records is not None and remaining > timedelta(minutes=30) and (next_cycle is None or now >= next_cycle):
             cycle_args = {"completed_through": completed_through, "expiration": expiration, "monitor_share_exits": True}
@@ -315,11 +355,8 @@ def _run_account_session(repo_root, arguments, mode, completed_through, source_s
                 return lease.run_mutation(lambda: autonomous_session.main(arguments))
             try:
                 profile = load_profile(root, account)
-            except ValueError:
-                print("SESSION START BLOCKED: invalid_autonomous_profile")
-                return 2
-            if profile is None:
-                print("SESSION START BLOCKED: autonomous_profile_missing")
+            except ProfileValidationError as error:
+                print(f"SESSION START BLOCKED: {error}")
                 return 2
             return run_adaptive_session(
                 client, creds, profile, journal, account, completed_through, source_state.git_commit,

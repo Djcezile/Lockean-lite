@@ -47,6 +47,9 @@ from lockean_lite.lockean_authority import (
 )
 from lockean_lite.market_evidence import MarketBar
 from lockean_lite.filled_spread_basis import recover_open_spread_entry_basis
+from lockean_lite.risk_policy import (
+    ACTIVE_EQUITY_MINIMUM, SessionEquity, positive_decimal, resolve_config_budgets,
+)
 from lockean_lite.session_sync import bound_account
 from lockean_lite.trade_journal import OptionTuning, journal_id
 from lockean_lite.option_leg import OptionLeg
@@ -145,6 +148,8 @@ _HOLD_MESSAGES = {
     "intraday_put_guard_unavailable": "Bear put held because current SPY trend data is unavailable.",
     STOP_LOSS_HALT_REASON: "Session entry halted after confirmed stop-loss",
     "beta_share_stop_entry_halt": "Session entry halted after a paper share stop. Check broker orders for fills.",
+    "invalid_or_unavailable_equity": "A current paper balance or the balance recorded at the start of the session could not be verified. New trades are paused.",
+    "equity_risk_budget_decreased": "The current paper balance lowered your trade limit. New sizing will be checked on the next cycle.",
     "daily_loss_limit_reached": "The account has reached its daily loss halt.",
     "short_selling_disabled": "Short selling is disabled for the selected strategy.",
     "inverse_etf_exposure_conflict": "An open SPY or SH position or order conflicts with the inverse ETF entry.",
@@ -200,6 +205,12 @@ class BetaSessionConfig:
     daily_loss_halt: Decimal = Decimal("750")
     alpaca_base_url: str = field(default=PAPER_ALPACA_URL, repr=False)
     maximum_allowed_loss: Decimal = Decimal("150")
+    risk_sizing_mode: str = "fixed_dollars"
+    per_proposal_equity_pct: Decimal = Decimal("1")
+    daily_loss_equity_pct: Decimal = Decimal("2")
+    risk_policy_version: int = 1
+    session_equity: SessionEquity | None = field(default=None, repr=False)
+    enable_auto_tuning: bool = True
     signal_mode: str = "ai_provider"
     strategy: StrategyConfig | None = None
     require_profit_first_trend: bool = False
@@ -230,7 +241,7 @@ class BetaSessionConfig:
     share_close_order_hashes: frozenset[str] = field(default_factory=frozenset, repr=False)
 
 
-PDT_EQUITY_THRESHOLD = Decimal("25000")
+PDT_EQUITY_THRESHOLD = ACTIVE_EQUITY_MINIMUM
 PDT_TRADE_LIMIT = 3
 EXECUTION_STYLES = {
     "auto": "Auto-Detect by Account Equity",
@@ -285,7 +296,21 @@ def _stop_loss_limit(config, *, default):
 
 
 def _read_execution_profile(config, account):
+    # Exit paths keep the stricter swing controls if percent-mode equity is unknown.
+    if config.risk_sizing_mode == "equity_pct":
+        equity = positive_decimal(getattr(account, "equity", None))
+        return execution_profile(config, equity if equity is not None else Decimal(0))
     return execution_profile(config, Decimal(str(account.equity)))
+
+
+def _entry_risk_budgets(config, account, observed_at, market_date):
+    reference = config.session_equity
+    starting = None
+    if reference and reference.market_date == market_date and reference.account == journal_id(getattr(account, "id", None)):
+        starting = reference.equity
+    return resolve_config_budgets(
+        config, getattr(account, "equity", None), observed_at, datetime.now(timezone.utc), starting,
+    )
 
 
 @dataclass(frozen=True)
@@ -474,11 +499,12 @@ def natural_close_credit(long_bid, short_ask):
     return max(Decimal(".01"), (long_bid - short_ask).quantize(Decimal(".01")))
 
 
-def swing_spread_budget(account, proposal_limit):
+def swing_spread_budget(account, proposal_limit, *, use_profile_budget=False):
     cash = Decimal(str(account.cash))
     if not cash.is_finite() or cash <= 0:
         return Decimal(0)
-    return min(proposal_limit, Decimal("100"), cash * Decimal(".90"))
+    budget = proposal_limit if use_profile_budget else min(proposal_limit, Decimal("100"))
+    return min(budget, cash * Decimal(".90"))
 
 
 def retry_clock(read):
@@ -2155,18 +2181,9 @@ def run_single_beta_cycle(
     has_openai = isinstance(config.openai_key, str) and bool(config.openai_key.strip())
     if not isinstance(config.symbol, str) or config.symbol.strip().upper() != "SPY":
         return _hold("unsupported_symbol", "The paper strategy currently supports SPY only.")
-    try:
-        daily_loss = Decimal(str(config.daily_loss_halt))
-        proposal_limit = Decimal(str(config.maximum_allowed_loss))
-    except ArithmeticError:
-        return _hold("invalid_risk_limits", "Enter positive risk limits and a per-proposal loss cap of $5,000 or less.")
     if (
         type(config.max_position_cap) is not int
         or not 1 <= config.max_position_cap <= MAX_BETA_CONTRACTS
-        or not daily_loss.is_finite()
-        or daily_loss <= 0
-        or not proposal_limit.is_finite()
-        or not 0 < proposal_limit <= Decimal("5000")
         or type(config.max_tranches) is not int
         or not 1 <= config.max_tranches <= 2
         or type(config.share_position_cap) is not int
@@ -2218,10 +2235,6 @@ def run_single_beta_cycle(
             )
             if clock_time is None:
                 return _hold(market.reason)
-            account = trading.get_account()
-            profile = _read_execution_profile(config, account)
-            take_profit_rate = profile.share_take
-            option_limit = swing_spread_budget(account, proposal_limit) if profile.pdt_limited else proposal_limit
             stock = None
             if monitor_share_exits:
                 stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
@@ -2256,6 +2269,26 @@ def run_single_beta_cycle(
                     return canceled or _hold("share_fill_reconciliation_pending")
             if not market.allowed:
                 return _hold(market.reason)
+            observed_at = datetime.now(timezone.utc)
+            try:
+                account = trading.get_account()
+            except Exception:
+                if config.risk_sizing_mode == "equity_pct":
+                    return _hold("invalid_or_unavailable_equity")
+                raise
+            try:
+                budgets = _entry_risk_budgets(config, account, observed_at, clock_time.date())
+            except ValueError as error:
+                return _hold(str(error))
+            proposal_limit, daily_loss = budgets.per_proposal_max_loss, budgets.daily_loss_halt
+            config = replace(config, execution_style=budgets.execution_style)
+            profile = execution_profile(config, budgets.current_equity or Decimal(0))
+            take_profit_rate = profile.share_take
+            use_profile_budget = config.risk_policy_version == 2 or config.risk_sizing_mode == "equity_pct"
+            option_limit = (
+                swing_spread_budget(account, proposal_limit, use_profile_budget=use_profile_budget)
+                if profile.pdt_limited else proposal_limit
+            )
             stop_reason = _session_stop_loss_reason(trading, clock_time, profile, reset_at=_reset_at_for_account(config, account))
             if stop_reason:
                 return _hold(stop_reason)
@@ -2349,7 +2382,20 @@ def run_single_beta_cycle(
                 calendar_reason = calendar_entry_reason(latest_time)
                 if calendar_reason:
                     return PortfolioEntryDecision(False, calendar_reason)
-                current_account = trading.get_account()
+                observed_at = datetime.now(timezone.utc)
+                try:
+                    current_account = trading.get_account()
+                except Exception:
+                    if config.risk_sizing_mode == "equity_pct":
+                        return PortfolioEntryDecision(False, "invalid_or_unavailable_equity")
+                    raise
+                if config.risk_sizing_mode == "equity_pct":
+                    try:
+                        current_budgets = _entry_risk_budgets(config, current_account, observed_at, latest_time.date())
+                    except ValueError as error:
+                        return PortfolioEntryDecision(False, str(error))
+                    if current_budgets.per_proposal_max_loss < proposal_limit:
+                        return PortfolioEntryDecision(False, "equity_risk_budget_decreased")
                 current = _read_execution_profile(config, current_account)
                 if current.pdt_limited != profile.pdt_limited:
                     return PortfolioEntryDecision(False, "execution_profile_changed")
@@ -2679,7 +2725,9 @@ def run_single_beta_cycle(
                     principal = sized.contracts * sized.net_debit * 100
                     cash_budget = proposal_limit
                     if profile.pdt_limited:
-                        cash_budget = swing_spread_budget(trading.get_account(), proposal_limit)
+                        cash_budget = swing_spread_budget(
+                            trading.get_account(), proposal_limit, use_profile_budget=use_profile_budget,
+                        )
                         if principal > cash_budget:
                             return PortfolioEntryDecision(False, "small_account_cash_limit")
                     current_budget = min(cash_budget, snapshot.options_buying_power)

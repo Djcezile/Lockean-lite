@@ -2776,3 +2776,79 @@ def test_b5_ambiguous_remainder_cancellation_stays_unconfirmed(beta, failure):
     result = module._monitor_share_exits(trading, stock, NOW, config(), _b4_pending_first(module))
     assert result.status == "SUBMISSION_UNCONFIRMED"
     trading.submit_order.assert_not_called()
+
+
+
+def test_b6_invalid_percent_equity_blocks_entries_after_protective_monitoring(beta, monkeypatch):
+    module, _, cycle, trading = beta
+    trading.get_account.return_value.equity = "NaN"
+    share_monitor = Mock(return_value=None)
+    option_monitor = Mock(return_value=None)
+    monkeypatch.setattr(module, "_monitor_share_exits", share_monitor)
+    monkeypatch.setattr(module, "_monitor_options", option_monitor)
+    settings = config(risk_sizing_mode="equity_pct", signal_mode="baseline_rule")
+    report = module.run_single_beta_cycle(settings, monitor_share_exits=True)
+    assert report.reason == "invalid_or_unavailable_equity"
+    share_monitor.assert_called_once()
+    option_monitor.assert_called_once()
+    cycle.assert_not_called()
+
+
+
+def test_b6_valid_profile_budget_removes_only_legacy_swing_override(beta, monkeypatch):
+    module, _, cycle, trading = beta
+    trading.get_account.return_value.equity = "21000"
+    monkeypatch.setattr(module, "_pdt_gate", Mock(return_value=module.PortfolioEntryDecision(True, "allow")))
+    report = run(config(risk_policy_version=2, maximum_allowed_loss=Decimal("275")))
+    assert cycle.call_args.kwargs["maximum_allowed_loss"] == Decimal("275.00")
+    assert report.status == "HOLD"
+
+
+
+def test_b6_percent_cycle_holds_at_daily_budget_from_same_day_baseline(beta):
+    from lockean_lite.risk_policy import SessionEquity
+    from lockean_lite.trade_journal import journal_id
+
+    module, _, cycle, trading = beta
+    trading.get_account.return_value.equity = "90000"
+    module.read_live_paper_portfolio_snapshot.return_value.day_pl = Decimal("-2000")
+    settings = config(risk_sizing_mode="equity_pct", daily_loss_equity_pct=Decimal("2"),
+                      session_equity=SessionEquity(journal_id("paper-account"), NOW.date(), Decimal(100000)))
+    assert run(settings).reason == "daily_loss_limit_reached"
+    cycle.assert_not_called()
+
+
+
+@pytest.mark.parametrize(("action", "price", "peak"), [
+    ("RISK_STOP_EXIT", "32", None),
+    ("TAKE_PROFIT_EXIT", "35", None),
+    ("TRAILING_PROFIT_EXIT", "34.25", "35"),
+    ("EOD_FLATTENED", "34", None),
+])
+def test_b6_invalid_equity_keeps_signed_protective_exits_available(beta, monkeypatch, action, price, peak):
+    from dataclasses import replace
+
+    module, trading, stock = _b4_stop_fixture(beta)
+    trading.get_account.return_value.id = "paper-account"
+    trading.get_account.return_value.equity = "NaN"
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    position = trading.get_all_positions.return_value[0]
+    position.current_price = price
+    trading.close_position.return_value = SimpleNamespace(id="exit")
+    monkeypatch.setattr(module, "read_day_trade_status", Mock(return_value=module.DayTradeStatus(0, frozenset(), 0)))
+    settings = config(risk_sizing_mode="equity_pct", auto_flatten_eod=True)
+    state = {}
+    if peak:
+        state["SH"] = module.ShareProfitState(
+            NOW.date(), Decimal(34), Decimal(1), Decimal(peak), Decimal("0.68"),
+            Decimal("34.60"), Decimal("36"),
+        )
+        settings = replace(settings, take_profit_pct=Decimal(5))
+    if action == "EOD_FLATTENED":
+        trading.get_clock.return_value.next_close = NOW + timedelta(minutes=3)
+        report = module.run_single_beta_cycle(settings, eod_only=True)
+    else:
+        report = module._monitor_share_exits(trading, stock, NOW, settings, state)
+    assert report.status == action
+    assert report.authority_status == "AUTHORIZED"
+    assert trading.submit_order.call_count + trading.close_position.call_count == 1

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 import errno
 import json
 import logging
@@ -15,6 +16,9 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from lockean_lite.backtest_runner import StrategyConfig
+from lockean_lite.risk_policy import (
+    EXECUTION_MODES, MAX_DAILY_LOSS, MAX_PROPOSAL_LOSS, RISK_MODES, positive_decimal,
+)
 
 
 _LOG = logging.getLogger(__name__)
@@ -294,66 +298,185 @@ def inspect_session(root, account):
     return inspect_session_state(root, account)[0]
 
 
+class ProfileValidationError(ValueError):
+    def __init__(self, reason="invalid_autonomous_profile"):
+        super().__init__(reason)
+
+
+PROFILE_SCHEMA_VERSION = 2
+
+_PROFILE_INTS = {
+    "max_position_cap": (1, 25), "share_position_cap": (1, 1000), "max_open_option_tranches": (1, 3),
+    "max_tranches": (1, 2), "opening_option_cooldown_minutes": (0, 10),
+    "max_daily_stop_losses": (1, 5),
+}
+_PROFILE_RATES = {
+    "per_proposal_max_loss": (Decimal(".01"), MAX_PROPOSAL_LOSS), "daily_loss_halt": (Decimal(".01"), MAX_DAILY_LOSS),
+    "per_proposal_equity_pct": (Decimal(".01"), 100), "daily_loss_equity_pct": (Decimal(".01"), 100),
+    "option_take_profit_pct": (Decimal(".01"), 100), "option_stop_loss_pct": (Decimal(".01"), 100),
+    "option_trailing_activate_pct": (Decimal(".01"), 100), "option_trailing_drawdown_pct": (Decimal(".01"), 100),
+    "take_profit_pct": (Decimal(".5"), 5), "trailing_stop_pct": (Decimal(".2"), 2),
+}
+_PROFILE_FLAGS = ("allow_short", "auto_flatten_eod", "require_profit_first_trend", "enable_auto_tuning")
+
+
 @dataclass(frozen=True)
 class StrategyProfile:
     strategy: StrategyConfig
     instrument_mode: str
     allow_short: bool
+    execution_style: str
+    risk_sizing_mode: str
+    per_proposal_max_loss: Decimal
+    daily_loss_halt: Decimal
+    per_proposal_equity_pct: Decimal
+    daily_loss_equity_pct: Decimal
+    max_position_cap: int
+    share_position_cap: int
+    max_open_option_tranches: int
+    max_tranches: int
+    take_profit_pct: Decimal
+    trailing_stop_pct: Decimal
+    option_take_profit_pct: Decimal
+    option_stop_loss_pct: Decimal
+    option_trailing_activate_pct: Decimal
+    option_trailing_drawdown_pct: Decimal
+    max_daily_stop_losses: int | None
+    opening_option_cooldown_minutes: int
+    auto_flatten_eod: bool
+    require_profit_first_trend: bool
+    enable_auto_tuning: bool
 
     def __post_init__(self):
         if (
             not isinstance(self.strategy, StrategyConfig)
-            or self.instrument_mode not in {"options_only", "options_with_sh", "shares_only"}
-            or type(self.allow_short) is not bool
+            or self.instrument_mode not in ("options_only", "options_with_sh", "shares_only")
+            or self.execution_style not in EXECUTION_MODES or self.risk_sizing_mode not in RISK_MODES
+            or any(type(getattr(self, name)) is not bool for name in _PROFILE_FLAGS)
             or type(self.strategy.allow_short) is not bool
             or type(self.strategy.exit_threshold) is not int
             or not 0 < self.strategy.exit_threshold < 100
             or (self.strategy.param_2 is not None and type(self.strategy.param_2) is not int)
         ):
-            raise ValueError("invalid_autonomous_profile")
+            raise ProfileValidationError()
+        for name, (minimum, maximum) in _PROFILE_INTS.items():
+            value = getattr(self, name)
+            if name == "max_daily_stop_losses" and value is None:
+                continue  # Explicit account-tier default.
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ProfileValidationError()
+        for name, (minimum, maximum) in _PROFILE_RATES.items():
+            value = positive_decimal(getattr(self, name))
+            if value is None or not minimum <= value <= maximum:
+                raise ProfileValidationError()
+            object.__setattr__(self, name, value)
+
+    @classmethod
+    def from_config(cls, strategy, config):
+        values = {
+            name: getattr(config, name)
+            for name in cls.__dataclass_fields__ if name not in {"strategy", "per_proposal_max_loss"}
+        }
+        return cls(strategy=strategy, per_proposal_max_loss=config.maximum_allowed_loss, **values)
+
+    def config_settings(self):
+        values = {name: getattr(self, name) for name in self.__dataclass_fields__ if name != "per_proposal_max_loss"}
+        return {**values, "maximum_allowed_loss": self.per_proposal_max_loss,
+                "signal_mode": self.strategy.base_rule_type, "risk_policy_version": PROFILE_SCHEMA_VERSION}
+
+    def effective_settings(self, budgets):
+        settings = {
+            **self.sanitized_settings(), "execution_style": budgets.execution_style,
+            "per_proposal_max_loss": str(budgets.per_proposal_max_loss), "daily_loss_halt": str(budgets.daily_loss_halt),
+        }
+        active = budgets.execution_style == "active_scalp"
+        if self.max_daily_stop_losses is None:
+            settings["max_daily_stop_losses"] = 3 if active else 1
+        overrides = list(budgets.active_overrides)
+        if active:
+            settings.update(take_profit_pct="0.50", trailing_stop_pct="0.15")
+            overrides.append("active_share_exit_defaults")
+        return settings, overrides
+
+    def sanitized_settings(self):
+        payload = _encode_profile(self)
+        payload["strategy"] = {key: value for key, value in payload["strategy"].items()
+                               if key not in {"strategy_name", "custom_ai_instructions"}}
+        payload["strategy"]["ai_thesis_configured"] = bool(self.strategy.custom_ai_instructions)
+        return payload
+
+
+def _encode_profile(profile):
+    return {name: str(value) if isinstance(value, Decimal) else value for name, value in asdict(profile).items()}
 
 
 def _decode_profile(row):
-    if not isinstance(row, dict) or set(row) != {"strategy", "instrument_mode", "allow_short"}:
-        raise ValueError("invalid_autonomous_profile")
-    strategy = row["strategy"]
-    if not isinstance(strategy, dict) or set(strategy) != set(StrategyConfig.__dataclass_fields__):
-        raise ValueError("invalid_autonomous_profile")
-    return StrategyProfile(StrategyConfig(**strategy), row["instrument_mode"], row["allow_short"])
+    try:
+        if not isinstance(row, dict) or set(row) != set(StrategyProfile.__dataclass_fields__):
+            raise ProfileValidationError("autonomous_profile_incomplete")
+        strategy = row["strategy"]
+        if not isinstance(strategy, dict) or set(strategy) != set(StrategyConfig.__dataclass_fields__):
+            raise ProfileValidationError("autonomous_profile_incomplete")
+        return StrategyProfile(**{**row, "strategy": StrategyConfig(**strategy)})
+    except ProfileValidationError:
+        raise
+    except (TypeError, ValueError, AttributeError) as error:
+        raise ProfileValidationError() from error
 
 
 def _profile_object(pairs):
     data = dict(pairs)
     if len(data) != len(pairs):
-        raise ValueError("invalid_autonomous_profile")
+        raise ProfileValidationError()
     return data
 
 
-def _load_profiles(path):
+def _read_profile_file(path):
     try:
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return {}
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise ProfileValidationError() from error
+    try:
         data = json.loads(raw, object_pairs_hook=_profile_object)
         if (not isinstance(data, dict) or set(data) != {"version", "accounts"}
-                or type(data["version"]) is not int or data["version"] != 1
+                or type(data["version"]) is not int or data["version"] not in (1, PROFILE_SCHEMA_VERSION)
                 or not isinstance(data["accounts"], dict)):
-            raise ValueError("invalid_autonomous_profile")
-        return {_account_key(key): _decode_profile(row) for key, row in data["accounts"].items()}
-    except (OSError, ValueError, TypeError, AttributeError) as error:
-        raise ValueError("invalid_autonomous_profile") from error
+            raise ProfileValidationError()
+        for key in data["accounts"]:
+            _account_key(key)
+        return data
+    except (ValueError, TypeError) as error:
+        raise ProfileValidationError() from error
 
 
 def load_profile(root, account):
-    return _load_profiles(root / "config" / "active_strategy.json").get(_account_key(account))
+    try:
+        account = _account_key(account)
+    except ValueError as error:
+        raise ProfileValidationError("autonomous_profile_account_mismatch") from error
+    data = _read_profile_file(root / "config" / "active_strategy.json")
+    if data is None:
+        raise ProfileValidationError("autonomous_profile_missing")
+    if data["version"] != PROFILE_SCHEMA_VERSION:
+        raise ProfileValidationError("autonomous_profile_upgrade_required")
+    if account not in data["accounts"]:
+        raise ProfileValidationError("autonomous_profile_account_mismatch")
+    return _decode_profile(data["accounts"][account])
 
 
 def save_profile(root, account, profile):
     if not isinstance(profile, StrategyProfile):
-        raise ValueError("invalid_autonomous_profile")
+        raise ProfileValidationError()
+    account = _account_key(account)
     path = root / "config" / "active_strategy.json"
     with file_guard(path.with_suffix(".guard")):
-        profiles = _load_profiles(path)
-        profiles[_account_key(account)] = profile
-        _atomic_json(path, {"version": 1, "accounts": {key: asdict(value) for key, value in profiles.items()}})
+        data = _read_profile_file(path)
+        profiles = {} if data is None else data["accounts"]
+        if data is not None and data["version"] == 1:
+            # An explicit operator save starts v2. Keep the prior file private and intact for other operators.
+            _atomic_json(root / "logs" / f".active_strategy_v1.{uuid4().hex}.json", data)
+            profiles = {}
+        profiles[account] = _encode_profile(profile)
+        _atomic_json(path, {"version": PROFILE_SCHEMA_VERSION, "accounts": profiles})
