@@ -799,12 +799,27 @@ def test_private_trade_history_exports_and_resets(monkeypatch, paper_telemetry_b
 
 
 
+@pytest.mark.parametrize(("operator_mode", "visible"), [(None, False), ("0", False), ("1", True), (" 1 ", True)])
+def test_autonomous_profile_control_requires_operator_mode(monkeypatch, operator_mode, visible):
+    if operator_mode is None:
+        monkeypatch.delenv("LOCKEAN_ENABLE_AUTONOMOUS_PROFILE", raising=False)
+    else:
+        monkeypatch.setenv("LOCKEAN_ENABLE_AUTONOMOUS_PROFILE", operator_mode)
+    app = open_demo()
+    app.session_state["paper_connection"] = "verified"
+    app.session_state["journal_account"] = journal_id("paper-account")
+    app.run()
+    assert not app.exception
+    assert any(button.label == "Save as Autonomous Profile" for button in app.button) == visible
+
+
 def test_cli_ownership_disables_live_orders_and_strategy_profile_round_trips(
-    paper_telemetry_broker, tmp_path,
+    paper_telemetry_broker, tmp_path, monkeypatch,
 ):
     from lockean_lite.session_sync import acquire_session, load_profile
     from lockean_lite.trade_journal import journal_id
 
+    monkeypatch.setenv("LOCKEAN_ENABLE_AUTONOMOUS_PROFILE", "1")
     account = journal_id(paper_telemetry_broker.get_account().id)
     app = open_demo()
     app.session_state["paper_connection"] = "verified"
@@ -822,6 +837,7 @@ def test_cli_ownership_disables_live_orders_and_strategy_profile_round_trips(
         lease.clear_mutation(lease.mutation_token())
     app.run()
     control(app.button, "Save as Autonomous Profile").click().run()
+    assert any("Saved this strategy for the autonomous paper launcher" in item.value for item in app.success)
     profile = load_profile(tmp_path, account)
     assert profile.strategy.base_rule_type == "auto_regime"
     assert profile.instrument_mode == "options_with_sh"

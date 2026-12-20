@@ -2520,7 +2520,11 @@ with st.sidebar:
             st.session_state.pop(name, None)
         st.rerun()
 config = select_strategy(config)
-if st.session_state.get("paper_connection") == "verified" and st.session_state.get("journal_account"):
+if (
+    os.getenv("LOCKEAN_ENABLE_AUTONOMOUS_PROFILE", "").strip() == "1"
+    and st.session_state.get("paper_connection") == "verified"
+    and st.session_state.get("journal_account")
+):
     if st.button("Save as Autonomous Profile", disabled=config.signal_mode == "ai_provider" and config.strategy is None):
         try:
             strategy = config.strategy or resolve_strategy(config.signal_mode)
