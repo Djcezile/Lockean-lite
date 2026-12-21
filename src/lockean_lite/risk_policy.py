@@ -10,6 +10,8 @@ MAX_DAILY_LOSS = Decimal("10000")
 ACTIVE_EQUITY_MINIMUM = Decimal("25000")
 EQUITY_MAX_AGE = timedelta(seconds=30)
 CENT = Decimal(".01")
+MIN_BETA_OPTION_DEBIT = Decimal(".65")
+SAME_DIRECTION_STOP_COOLDOWN = timedelta(minutes=15)
 RISK_MODES = {"fixed_dollars", "equity_pct"}
 EXECUTION_MODES = {"auto", "pdt_swing", "active_scalp"}
 

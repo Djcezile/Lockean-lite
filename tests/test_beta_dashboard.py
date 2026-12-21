@@ -308,6 +308,22 @@ def test_dashboard_disables_paper_cycles_while_backend_is_outdated(monkeypatch, 
     assert not any(button.label == "Execute 1 Automated SPY Cycle (Paper)" for button in app.button)
     cycle.assert_not_called()
 
+@pytest.mark.parametrize(("module_name", "attribute"), [
+    ("beta_session", "PendingOptionClose"), ("trade_journal", "option_gain_observations"),
+])
+def test_b7_dashboard_hides_trading_controls_during_backend_refresh(monkeypatch, module_name, attribute):
+    import lockean_lite
+
+    monkeypatch.delattr(getattr(lockean_lite, module_name), attribute)
+    app = open_demo()
+
+    assert not app.exception
+    assert any("backend is updating" in notice.value for notice in app.warning)
+    assert not {button.label for button in app.button} & {
+        "Execute 1 Automated SPY Cycle (Paper)", "Flatten Open Positions Now", "Start Auto-Session",
+    }
+
+
 @pytest.mark.parametrize(("reason", "status", "message", "count"), [
     ("market_closed", "HOLD", "market is closed", 1),
     ("beta_share_stop_entry_halt", "HOLD", "after a paper share stop", 1),
@@ -415,9 +431,12 @@ def test_manual_flatten_and_overnight_guide(monkeypatch):
     app.session_state["paper_connection"] = "verified"
     app.session_state["journal_account"] = journal_id("paper-account")
     app.run()
+    state = {"test-spread": "existing exit state"}
+    app.session_state["option_profit_state"] = state
     control(app.button, "Flatten Open Positions Now").click().run()
     assert not app.exception
     flatten.assert_called_once()
+    assert flatten.call_args.kwargs["option_profit_state"] == state
     assert app.session_state["live_decisions"][-1][1].status == "MANUAL_FLATTENED"
 
 def test_auto_session_runs_eod_close_before_next_scheduled_cycle(monkeypatch):
@@ -453,7 +472,9 @@ def test_auto_session_runs_eod_close_before_next_scheduled_cycle(monkeypatch):
     app.run()
     assert not app.exception
     assert cycle.call_count == 2
-    assert cycle.call_args.kwargs == {"eod_only": True}
+    assert cycle.call_args.kwargs == {
+        "eod_only": True, "option_profit_state": app.session_state["option_profit_state"],
+    }
     assert "active_auto_session" in app.session_state  # Submission is not a fill.
     assert app.session_state["live_decisions"][-1][1].status == "EOD_FLATTENED"
 
@@ -507,6 +528,9 @@ def test_paper_action_refreshes_telemetry_even_on_hold(monkeypatch, paper_teleme
     def action(config, **kwargs):
         if backend == "run_single_beta_cycle":
             assert kwargs["profit_state"] is app.session_state["share_profit_state"]
+            assert kwargs["option_profit_state"] == app.session_state["option_profit_state"]
+        elif backend == "flatten_beta_positions":
+            assert kwargs == {"option_profit_state": app.session_state["option_profit_state"]}
         else:
             assert not kwargs
         client.get_account.return_value.equity = "100151"
@@ -597,7 +621,9 @@ def test_profit_poll_crossing_eod_cutoff_still_flattens(monkeypatch, paper_telem
 
     assert not app.exception
     cycle.assert_called_once()
-    assert cycle.call_args.kwargs == {"eod_only": True}
+    assert cycle.call_args.kwargs == {
+        "eod_only": True, "option_profit_state": app.session_state["option_profit_state"],
+    }
     assert "active_auto_session" in app.session_state  # Submission is not a fill.
     assert app.session_state["live_decisions"][-1][1].status == "EOD_FLATTENED"
 
@@ -647,7 +673,9 @@ def test_breaker_preserves_exit_only_ticks_for_remaining_positions(monkeypatch, 
     app.run()
     assert not app.exception
     assert cycle.call_count == 2
-    assert cycle.call_args.kwargs == {"eod_only": True}
+    assert cycle.call_args.kwargs == {
+        "eod_only": True, "option_profit_state": app.session_state["option_profit_state"],
+    }
     assert app.session_state["active_auto_session"].exit_only
 
 

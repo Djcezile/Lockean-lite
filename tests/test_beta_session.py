@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -342,7 +343,7 @@ def test_beta_sma_reaches_authority_without_profit_first_market_prefilter(beta, 
     vix = MarketEvidence("vix", "VIX", NOW, "cboe", bars)
     quotes = (
         OptionQuoteSnapshot("buy", "SPY", "call", Decimal("480"), expiration,
-                            Decimal("1.59"), Decimal("1.60"), NOW, "alpaca"),
+                            Decimal("1.69"), Decimal("1.70"), NOW, "alpaca"),
         OptionQuoteSnapshot("sell", "SPY", "call", Decimal("482"), expiration,
                             Decimal("1"), Decimal("1.01"), NOW, "alpaca"),
     )
@@ -1349,7 +1350,8 @@ def test_monitor_reconciled_option_close(beta, monkeypatch, kind, long, short, b
 
 @pytest.mark.parametrize("bearish", [True, False])
 @pytest.mark.parametrize("small", [True, False])
-@pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise", "opening", "trend_block", "trend_flip", "quote_ages", "tranche_appears", "tuned", "tuned_pause"])
+@pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise", "opening", "trend_block", "trend_flip", "quote_ages", "tranche_appears", "tuned", "tuned_pause",
+                                  "stop_before", "stop_during", "stop_opposite", "below_quality"])
 def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, small, mode):
     import json
 
@@ -1374,6 +1376,18 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
         module.bear_put_trend_block.side_effect = age_quote
     expiry = date(2024, 1, 5)
     kind = "put" if bearish else "call"
+    stopped = []
+    if mode.startswith("stop_"):
+        stopped_kind = ("call" if bearish else "put") if mode == "stop_opposite" else kind
+        stop = SimpleNamespace(
+            id="stop", order_class="mleg", status="filled", filled_qty="1", filled_at=as_of - timedelta(minutes=1),
+            client_order_id=f"lockean-sl-{stopped_kind}-confirmed",
+            legs=[SimpleNamespace(symbol=f"SPY240105{stopped_kind[0].upper()}00460000", side="sell"),
+                  SimpleNamespace(symbol=f"SPY240105{stopped_kind[0].upper()}00462000", side="buy")],
+        )
+        if mode != "stop_during":
+            stopped.append(stop)
+        client.get_orders.side_effect = lambda *, filter: stopped if filter.status == "all" else []
     upper = 471 if mode == "budget_rise" else (472 if small else 475)
     strikes = [upper, 470] if bearish else [470, upper]
     if small or mode == "budget_rise":
@@ -1388,11 +1402,11 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     spy = MarketEvidence("spy", "SPY", NOW, "alpaca", bars)
     vix = MarketEvidence("vix", "VIX", NOW, "cboe", bars)
     symbols = [f"SPY240105{kind[0].upper()}{k*1000:08d}" for k in strikes]
+    long_prices = {"budget_rise": ("1.14", "1.154"), "below_quality": ("1.63", "1.644")}
+    bid, ask = long_prices.get(mode, ("1.69", "1.704") if small else ("2.19", "2.204"))
     quotes = tuple(OptionQuoteSnapshot(sym, "SPY", kind, Decimal(k), expiry, Decimal(bid), Decimal(ask),
                                        as_of, "alpaca")
-                   for sym, k, bid, ask in zip(symbols, strikes,
-                                               ["1.14" if mode == "budget_rise" else ("1.59" if small else "2.19"), "1"],
-                                               ["1.154" if mode == "budget_rise" else ("1.604" if small else "2.204"), "1.01"]))
+                   for sym, k, bid, ask in zip(symbols, strikes, [bid, "1"], [ask, "1.01"]))
     far = (430, 429) if bearish else (500, 501)
     far_quotes = tuple(
         OptionQuoteSnapshot(f"SPY240105{kind[0].upper()}{strike*1000:08d}", "SPY", kind,
@@ -1400,7 +1414,8 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
                             as_of-timedelta(seconds=61) if mode == "stale" else as_of, "alpaca")
         for strike, bid, ask in zip(far, [".06", ".02"], [".07", ".03"])
     )
-    quotes += far_quotes
+    if mode != "below_quality":
+        quotes += far_quotes
     module.create_openai_recommendation_model.return_value.return_value = json.dumps({
         "decision": "TRADE", "symbol": "SPY", "option_type": kind, "expiration": expiry.isoformat(),
         "buy_strike": str(far[0]), "sell_strike": str(far[1]), "contracts": 1,
@@ -1423,6 +1438,8 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
         "ACTIVE", "USD", False, Decimal(5000), 3, 3)))
     monkeypatch.setattr(module, "run_live_production_autonomous_cycle", runtime.run_live_production_autonomous_cycle)
     def resolve(request):
+        if mode == "stop_during":
+            stopped.append(stop)
         if mode == "budget_rise":
             client.get_account.return_value.cash = "100"
         if mode == "tranche_appears":
@@ -1435,7 +1452,13 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     from lockean_lite.trade_journal import OptionTuning
     tuning = {("Bearish" if bearish else "Bullish"): OptionTuning(2, mode == "tuned_pause", None, None)}
     result = run(config(signal_mode=signal_mode, maximum_allowed_loss=Decimal(500),
+                        max_daily_stop_losses=3 if mode.startswith("stop_") else None,
                         option_tuning=tuning if mode in ("tuned", "tuned_pause") else {}))
+    if mode in ("stop_before", "stop_during"):
+        assert result.reason == "same_direction_stop_cooldown"
+        assert client.get_option_contracts.called == (mode == "stop_during")
+        client.submit_order.assert_not_called()
+        return
     if mode == "tuned_pause":
         assert result.reason == "automatic_setup_pause"
         client.submit_order.assert_not_called()
@@ -1451,18 +1474,18 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
         assert result.reason == "option_tranche_limit_reached"
         client.submit_order.assert_not_called()
         return
-    if mode in ("stale", "budget_rise") or (mode == "quote_ages" and bearish):
-        assert result.reason == ("option_spread_debit_below_minimum" if mode == "budget_rise" else "option_quote_stale")
+    if mode in ("stale", "budget_rise", "below_quality") or (mode == "quote_ages" and bearish):
+        assert result.reason == ("option_debit_below_minimum" if mode in ("budget_rise", "below_quality") else "option_quote_stale")
         client.submit_order.assert_not_called()
         return
     assert result.status == "SUBMITTED", result
     discovery_args = runtime.read_spy_directional_candidate_quotes.call_args.kwargs
     assert discovery_args["minimum_strike"] == Decimal(strikes[0]) - 20
     assert discovery_args["maximum_strike"] == Decimal(strikes[0]) + 20
-    assert result.worst_case_principal == ("60.00" if small else ({"opening": "120.00", "tuned": "240.00"}.get(mode, "480.00")))
+    assert result.worst_case_principal == ("70.00" if small else ({"opening": "120.00", "tuned": "240.00"}.get(mode, "480.00")))
     assert result.receipt_fingerprint
     order = client.submit_order.call_args.kwargs["order_data"]
-    assert (order.qty, order.limit_price) == ((1, .60) if small else ({"opening": 1, "tuned": 2}.get(mode, 4), 1.20))
+    assert (order.qty, order.limit_price) == ((1, .70) if small else ({"opening": 1, "tuned": 2}.get(mode, 4), 1.20))
     assert [(leg.symbol, leg.position_intent) for leg in order.legs] == [
         (symbols[0], "buy_to_open"), (symbols[1], "sell_to_open"),
     ]
@@ -1751,37 +1774,40 @@ def test_invalid_daily_stop_limit_rejected_before_broker_access(beta):
     factory.assert_not_called()
 
 
-@pytest.mark.parametrize("seconds_ago,expected", [(179, "post_exit_cooldown"), (180, "agent_declined_trade")])
-def test_option_stop_below_cap_keeps_scalp_cooldown(beta, seconds_ago, expected):
+def test_option_stop_below_daily_cap_allows_evaluating_next_signal(beta):
     _, _, cycle, client = beta
     stop = SimpleNamespace(id="stop", status="filled", client_order_id="lockean-sl-call-test",
-                           filled_qty="1", filled_at=NOW-timedelta(seconds=seconds_ago))
+                           filled_qty="1", filled_at=NOW-timedelta(seconds=179))
     client.get_orders.side_effect = lambda *, filter: [stop] if filter.status == "all" else []
-    assert run(config()).reason == expected
-    assert cycle.called == (expected == "agent_declined_trade")
+    assert run(config()).reason == "agent_declined_trade"
+    cycle.assert_called_once()
 
 
 @pytest.mark.parametrize("kind,direction", [("call", 1), ("put", -1)])
 @pytest.mark.parametrize("swing,budget,expected", [
-    (False, "80", "0.30"), (True, "80", "0.30"), (True, "18", "0.15"),
+    (False, "80", "0.70"), (True, "80", "0.70"), (True, "65", "0.65"), (True, "64", None),
 ])
 def test_spread_selection_prefers_near_money_and_enforces_debit_floor(kind, direction, swing, budget, expected):
     from lockean_lite.beta_session import select_vertical, size_vertical
     from lockean_lite.option_quote_snapshot import OptionQuoteSnapshot
+
     expiry = date(2024, 1, 5)
-    # The cheapest vertical is far from spot. A second closer eligible pair is still cheaper than ATM.
-    strikes = [500, 500+direction, 500+2*direction, 500+10*direction, 500+11*direction,
-               500+12*direction]
-    prices = [("1.09", "1.10"), (".80", ".81"), (".66", ".67"),
-              (".49", ".50"), (".43", ".44"), (".40", ".41")]
+    # The cheapest vertical is far from spot. A second two-point pair is less
+    # expensive than the nearest eligible pair and still meets the floor.
+    strikes = [500, 500+2*direction, 500+4*direction, 500+10*direction, 500+12*direction,
+               500+14*direction]
+    prices = [("1.69", "1.70"), ("1.00", "1.01"), (".36", ".37"),
+              (".09", ".10"), (".05", ".06"), (".03", ".04")]
     quotes = [OptionQuoteSnapshot(str(k), "SPY", kind, Decimal(k), expiry, Decimal(bid), Decimal(ask), NOW, "alpaca")
               for k, (bid, ask) in zip(strikes, prices)]
     budget = Decimal(budget)
-    if budget >= 20:
-        assert select_vertical(quotes[3:], kind, expiry, Decimal(500), budget, swing=swing) is None
+    assert select_vertical(quotes[3:], kind, expiry, Decimal(500), budget, swing=swing) is None
     candidate = select_vertical(quotes, kind, expiry, Decimal(500), budget, swing=swing)
+    if expected is None:
+        assert candidate is None
+        return
     assert candidate.net_debit == Decimal(expected)
-    assert candidate.legs[0].strike == (500 if expected == "0.30" else 500+direction)
+    assert candidate.legs[0].strike == (500 if expected == "0.70" else 500+2*direction)
     sized = size_vertical(candidate, budget, 25, swing=swing)
     assert sized.contracts * sized.net_debit * 100 <= budget
     assert sized.contracts >= 1
@@ -1967,11 +1993,13 @@ def test_trailing_option_exit_reprices_after_stale_cancel_without_reusing_peak_o
         return module.monitor_beta_share_exits(config(), {}, option_profit_state=state)
 
     state = {}
+    client.submit_order.return_value = SimpleNamespace(id="stale-exit")
     assert observe("1.10") is None
     assert observe("1.06").status == "TRAILING_PROFIT_EXIT"
     stale = SimpleNamespace(
         id="stale-exit", order_class="mleg", type="limit", status="new",
-        submitted_at=NOW - timedelta(seconds=31), filled_qty="0",
+        client_order_id="lockean-tp-call-first",
+        submitted_at=NOW - timedelta(seconds=31), filled_qty="0", limit_price="-1.06",
         legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close", filled_qty="0"),
               SimpleNamespace(symbol=short, position_intent="buy_to_close", filled_qty="0")],
     )
@@ -1980,13 +2008,40 @@ def test_trailing_option_exit_reprices_after_stale_cancel_without_reusing_peak_o
     assert observe("1.07").status == "STALE_EXIT_CANCELED"
     client.cancel_order_by_id.assert_called_once_with(stale.id)
     orders.clear()
+    assert observe("1.07").reason == "spread_close_pending"
+    stale.status = "canceled"
+    stale.filled_qty = "1"  # A fill raced with cancellation. The legs and positions have not caught up.
+    assert observe("1.07").reason == "spread_close_pending"
+    client.submit_order.assert_called_once()
+    stale.filled_qty = "0"
+    client.submit_order.return_value = SimpleNamespace(id="second-exit")
     assert observe("1.07").status == "TRAILING_PROFIT_EXIT"
-    assert client.submit_order.call_args.kwargs["order_data"].limit_price == -1.07
+    assert client.submit_order.call_args.kwargs["order_data"].limit_price == -1.04
+    assert observe("1.07").reason == "spread_close_pending"  # OPEN briefly omitted the accepted retry.
+    assert client.submit_order.call_count == 2
 
+    stale.id = "second-exit"
+    stale.status = "new"
+    stale.limit_price = "-1.04"
+    orders.append(stale)
+    assert observe("1.07").status == "STALE_EXIT_CANCELED"
+    orders.clear()
+    stale.status = "canceled"
+    client.submit_order.return_value = SimpleNamespace(id="third-exit")
+    assert observe("1.07").status == "TRAILING_PROFIT_EXIT"
+    assert client.submit_order.call_args.kwargs["order_data"].limit_price == -1.00
+
+    positions = module.read_live_paper_portfolio_snapshot.return_value.positions
+    stale.id = "third-exit"
+    stale.status = "filled"
+    stale.filled_qty = stale.legs[0].filled_qty = stale.legs[1].filled_qty = "2"
+    module.read_live_paper_portfolio_snapshot.return_value.positions = []
+    assert observe("1.02") is None
+    module.read_live_paper_portfolio_snapshot.return_value.positions = positions
     entries[0].id = "new-entry-after-close"
     assert observe("1.02") is None
     assert len(state) == 1
-    assert client.submit_order.call_count == 2
+    assert client.submit_order.call_count == 3
 
 
 
@@ -2852,3 +2907,209 @@ def test_b6_invalid_equity_keeps_signed_protective_exits_available(beta, monkeyp
     assert report.status == action
     assert report.authority_status == "AUTHORIZED"
     assert trading.submit_order.call_count + trading.close_position.call_count == 1
+
+
+@pytest.mark.parametrize("kind", ["call", "put"])
+def test_b7_rejects_sub_quality_debit_in_final_sizer(kind):
+    from lockean_lite.beta_session import size_vertical
+    from lockean_lite.trade_proposal import OptionLeg, TradeProposal
+
+    expiry = date(2024, 1, 5)
+    proposal = TradeProposal("candidate", "SPY", "bull_call_spread" if kind == "call" else "bear_put_spread",
+                             1, (OptionLeg(kind, Decimal(470), expiry, "buy"),
+                                 OptionLeg(kind, Decimal(472 if kind == "call" else 468), expiry, "sell")),
+                             Decimal(".64"))
+    with pytest.raises(ValueError, match="^option_debit_below_minimum$"):
+        size_vertical(proposal, Decimal(150), 5)
+    sized = size_vertical(replace(proposal, net_debit=Decimal(".65")), Decimal(150), 5)
+    assert sized.contracts == 2
+
+
+@pytest.mark.parametrize("direction,seconds,expected", [
+    ("bearish", 899, True), ("bullish", 899, False), ("bearish", 900, False),
+])
+def test_b7_directional_cooldown_uses_confirmed_broker_stop(direction, seconds, expected):
+    from lockean_lite.beta_session import _entry_cooldown_active
+
+    client = Mock()
+    client.get_orders.return_value = [
+        SimpleNamespace(id="closed-spread", status="filled", client_order_id="lockean-sl-put-stop",
+                        filled_qty="1", filled_at=NOW - timedelta(seconds=seconds)),
+        SimpleNamespace(id="unfilled-exit", symbol="SPY", status="canceled",
+                        client_order_id="ll-beta-shsl-canceled", filled_qty="0"),
+    ]
+    assert not _entry_cooldown_active(client, NOW, 180)
+    assert _entry_cooldown_active(client, NOW, 180, direction=direction) is expected
+
+
+@pytest.mark.parametrize("tag,prior_credit,fresh_credit,action,expected", [
+    ("lockean-tp-call-test", "1.30", "1.29", "TAKE_PROFIT_EXIT", -1.28),
+    ("lockean-sl-call-test", ".70", ".90", "RISK_STOP_EXIT", -.68),
+    ("lockean-sl-call-test", ".03", ".01", "RISK_STOP_EXIT", -.01),
+])
+def test_b7_latches_broker_tagged_protective_close_and_honors_executable_floor(
+    beta, tag, prior_credit, fresh_credit, action, expected,
+):
+    module, _, _, client = beta
+    configure_mock_share_positions(beta, [])
+    long, short, entries = option_tranche_inventory(beta, 1)
+    stale = SimpleNamespace(
+        id="managed-exit", order_class="mleg", type="limit", status="new", client_order_id=tag,
+        submitted_at=NOW - timedelta(seconds=31), filled_qty="0", limit_price="-" + prior_credit,
+        legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close", filled_qty="0"),
+              SimpleNamespace(symbol=short, position_intent="buy_to_close", filled_qty="0")],
+    )
+    opened = [stale]
+    client.get_orders.side_effect = lambda *, filter: entries if filter.status == "closed" else opened
+    client.get_order_by_id.return_value = stale
+    option_state = {}
+    assert module.monitor_beta_share_exits(config(), {}, option_profit_state=option_state).status == "STALE_EXIT_CANCELED"
+    stale.status = "canceled"
+    opened.clear()
+    module.OptionHistoricalDataClient.return_value.get_option_latest_quote.return_value = {
+        long: SimpleNamespace(symbol=long, bid_price=str(1 + Decimal(fresh_credit)), ask_price="2.50", timestamp=NOW),
+        short: SimpleNamespace(symbol=short, bid_price=".99", ask_price="1", timestamp=NOW),
+    }
+    report = module.monitor_beta_share_exits(config(), {}, option_profit_state=option_state)
+    assert report.status == action and report.receipt_fingerprint
+    assert client.submit_order.call_args.kwargs["order_data"].limit_price == expected
+
+
+@pytest.mark.parametrize("symbol,blocked", [("SH", True), ("SPY", False)])
+def test_b7_share_entry_uses_broker_confirmed_directional_stop(beta, symbol, blocked):
+    module, _, _, trading = beta
+    from lockean_lite.portfolio_gate import PortfolioEntryDecision
+
+    trading._base_url = "https://paper-api.alpaca.markets"
+    trading.get_account.return_value = SimpleNamespace(
+        status="ACTIVE", currency="USD", cash="1000", equity="100000", trading_blocked=False,
+    )
+    stop = SimpleNamespace(
+        id="share-stop", symbol="SH", status="canceled", side="sell", client_order_id="ll-beta-shsl-confirmed",
+        filled_qty="1", filled_at=NOW - timedelta(minutes=4),
+    )
+    trading.get_orders.side_effect = lambda *, filter: [stop] if filter.status == "all" else []
+    stock = module.StockHistoricalDataClient.return_value
+    current = datetime.now(timezone.utc)
+    stock.get_stock_latest_quote.return_value = {
+        symbol: SimpleNamespace(symbol=symbol, bid_price="33.99", ask_price="34.00", timestamp=current),
+    }
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    result = module._run_inverse_etf_entry(
+        symbol=symbol, trading=trading, stock=stock, risk_limit=Decimal(150),
+        recheck_entry=lambda: PortfolioEntryDecision(True, "market_open"), rationale="Strategy",
+        config=config(), as_of=NOW,
+    )
+    if blocked:
+        assert (result.status, result.reason) == ("HOLD", "same_direction_stop_cooldown")
+        trading.submit_order.assert_not_called()
+    else:
+        assert result.status == "SUBMITTED"
+        trading.submit_order.assert_called_once()
+
+
+def test_b7_share_submission_rechecks_market_after_slow_stop_history(beta):
+    module, _, _, trading = beta
+    from lockean_lite.portfolio_gate import PortfolioEntryDecision
+
+    trading._base_url = "https://paper-api.alpaca.markets"
+    trading.get_account.return_value = SimpleNamespace(
+        status="ACTIVE", currency="USD", cash="1000", equity="100000", trading_blocked=False,
+    )
+    stock = module.StockHistoricalDataClient.return_value
+    stock.get_stock_latest_quote.return_value = {"SH": SimpleNamespace(
+        symbol="SH", bid_price="33.99", ask_price="34.00", timestamp=datetime.now(timezone.utc),
+    )}
+    stock.get_stock_bars.return_value = SimpleNamespace(data={})
+    clock = trading.get_clock.return_value
+    calls = 0
+
+    def order_history(*, filter):
+        nonlocal calls
+        if filter.status == "all" and not filter.symbols:
+            calls += 1
+            if calls == 2:
+                clock.timestamp = clock.next_close - timedelta(minutes=29)
+        return []
+
+    trading.get_orders.side_effect = order_history
+
+    def entry_gate():
+        return module._market_entry_check(trading, new_entry_cutoff_minutes=30)[0]
+
+    result = module._run_inverse_etf_entry(
+        trading=trading, stock=stock, risk_limit=Decimal(150), recheck_entry=entry_gate,
+        rationale="Bearish", config=config(), as_of=NOW,
+    )
+    assert result.reason == "new_entry_cutoff"
+    trading.submit_order.assert_not_called()
+
+
+def test_b7_retries_only_remaining_option_units_after_stale_close_partially_fills(beta):
+    module, _, _, trading = beta
+    configure_mock_share_positions(beta, [])
+    long, short, history = option_tranche_inventory(beta, 1)
+    stale = SimpleNamespace(
+        id="partial-close", order_class="mleg", type="limit", status="new", client_order_id="lockean-sl-call-test",
+        submitted_at=NOW - timedelta(seconds=31), filled_qty="0", limit_price="-.70",
+        legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close", filled_qty="0"),
+              SimpleNamespace(symbol=short, position_intent="buy_to_close", filled_qty="0")],
+    )
+    opened = [stale]
+    trading.get_orders.side_effect = lambda *, filter: history if filter.status == "closed" else opened
+    trading.get_order_by_id.return_value = stale
+    option_state = {}
+
+    def tick():
+        return module.monitor_beta_share_exits(config(), {}, option_profit_state=option_state)
+
+    assert tick().status == "STALE_EXIT_CANCELED"
+    opened.clear()
+    stale.status = "canceled"
+    stale.filled_qty = stale.legs[0].filled_qty = stale.legs[1].filled_qty = "1"
+    stale.filled_at = NOW - timedelta(seconds=10)
+    module.OptionHistoricalDataClient.return_value.get_option_latest_quote.return_value = {
+        long: SimpleNamespace(symbol=long, bid_price="1.80", ask_price="1.85", timestamp=NOW),
+        short: SimpleNamespace(symbol=short, bid_price=".99", ask_price="1", timestamp=NOW),
+    }
+    assert tick().reason == "spread_close_pending"
+    trading.submit_order.assert_not_called()
+
+    history.append(stale)
+    snapshot = module.read_live_paper_portfolio_snapshot.return_value
+    snapshot.positions[0].qty, snapshot.positions[1].qty = Decimal(1), Decimal(-1)
+    snapshot.managed_spreads = 1
+    trading.submit_order.return_value = SimpleNamespace(id="replacement")
+    assert tick().status == "RISK_STOP_EXIT"
+    order = trading.submit_order.call_args.kwargs["order_data"]
+    assert (order.qty, order.limit_price) == (1, -.68)
+
+
+@pytest.mark.parametrize("working", [True, False])
+def test_b7_manual_cycle_only_reads_pending_option_close_state(beta, working, monkeypatch):
+    module, _, cycle, trading = beta
+    long = "SPY240105C00470000"
+    short = "SPY240105C00475000"
+    wanted = (frozenset({long, short}), frozenset({"entry"}), Decimal(1))
+    order = SimpleNamespace(
+        id="existing-close", order_class="mleg", status="new" if working else "filled", filled_qty="2",
+        legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close", filled_qty="2"),
+              SimpleNamespace(symbol=short, position_intent="buy_to_close", filled_qty="2")],
+    )
+    trading.get_order_by_id.return_value = order
+    holding = module.PendingOptionClose(order.id, long, short, 2)
+    option_state = {wanted: module.OptionProfitState(Decimal(0), False, False, pending_close=holding)}
+    monitor = Mock(return_value=module._hold("would_have_checked_unrelated_spread"))
+    monkeypatch.setattr(module, "_monitor_options", monitor)
+
+    result = module.run_single_beta_cycle(
+        config(), completed_through=date(2024, 1, 2), expiration=date(2024, 1, 5),
+        option_profit_state=option_state,
+    )
+    monitor.assert_not_called()
+    trading.cancel_order_by_id.assert_not_called()
+    trading.submit_order.assert_not_called()
+    if working:
+        assert result.reason == "spread_close_pending" and not cycle.called
+    else:
+        assert result.reason == "agent_declined_trade" and cycle.called

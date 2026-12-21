@@ -423,3 +423,53 @@ def test_b6_cli_keeps_protective_monitoring_when_eod_auto_flatten_is_off(tmp_pat
     ) == 0
     cycle.assert_not_called()
     monitor.assert_called_once()
+
+
+def test_b7_cli_persists_price_range_and_tuning_only_on_change(tmp_path, monkeypatch):
+    from decimal import Decimal
+    from lockean_lite import session_launcher
+    from lockean_lite.trade_journal import OptionTuning
+
+    journal = TradeJournal(tmp_path / "journal.jsonl")
+    entry = journal_id("managed-entry")
+    at = NOW.isoformat()
+    journal.append(ACCOUNT, [
+        {"kind": "decision", "event_id": "entry", "at": at, "order": entry, "option_entry": True},
+        {"kind": "fill", "event_id": "basis", "at": at, "trade": entry, "debit": "1.00"},
+    ])
+    client = Mock()
+    client.get_account.return_value.equity = "97000"
+    close = NOW.replace(hour=21)
+    client.get_clock.side_effect = [
+        SimpleNamespace(is_open=True, timestamp=NOW, next_close=close),
+        SimpleNamespace(is_open=True, timestamp=NOW.replace(minute=1), next_close=close),
+        SimpleNamespace(is_open=False, timestamp=close, next_close=close),
+    ]
+    monkeypatch.setattr(session_launcher, "broker_journal_events", Mock(return_value=[]))
+    monkeypatch.setattr(session_launcher, "sleep", Mock())
+    monkeypatch.setattr(session_launcher, "tune_options", Mock(return_value={
+        "Bullish": OptionTuning(2, False, Decimal("12"), Decimal("8")),
+    }))
+
+    def entry_tick(config, **kwargs):
+        if config.option_observer:
+            config.option_observer(frozenset({"managed-entry"}), Decimal("1.10"), NOW)
+        return BetaCycleReport("HOLD", "no_signal", "No trade")
+
+    def monitor(config, **kwargs):
+        if config.option_observer:
+            config.option_observer(frozenset({"managed-entry"}), Decimal(".93"), NOW.replace(minute=1))
+
+    monkeypatch.setattr(session_launcher, "run_single_beta_cycle", entry_tick)
+    monkeypatch.setattr(session_launcher, "monitor_beta_share_exits", monitor)
+    creds = SimpleNamespace(api_key="private-key", secret_key="private-secret")
+    assert session_launcher.run_adaptive_session(
+        client, creds, _profile(enable_auto_tuning=True), journal, ACCOUNT, NOW.date(), None,
+    ) == 0
+    rows = journal.read(ACCOUNT)
+    ranges = [row for row in rows if row["kind"] == "range"]
+    assert [Decimal(row["peak_gain"]) for row in ranges] == [Decimal(10), Decimal(10)]
+    assert [Decimal(row["worst_dip"]) for row in ranges] == [Decimal(10), Decimal(-7)]
+    [adjustment] = [row for row in rows if row["kind"] == "auto_tuning_adjustment"]
+    assert adjustment["settings"]["Bullish"]["contract_limit"] == 2
+    assert "private-key" not in repr(rows) and "private-secret" not in repr(rows)

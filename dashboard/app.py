@@ -55,7 +55,7 @@ from lockean_lite.alpaca_client_factory import create_paper_trading_client
 from lockean_lite.backtest_runner import (
     STRATEGY_LABELS, BacktestConfig, StrategyConfig, resolve_strategy, run_historical_backtest,
 )
-from lockean_lite import beta_session
+from lockean_lite import beta_session, trade_journal
 from lockean_lite.autonomous_session import DEFAULT_EOD_ENTRY_CUTOFF_MINUTES
 from lockean_lite.beta_session import (
     BetaSessionConfig,
@@ -1444,7 +1444,16 @@ def feedback_link():
     st.link_button("Give Beta Feedback", feedback_url(), type="primary")
 
 
+def paper_backend_ready() -> bool:
+    return hasattr(beta_session, "PendingOptionClose") and callable(getattr(trade_journal, "option_gain_observations", None))
+
+
 def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True, eod_only: bool = False) -> BetaCycleReport:
+    if not paper_backend_ready():
+        reset_cycle_scheduling()
+        message = "The paper cycle backend is updating. Refresh after the app restarts."
+        st.warning(message)
+        return BetaCycleReport("HOLD", "paper_backend_updating", message)
     cancel_queued_cycle()
     config = with_journal_settings(config)
     with st.status("Executing automated SPY decision cycle...", expanded=True):
@@ -1454,14 +1463,15 @@ def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True,
         st.text("3. Verifying Lockean Authority & risk caps")
         st.text("4. Routing to Alpaca Paper Execution Gateway")
         def execute():
+            option_state = st.session_state.setdefault("option_profit_state", {})
             if eod_only:
-                return run_single_beta_cycle(config, eod_only=True)
+                return run_single_beta_cycle(config, eod_only=True, option_profit_state=option_state)
             profit_state = st.session_state.setdefault("share_profit_state", {})
             if rerun:
-                return run_single_beta_cycle(config, profit_state=profit_state)
+                return run_single_beta_cycle(config, profit_state=profit_state, option_profit_state=option_state)
             return run_single_beta_cycle(
                 config, monitor_share_exits=True, profit_state=profit_state,
-                option_profit_state=st.session_state.setdefault("option_profit_state", {}),
+                option_profit_state=option_state,
             )
 
         try:
@@ -1551,32 +1561,12 @@ def public_strategy_label(config):
 
 
 def observe_option_gain(order_ids, credit, instant):
-    observed = st.session_state.setdefault("journal_ranges", {})
-    rows = []
-    records = st.session_state.get("journal_rows", [])
-    tracked = {row["order"] for row in records if row["kind"] == "decision" and row.get("option_entry")}
-    fills = latest_broker_records(records)
-    for broker_id in order_ids:
-        key = journal_id(broker_id)
-        if key not in tracked:
-            continue
-        previous = observed.get(key)
-        if previous is not None and previous[0] <= credit <= previous[1]:
-            continue
-        # Confirmed entry prices can also be applied after a later broker refresh.
-        fill = fills.get(("fill", key), {})
-        basis = Decimal(fill["debit"]) if fill.get("debit") is not None else None
-        low, high = previous or (credit, credit)
-        rows.append({"kind": "range", "event_id": f"range:{key}:{instant.isoformat()}:{credit}",
-                     "trade": key, "at": instant.isoformat(), "high_credit": str(credit), "low_credit": str(credit),
-                     "peak_gain": str((max(high, credit) - basis) * 100 / basis) if basis else None,
-                     "worst_dip": str((min(low, credit) - basis) * 100 / basis) if basis else None})
+    rows = trade_journal.option_gain_observations(
+        st.session_state.get("journal_rows", []), st.session_state.setdefault("journal_ranges", {}),
+        order_ids, credit, instant,
+    )
     if rows:
         st.session_state.setdefault("journal_pending", []).extend(rows)
-        for row in rows:
-            key = row["trade"]
-            low, high = observed.get(key, (credit, credit))
-            observed[key] = (min(low, credit), max(high, credit))
 
 
 def flush_journal_rows(*rows):
@@ -1907,6 +1897,9 @@ def monitor_auto_session(config: BetaSessionConfig) -> None:
     session = st.session_state.get("active_auto_session")
     if session is None:
         return
+    if not paper_backend_ready():
+        stop_auto_session("The paper cycle backend is updating. Refresh after the app restarts.")
+        st.rerun()
     if (
         st.session_state.get("dashboard_tab", LIVE_TAB) != LIVE_TAB
         or st.session_state.get("paper_connection") != "verified"
@@ -2122,7 +2115,8 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         "stale_entry_cancel_seconds", "share_position_cap", "take_profit_pct", "trailing_stop_pct",
         "new_entry_cutoff_minutes", "post_exit_cooldown_seconds", "max_tranches",
     }
-    if not required_fields.issubset(item.name for item in fields(config) if item.init):
+    if (not paper_backend_ready()
+            or not required_fields.issubset(item.name for item in fields(config) if item.init)):
         reset_cycle_scheduling()
         st.warning("The paper cycle backend is updating. Refresh after the app restarts.")
         return
@@ -2185,7 +2179,8 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         reset_cycle_scheduling()
         with st.spinner("Requesting paper share closes…"):
             try:
-                _journal_paper_action(config, lambda: beta_session.flatten_beta_positions(config))
+                option_state = st.session_state.setdefault("option_profit_state", {})
+                _journal_paper_action(config, lambda: beta_session.flatten_beta_positions(config, option_profit_state=option_state))
             except (SessionBusy, OSError):
                 record_paper_report(config, _locked_paper_report())
         _refresh_paper_after_action(config)
@@ -2543,7 +2538,8 @@ def render_trade_journal() -> None:
                            "Result": row["status"], "Authority": row.get("authority"),
                            "Receipt fingerprint": row.get("receipt_fingerprint")} for row in cli_decisions[-30:]],
                          hide_index=True, width="stretch")
-    events = [row for row in records if row["kind"] in {"decision", "adjustment", "tuning_reset", "stop_reset"}]
+    events = [row for row in records
+              if row["kind"] in {"decision", "adjustment", "auto_tuning_adjustment", "tuning_reset", "stop_reset"}]
     latest = latest_broker_records(records)
     events.extend(row for (kind, _), row in latest.items() if kind == "fill")
     events.extend(
@@ -2553,7 +2549,8 @@ def render_trade_journal() -> None:
     )
     exports = []
     event_names = {"decision": "Decision", "fill": "Opening fill", "trade": "Completed trade",
-                   "adjustment": "Automatic adjustment", "tuning_reset": "Auto-adjustments reset", "stop_reset": "Stop count reset",
+                   "adjustment": "Automatic adjustment", "auto_tuning_adjustment": "Automatic adjustment",
+                   "tuning_reset": "Auto-adjustments reset", "stop_reset": "Stop count reset",
                    "retracted": "Result withdrawn"}
     for row in sorted([*events, *trades], key=lambda item: item["at"], reverse=True):
         exports.append({

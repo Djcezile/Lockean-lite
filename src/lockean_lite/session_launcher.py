@@ -23,7 +23,7 @@ from lockean_lite.risk_policy import fresh_equity, read_equity_sample, resolve_c
 from lockean_lite.session_sync import PROFILE_SCHEMA_VERSION, ProfileValidationError, SessionBusy, acquire_session, load_profile, runtime_root
 from lockean_lite.trade_journal import (
     TradeJournal, authorized_share_close_hashes, broker_journal_events, completed_trades, journal_id,
-    strategy_journal_key, tune_options, unconfirmed_submission,
+    option_gain_observations, strategy_journal_key, tune_options, unconfirmed_submission,
 )
 from lockean_lite.safe_error_reporting import safe_exception_reason
 
@@ -179,7 +179,7 @@ def _sync_profile_journal(journal, client, account):
 
 
 def run_profile_tick(config, client, journal, account, now, *, cycle=None, session_id=None, git_commit=None,
-                     lease=None, reconcile=True, **cycle_args):
+                     lease=None, reconcile=True, observations=None, **cycle_args):
     if cycle is None:
         cycle = run_single_beta_cycle
 
@@ -187,8 +187,11 @@ def run_profile_tick(config, client, journal, account, now, *, cycle=None, sessi
         return cycle(config, **cycle_args)
 
     def persist(report):
+        rows = list(observations or ())
         if report is not None:
-            journal.append(account, [_profile_event(config, report, now, session_id, git_commit)])
+            rows.append(_profile_event(config, report, now, session_id, git_commit))
+        if rows:
+            journal.append(account, rows)
 
     if lease is not None:
         report = lease.run_mutation(action, persist=persist)
@@ -222,6 +225,23 @@ def _effective_config_event(config, profile, now, session_id, equity, observed_a
     return event
 
 
+def _tuning_adjustment_event(config, tuning, now, session_id):
+    return {
+        "kind": "auto_tuning_adjustment", "event_id": uuid4().hex, "at": now.isoformat(),
+        "source": "cli", "session_id": session_id, "strategy_key": strategy_journal_key(config),
+        "explanation": ("Adjusted automatic trade settings using confirmed results." if tuning
+                        else "Returned to the saved trade settings."),
+        "settings": {
+            direction: {
+                "contract_limit": setting.contract_limit, "paused": setting.paused,
+                "target_profit": str(setting.target_profit) if setting.target_profit is not None else None,
+                "trailing_activation": str(setting.trailing_activation) if setting.trailing_activation is not None else None,
+            }
+            for direction, setting in tuning.items()
+        },
+    }
+
+
 def run_adaptive_session(client, creds, profile, journal, account, completed_through, git_commit, *, lease=None,
                          expiration=None):
     """Use the beta entry and protection paths under the launcher writer lease."""
@@ -232,7 +252,7 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
     )
     journal_started = False
     session_id = uuid4().hex
-    share_state, option_state = {}, {}
+    share_state, option_state, option_ranges = {}, {}, {}
     next_cycle = None
     session_date = None
     outcomes = {}
@@ -289,7 +309,26 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
                 reset = max((datetime.fromisoformat(row["at"]) for row in records if row["kind"] == "tuning_reset"),
                             default=None)
                 trades = [row for row in completed_trades(records) if row.get("strategy_key") == key]
-                config = replace(config, option_tuning=tune_options(trades, now=now, after=reset))
+                tuning = {
+                    direction: setting for direction, setting in tune_options(trades, now=now, after=reset).items()
+                    if setting.paused or setting.contract_limit is not None
+                    or setting.target_profit is not None or setting.trailing_activation is not None
+                }
+                if tuning != config.option_tuning:
+                    try:
+                        journal.append(account, [_tuning_adjustment_event(config, tuning, now, session_id)])
+                    except Exception as error:
+                        print(f"PROFILE JOURNAL: entries paused | {safe_exception_reason(error)}")
+                        records = None
+                    else:
+                        config = replace(config, option_tuning=tuning)
+
+        observations = []
+
+        def observe_option_gain(order_ids, credit, instant):
+            observations.extend(option_gain_observations(records or (), option_ranges, order_ids, credit, instant))
+
+        config = replace(config, option_observer=observe_option_gain)
         remaining = clock.next_close - now
         common = dict(profit_state=share_state, option_profit_state=option_state)
         cycle = run_single_beta_cycle
@@ -304,7 +343,7 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
             cycle_args = {}
         report = run_profile_tick(
             config, client, journal, account, now, cycle=cycle, lease=lease, reconcile=False,
-            session_id=session_id, git_commit=git_commit, **common, **cycle_args,
+            session_id=session_id, git_commit=git_commit, observations=observations, **common, **cycle_args,
         )
         if entry_cycle:
             interval = 1800 if report.status == "SUBMITTED" else 900

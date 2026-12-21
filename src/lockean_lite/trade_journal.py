@@ -218,6 +218,35 @@ def latest_broker_records(records):
     return {key: value[1] for key, value in revisions.items()}
 
 
+def option_gain_observations(records, observed, order_ids, credit, instant):
+    """Journal new extremes for tracked option entries using the confirmed fill basis."""
+    tracked = {row["order"] for row in records if row["kind"] == "decision" and row.get("option_entry")}
+    fills = latest_broker_records(records)
+    rows = []
+    for order_id in sorted(order_ids, key=str):
+        key = journal_id(order_id)
+        if key not in tracked:
+            continue
+        previous = observed.get(key)
+        if previous is None:
+            samples = [row for row in records if row["kind"] == "range" and row.get("trade") == key]
+            lows = [_number(row.get("low_credit")) for row in samples]
+            highs = [_number(row.get("high_credit")) for row in samples]
+            previous = (min(lows), max(highs)) if samples and None not in (*lows, *highs) else None
+        if previous is not None and previous[0] <= credit <= previous[1]:
+            observed[key] = previous
+            continue
+        basis = _number(fills.get(("fill", key), {}).get("debit"))
+        low, high = previous or (credit, credit)
+        low, high = min(low, credit), max(high, credit)
+        rows.append({"kind": "range", "event_id": f"range:{key}:{instant.isoformat()}:{credit}",
+                     "trade": key, "at": instant.isoformat(), "high_credit": str(credit), "low_credit": str(credit),
+                     "peak_gain": str((high - basis) * 100 / basis) if basis and basis > 0 else None,
+                     "worst_dip": str((low - basis) * 100 / basis) if basis and basis > 0 else None})
+        observed[key] = (low, high)
+    return rows
+
+
 def _broker_revisions(records, results):
     previous = latest_broker_records(records)
     seen = {(row["kind"], row["trade"]) for row in results}
