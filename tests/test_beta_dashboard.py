@@ -134,9 +134,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     loss_slider.set_value(10000)
     control(app.slider, "Take-Profit (%)").set_value(2.5)
     control(app.slider, "Trailing Stop (%)").set_value(0.6)
-    trend_toggle = control(app.toggle, "Require Profit-First Trend Pre-Filter")
-    assert trend_toggle.value is False
-    trend_toggle.set_value(True)
+    assert all(toggle.label != "Require Profit-First Trend Pre-Filter" for toggle in app.toggle)
     app.run()
     control(app.button, "Test Paper Connection").click().run()
     assert not app.exception
@@ -157,7 +155,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert config.daily_loss_halt == Decimal("10000")
     assert config.take_profit_pct == Decimal("2.5")
     assert config.trailing_stop_pct == Decimal("0.6")
-    assert config.require_profit_first_trend is True
+    assert config.require_profit_first_trend is False
     assert os.environ["ALPACA_API_KEY"] == "shared-key"
     assert app.session_state["live_decisions"][-1][1].authority_status == "REJECTED"
     control(app.button, "View Decision & Authority Log").click().run()
@@ -240,7 +238,7 @@ def test_dashboard_import_prefers_checkout_to_an_older_install(tmp_path, preload
 
     assert process.returncode == 0, process.stderr
 
-@pytest.mark.parametrize("cancel_by", ["button", "slider", "upgrade", "option_defaults_upgrade"])
+@pytest.mark.parametrize("cancel_by", ["button", "slider", "upgrade", "option_defaults_upgrade", "trend_filter_upgrade"])
 def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monkeypatch, cancel_by):
     from lockean_lite.paper_portfolio_snapshot import create_paper_portfolio_snapshot
 
@@ -274,10 +272,14 @@ def test_closed_market_queue_requires_explicit_action_and_can_be_cancelled(monke
         del app.session_state["option_trailing_policy_v1"]
         app.run()
         assert any("Scheduled actions paused after upgrade" in warning.value for warning in app.warning)
-    elif cancel_by == "option_defaults_upgrade":
-        app.session_state["option_risk_defaults_v2"] = False
+    elif cancel_by in {"option_defaults_upgrade", "trend_filter_upgrade"}:
+        marker, warning_text = {
+            "option_defaults_upgrade": ("option_risk_defaults_v2", "Review the new option risk defaults"),
+            "trend_filter_upgrade": ("bullish_trend_filter_removed", "Review trade direction settings"),
+        }[cancel_by]
+        app.session_state[marker] = False
         app.run()
-        assert any("Review the new option risk defaults" in warning.value for warning in app.warning)
+        assert any(warning_text in warning.value for warning in app.warning)
     else:
         control(app.button, "Cancel Queued Cycle").click().run()
     assert not app.exception
@@ -747,7 +749,11 @@ def test_option_tuning_keeps_auto_session_armed_and_reaches_next_cycle(monkeypat
 
 
 
-def test_previous_option_defaults_require_auto_session_rearm(monkeypatch, paper_telemetry_broker):
+@pytest.mark.parametrize(("marker", "warning_text"), [
+    ("option_risk_defaults_v2", "Review the new option risk defaults"),
+    ("bullish_trend_filter_removed", "Review trade direction settings"),
+])
+def test_policy_updates_require_auto_session_rearm(monkeypatch, paper_telemetry_broker, marker, warning_text):
     cycle = Mock(return_value=BetaCycleReport("HOLD", "test_hold", "No entry."))
     monkeypatch.setattr("lockean_lite.beta_session.run_single_beta_cycle", cycle)
     monkeypatch.setattr("lockean_lite.beta_session.monitor_beta_share_exits", Mock(return_value=None))
@@ -758,12 +764,12 @@ def test_previous_option_defaults_require_auto_session_rearm(monkeypatch, paper_
     control(app.button, "Start Auto-Session").click().run()
     cycle.assert_called_once()
 
-    app.session_state["option_risk_defaults_v2"] = False
+    app.session_state[marker] = False
     paper_telemetry_broker.get_clock.return_value.timestamp += timedelta(minutes=5)
     app.run()
     assert not app.exception
     assert "active_auto_session" not in app.session_state
-    assert any("Review the new option risk defaults" in warning.value for warning in app.warning)
+    assert any(warning_text in warning.value for warning in app.warning)
     cycle.assert_called_once()
 
     control(app.button, "Start Auto-Session").click().run()
@@ -849,7 +855,8 @@ def test_autonomous_profile_control_requires_operator_mode(monkeypatch, operator
 def test_cli_ownership_disables_live_orders_and_strategy_profile_round_trips(
     paper_telemetry_broker, tmp_path, monkeypatch,
 ):
-    from lockean_lite.session_sync import acquire_session, load_profile
+    from dataclasses import replace
+    from lockean_lite.session_sync import acquire_session, load_profile, save_profile
     from lockean_lite.trade_journal import journal_id
 
     monkeypatch.setenv("LOCKEAN_ENABLE_AUTONOMOUS_PROFILE", "1")
@@ -872,8 +879,11 @@ def test_cli_ownership_disables_live_orders_and_strategy_profile_round_trips(
     control(app.button, "Save as Autonomous Profile").click().run()
     assert any("Saved this strategy for the autonomous paper launcher" in item.value for item in app.success)
     profile = load_profile(tmp_path, account)
+    assert profile.require_profit_first_trend is False
     assert profile.strategy.base_rule_type == "auto_regime"
     assert profile.instrument_mode == "options_with_sh"
+    save_profile(tmp_path, account, replace(profile, require_profit_first_trend=True))
+    assert load_profile(tmp_path, account).require_profit_first_trend is True
 
 
 

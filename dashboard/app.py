@@ -1237,12 +1237,6 @@ def sidebar_controls() -> BetaSessionConfig:
                 "Trailing Stop (%)", 0.2, 2.0, 0.4, step=0.1, on_change=cancel_queued_cycle,
                 help="Activates at a 0.5% observed gain. The stop floor then follows the highest observed price.",
             )
-            require_trend = st.toggle(
-                "Require Profit-First Trend Pre-Filter",
-                value=False,
-                help="Bullish alignment only. Enabling this excludes bear puts and SH entries.",
-                on_change=reset_cycle_scheduling,
-            )
         config = BetaSessionConfig(
             alpaca_key=key.strip(),
             alpaca_secret=secret.strip(),
@@ -1280,7 +1274,7 @@ def sidebar_controls() -> BetaSessionConfig:
         if hasattr(config, "allow_short"):
             config = replace(config, allow_short=allow_short)
         if hasattr(config, "require_profit_first_trend"):
-            config = replace(config, require_profit_first_trend=require_trend)
+            config = replace(config, require_profit_first_trend=False)
         auto_tuning = st.toggle(
             "Auto-Adjust Strategy Settings", value=True, key="enable_strategy_tuning",
             on_change=cancel_queued_cycle,
@@ -2672,6 +2666,13 @@ if not st.session_state.get("option_risk_defaults_v2"):
         st.warning("Scheduled actions paused after upgrade. Review the new option risk defaults and any open orders before restarting.")
         reset_cycle_scheduling()
     st.session_state.option_risk_defaults_v2 = True
+
+# An armed session may have been started with the former bullish-only filter.
+if not st.session_state.get("bullish_trend_filter_removed"):
+    if st.session_state.get("active_auto_session") or st.session_state.get("queued_paper_cycle"):
+        st.warning("Scheduled actions paused after upgrade. Review trade direction settings before restarting.")
+        reset_cycle_scheduling()
+    st.session_state.bullish_trend_filter_removed = True
 
 if on_welcome():
     reset_cycle_scheduling()
