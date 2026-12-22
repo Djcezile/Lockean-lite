@@ -111,6 +111,7 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
         paper_order_id="private-broker-order-id",
         authority_status="REJECTED", ai_decision="TRADE", ai_rationale="Private session rationale.",
         regime="Regime: Choppy (ADX 16.4) → RSI Mean Reversion",
+        regime_source="deterministic_adaptive",
         authority_rules_evaluated=("max_loss_exceeds_limit",),
     ))
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
@@ -169,10 +170,12 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert record["git_commit_sha"] == "a" * 40
     assert record["strategy_mode"] == "auto_regime"
     assert "RSI Mean Reversion" in record["detected_regime"]
+    assert record["regime_source"] == "deterministic_adaptive"
     assert record["authority_rules_evaluated"] == ["max_loss_exceeds_limit"]
     assert record["receipt_fingerprint"] is None
     row, = csv.DictReader(csv_content.splitlines())
     assert json.loads(row["authority_rules_evaluated"]) == record["authority_rules_evaluated"]
+    assert row["regime_source"] == record["regime_source"]
     for payload in (jsonl, csv_content):
         for private in ("tester-secret", "private-broker-order-id", "Private session rationale"):
             assert private not in payload

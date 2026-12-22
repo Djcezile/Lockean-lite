@@ -52,3 +52,9 @@ When a profit target, trailing profit lock, or loss limit triggers an option clo
 After Alpaca confirms a stop-loss fill, new entries in that same market direction wait 15 minutes. The other direction can still be evaluated if the daily loss and stop limits, pending orders, and all other checks allow it. Resetting today's stop count leaves the 15-minute wait in effect.
 
 The dashboard and autonomous launcher record the highest and lowest observed option spread values to the same trade journal. The launcher also records when automatic tuning changes its active settings. Those records contain the changed settings, strategy reference, and timestamp, and omit API keys and secrets. Use the decision log and trade history export to review them.
+
+## B8 Automatic Market Adaptation
+
+Automatic Market Adaptation works in the dashboard and in autonomous profile sessions without an OpenAI key or OpenAI tokens. It uses completed market bars to choose a rule for sideways markets, steady trends, or fast moves. The local calculation still needs market bars.
+
+An OpenAI key entered in the dashboard or configured for the CLI enables an optional second opinion. If OpenAI cannot complete the request, the session uses the local signal and checks the current entry and paper trading limits. A successful second opinion can still decline a trade. The decision journal records `deterministic_adaptive` for local decisions and `ai_adaptive` when the optional advisor was used.

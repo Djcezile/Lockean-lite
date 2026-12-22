@@ -1656,6 +1656,7 @@ def record_paper_report(config: BetaSessionConfig, report: BetaCycleReport) -> b
         "option_entry": report.status == "SUBMITTED" and not report.share_symbol,
         "share_close_order_hashes": close_hashes,
         "explanation": journal_decision_text(report), "authority": report.authority_status,
+        "regime": report.regime, "regime_source": getattr(report, "regime_source", None),
     })
     if report.status == "SUBMISSION_UNCONFIRMED":
         st.session_state.paper_reconciliation_required = True
@@ -1689,8 +1690,9 @@ STRATEGY_PLAYBOOK = {
         "It switches between RSI Mean Reversion in choppy markets, SMA Trend Crossover in steady trends, "
         "and Momentum Breakout when a trend accelerates.",
         "Changing conditions where no single rule fits every market.",
-        "The route uses completed bars. With an OpenAI key, live Alpaca headlines can inform an optional "
-        "second opinion on the routed signal. Historical replay uses bars only.",
+        "ADX and ATR routing runs locally on completed bars and requires zero OpenAI tokens. "
+        "An optional OpenAI key enables a second opinion with live Alpaca news. "
+        "If that request fails, the local signal is used. Historical replay uses bars only.",
     ),
     "baseline_rule": (
         "Follows steady trends by buying when the short-term average price rises above the longer-term average.",
@@ -1733,7 +1735,8 @@ PLAIN_ADAPTIVE_GUIDE = (
     "Checks whether prices are trending, moving sideways, or moving more sharply than usual. "
     "It then chooses a rule suited to those conditions.",
     "Changing conditions where no single rule fits every market.",
-    "Uses completed price bars. Live news can inform a second opinion when an AI key is connected.",
+    "Runs on its own with no OpenAI key or credits needed. Add a key if you want a second opinion. "
+    "If that request fails, the local rule still runs.",
 )
 
 
@@ -2372,6 +2375,7 @@ def paper_audit_exports(records) -> tuple[str, str]:
         "git_commit_sha": getattr(report, "git_commit_sha", None),
         "strategy_mode": getattr(report, "strategy_mode", None),
         "detected_regime": report.regime,
+        "regime_source": getattr(report, "regime_source", None),
         "status": report.status,
         "reason": report.reason,
         "authority_status": report.authority_status,
@@ -2556,7 +2560,8 @@ def render_trade_journal() -> None:
         exports.append({
             "Time": row["at"], "Event": event_names[row["kind"]], "Strategy": row.get("strategy"),
             "Session source": "CLI" if row.get("source") == "cli" else "Streamlit",
-            "Market regime": row.get("regime"), "Receipt fingerprint": row.get("receipt_fingerprint"),
+            "Market regime": row.get("regime"), "Regime source": row.get("regime_source"),
+            "Receipt fingerprint": row.get("receipt_fingerprint"),
             "Market direction": row.get("direction"), "What happened": row.get("explanation") or row.get("exit_reason"),
             "Safety review": {"AUTHORIZED": "Approved", "REJECTED": "Rejected"}.get(row.get("authority")),
             "Contracts": row.get("contracts"), "Shares": row.get("shares"),

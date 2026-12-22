@@ -225,3 +225,4 @@ class BetaCycleReport:
     git_commit_sha: str | None = None
     strategy_mode: str | None = None
     proposal: dict | None = None
+    regime_source: str | None = None

@@ -104,6 +104,7 @@ def test_session_credentials_override_environment(beta, monkeypatch):
 @pytest.mark.parametrize(("error", "reason", "message"), [
     (TimeoutError("sensitive-key"), "provider_timeout", "timed out"),
     (ValueError("ai_recommendation_invalid_json"), "ai_invalid_response", "unusable response"),
+    (ValueError("ai_model_request_failed"), "ai_request_failed", "could not complete"),
 ])
 def test_external_errors_return_safe_holds(beta, error, reason, message):
     _, _, cycle, client = beta
@@ -956,6 +957,7 @@ def test_auto_regime_advisor_gets_untrusted_news_but_cannot_reverse_route(beta, 
 
     assert report.status == "HOLD"
     assert "SMA Trend Crossover" in report.regime
+    assert report.regime_source == "ai_adaptive"
     prompt = model.call_args.args[0]
     assert "untrusted market-news data" in prompt
     assert "CPI report" in prompt
@@ -1351,7 +1353,7 @@ def test_monitor_reconciled_option_close(beta, monkeypatch, kind, long, short, b
 @pytest.mark.parametrize("bearish", [True, False])
 @pytest.mark.parametrize("small", [True, False])
 @pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise", "opening", "trend_block", "trend_flip", "quote_ages", "tranche_appears", "tuned", "tuned_pause",
-                                  "stop_before", "stop_during", "stop_opposite", "below_quality"])
+                                  "stop_before", "stop_during", "stop_opposite", "below_quality", "adaptive_unavailable", "adaptive_offline", "adaptive_risk_changed"])
 def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, small, mode):
     import json
 
@@ -1397,8 +1399,10 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
             SimpleNamespace(date=date(2024, 1, 3) - timedelta(days=offset))
             for offset in (6, 5, 4, 1, 0)
         ]
-    bars = tuple(MarketBar(NOW - timedelta(days=19-i), *(Decimal(480-i if bearish else 460+i),)*4, 1000)
-                 for i in range(20))
+    count = 40 if mode.startswith("adaptive_") else 20
+    bars = tuple(MarketBar(NOW - timedelta(days=count-1-i),
+                           *(Decimal(460+count-i if bearish else 480-count+i),)*4, 1000)
+                 for i in range(count))
     spy = MarketEvidence("spy", "SPY", NOW, "alpaca", bars)
     vix = MarketEvidence("vix", "VIX", NOW, "cboe", bars)
     symbols = [f"SPY240105{kind[0].upper()}{k*1000:08d}" for k in strikes]
@@ -1451,9 +1455,24 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     signal_mode = "ai_provider" if mode in ("ai_provider", "stale") else "baseline_rule"
     from lockean_lite.trade_journal import OptionTuning
     tuning = {("Bearish" if bearish else "Bullish"): OptionTuning(2, mode == "tuned_pause", None, None)}
-    result = run(config(signal_mode=signal_mode, maximum_allowed_loss=Decimal(500),
-                        max_daily_stop_losses=3 if mode.startswith("stop_") else None,
-                        option_tuning=tuning if mode in ("tuned", "tuned_pause") else {}))
+    settings = config(signal_mode=signal_mode, maximum_allowed_loss=Decimal(500),
+                      max_daily_stop_losses=3 if mode.startswith("stop_") else None,
+                      option_tuning=tuning if mode in ("tuned", "tuned_pause") else {})
+    if mode.startswith("adaptive_"):
+        settings = replace(settings, signal_mode="auto_regime",
+                           openai_key="" if mode == "adaptive_offline" else settings.openai_key)
+        def unavailable(_prompt):
+            if mode == "adaptive_risk_changed":
+                module.read_live_paper_portfolio_snapshot.return_value.day_pl = Decimal("-1000")
+            raise ValueError("ai_model_request_failed")
+
+        module.create_openai_recommendation_model.return_value.side_effect = unavailable
+    result = run(settings)
+    if mode == "adaptive_risk_changed":
+        assert result.reason == "daily_loss_limit_reached"
+        assert result.regime_source == "deterministic_adaptive"
+        client.submit_order.assert_not_called()
+        return
     if mode in ("stop_before", "stop_during"):
         assert result.reason == "same_direction_stop_cooldown"
         assert client.get_option_contracts.called == (mode == "stop_during")
@@ -1479,6 +1498,10 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
         client.submit_order.assert_not_called()
         return
     assert result.status == "SUBMITTED", result
+    if mode.startswith("adaptive_"):
+        assert result.regime_source == "deterministic_adaptive"
+        assert "SMA Trend Crossover" in result.regime
+        assert module.create_openai_recommendation_model.called == (mode == "adaptive_unavailable")
     discovery_args = runtime.read_spy_directional_candidate_quotes.call_args.kwargs
     assert discovery_args["minimum_strike"] == Decimal(strikes[0]) - 20
     assert discovery_args["maximum_strike"] == Decimal(strikes[0]) + 20
@@ -3113,3 +3136,62 @@ def test_b7_manual_cycle_only_reads_pending_option_close_state(beta, working, mo
         assert result.reason == "spread_close_pending" and not cycle.called
     else:
         assert result.reason == "agent_declined_trade" and cycle.called
+
+
+@pytest.mark.parametrize("entry_point,key", [("dashboard", ""), ("dashboard", " "), ("cli", None), ("cli", "")])
+@pytest.mark.parametrize("closes,label", [
+    ([100 + index % 2 for index in range(40)], "RSI Mean Reversion"),
+    (list(range(100, 140)), "SMA Trend Crossover"),
+    ([*range(100, 139), 180], "Momentum Breakout"),
+])
+def test_b8_no_key_resolves_adaptive_regime(beta, monkeypatch, tmp_path, entry_point, key, closes, label):
+    from lockean_lite import session_launcher
+    from lockean_lite.market_evidence import MarketBar
+    from lockean_lite.session_sync import StrategyProfile
+    from lockean_lite.trade_journal import TradeJournal, journal_id
+
+    module, _, production, _ = beta
+    series = tuple(MarketBar(NOW - timedelta(days=40-i), *(Decimal(close),)*4, 1)
+                   for i, close in enumerate(closes))
+    monkeypatch.setattr(module, "read_spy_daily_evidence", Mock(return_value=SimpleNamespace(bars=series)))
+
+    def run_model(*, session_clients, **kwargs):
+        session_clients.observe_quotes(())
+        session_clients.model("Mocked evidence")
+        return SimpleNamespace(status="NO_TRADE", reason="agent_declined_trade")
+
+    production.side_effect = run_model
+    settings = replace(config(signal_mode="auto_regime"), openai_key=key or "")
+    if entry_point == "dashboard":
+        report = run(settings)
+        assert report.reason == "baseline_no_trade"
+        regime, source = report.regime, report.regime_source
+    else:
+        if key is None:
+            monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        else:
+            monkeypatch.setenv("OPENAI_API_KEY", key)
+        client = Mock()
+        client.get_orders.return_value = []
+        client.get_account.return_value.equity = "100000"
+        close = NOW + timedelta(hours=4)
+        client.get_clock.side_effect = [
+            SimpleNamespace(is_open=True, timestamp=NOW, next_close=close),
+            SimpleNamespace(is_open=False, timestamp=close, next_close=close),
+        ]
+        monkeypatch.setattr(session_launcher, "sleep", Mock())
+        journal = TradeJournal(tmp_path / "journal.jsonl")
+        account = journal_id("paper")
+        profile = StrategyProfile.from_config(module.resolve_strategy("auto_regime"), settings)
+        creds = SimpleNamespace(api_key="fake-key", secret_key="fake-secret")
+        assert session_launcher.run_adaptive_session(
+            client, creds, profile, journal, account, date(2024, 1, 2), None, expiration=date(2024, 1, 5),
+        ) == 0
+        [row] = [row for row in journal.read(account) if row["kind"] == "decision"]
+        assert row["reason"] == "baseline_no_trade"
+        assert "fake-secret" not in repr(row)
+        regime, source = row["regime"], row["regime_source"]
+    assert label in regime
+    assert source == "deterministic_adaptive"
+    module.create_openai_recommendation_model.assert_not_called()
+    module.fetch_spy_market_news.assert_not_called()

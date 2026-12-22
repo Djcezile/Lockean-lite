@@ -163,6 +163,7 @@ def _profile_event(config, report, now, session_id, git_commit):
         "share_close_order_hashes": close_hashes, "authority": report.authority_status,
         "authority_rules": list(report.authority_rules_evaluated),
         "receipt_fingerprint": report.receipt_fingerprint, "regime": report.regime,
+        "regime_source": report.regime_source,
         "proposal": getattr(report, "proposal", None), "decision": report.ai_decision, "explanation": report.message,
     }
 
@@ -247,7 +248,7 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
     """Use the beta entry and protection paths under the launcher writer lease."""
     config = BetaSessionConfig(
         alpaca_key=creds.api_key, alpaca_secret=creds.secret_key,
-        openai_key=os.environ.get("OPENAI_API_KEY", ""),
+        openai_key=os.environ.get("OPENAI_API_KEY", "").strip(),
         **profile.config_settings(),
     )
     journal_started = False

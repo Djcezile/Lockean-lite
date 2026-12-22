@@ -2279,14 +2279,16 @@ def _baseline_recommendation(
     if strategy.base_rule_type == AUTO_REGIME:
         strategy = replace(strategy, allow_short=allow_short)
     signal, rationale, regime = evaluate_strategy_signal(strategy, evidence.bars)
-    if regime and on_regime is not None:
+    if on_regime is not None:
         on_regime(regime)
     bearish = signal == "SHORT"
     kind = "put" if bearish else "call"
     if bearish and not allow_short:
         raise ValueError("short_selling_disabled")
     if signal in ("SHORT", "LONG") and ai_advisor is not None:
-        return ai_advisor(rationale, kind)
+        recommendation = ai_advisor(rationale, kind)
+        if recommendation is not None:
+            return recommendation
     if select_fresh is not None:
         quotes = select_fresh(kind)
     if bearish and (instrument_mode == "shares_only" or force_sh):
@@ -2349,6 +2351,8 @@ def run_single_beta_cycle(
                    and (strategy is None or strategy.allow_short))
     thesis = strategy.custom_ai_instructions.strip() if strategy else ""
     adaptive = strategy is not None and strategy.base_rule_type == AUTO_REGIME
+    regime = None
+    regime_source = None
     has_openai = isinstance(config.openai_key, str) and bool(config.openai_key.strip())
     if not isinstance(config.symbol, str) or config.symbol.strip().upper() != "SPY":
         return _hold("unsupported_symbol", "The paper strategy currently supports SPY only.")
@@ -2645,7 +2649,8 @@ def run_single_beta_cycle(
                                 client=evidence_client, completed_through=completed_through, start=DEFAULT_HISTORY_START,
                             )
                             signal, rationale, regime = evaluate_strategy_signal(strategy, evidence.bars)
-                            return replace(_hold(blocked), regime=regime, ai_rationale=rationale)
+                            return replace(_hold(blocked), regime=regime, ai_rationale=rationale,
+                                           regime_source="deterministic_adaptive" if adaptive else None)
                     return _hold(blocked)
 
             if stock is None:
@@ -2795,11 +2800,11 @@ def run_single_beta_cycle(
                     raise _BuySpyShares(payload["rationale"])
                 raise _ShareExitReport(_hold("no_call_spread_available"))
 
-            regime = None
-
             def record_regime(summary):
-                nonlocal regime
+                nonlocal regime, regime_source
                 regime = summary
+                if adaptive:
+                    regime_source = "deterministic_adaptive"
 
             def spread_context(prompt):
                 if not profile.pdt_limited:
@@ -2812,8 +2817,11 @@ def run_single_beta_cycle(
                 )
 
             def model_with_news(prompt):
+                nonlocal regime_source
                 news = fetch_spy_market_news(config)
                 check_inference()
+                if adaptive:
+                    regime_source = "ai_adaptive"
                 return ai_model(_news_context(prompt, news))
 
             def model(prompt):
@@ -2825,7 +2833,7 @@ def run_single_beta_cycle(
 
             if strategy is not None:
                 def model(prompt):
-                    def advise(rationale, option_type):
+                    def request_advice(rationale, option_type):
                         if shares_only or (fallback and (quotes == () or (force_sh and option_type == "put"))):
                             return share_advice("SHORT" if option_type == "put" else "LONG")
                         if quotes == ():
@@ -2859,6 +2867,18 @@ def run_single_beta_cycle(
                                 "rationale": "The advisor disagreed with the routed direction.",
                             })
                         return response
+
+                    def advise(rationale, option_type):
+                        nonlocal regime_source
+                        try:
+                            return request_advice(rationale, option_type)
+                        except ValueError as error:
+                            if not adaptive or str(error) != "ai_model_request_failed":
+                                raise
+                            regime_source = "deterministic_adaptive"
+                            # A failed request may have taken long enough for entry gates to change.
+                            check_inference()
+                            return None
 
                     return _baseline_recommendation(
                         trading=trading, stock=stock, options=options,
@@ -2954,7 +2974,7 @@ def run_single_beta_cycle(
                     vix_history_source=ResilientVixHistorySource(fetcher=fetch_official_vix_history),
                 )
             except _ShareExitReport as exit_result:
-                return replace(exit_result.report, regime=regime)
+                return replace(exit_result.report, regime=regime, regime_source=regime_source)
             except (_BearishSignal, _BuySpyShares) as signal:
                 if config.instrument_mode == "options_only" or (isinstance(signal, _BuySpyShares) and not shares_only):
                     return _hold("instrument_mode_blocked")
@@ -2970,7 +2990,7 @@ def run_single_beta_cycle(
                     route = force_sh_reason or (EMPTY_OPTION_CHAIN if quotes == () else None)
                     if route:
                         report = replace(report, message=f"{report.message} Option fallback: {route}.")
-                return replace(report, regime=regime)
+                return replace(report, regime=regime, regime_source=regime_source)
             if result.status == "SUBMITTED":
                 order_id = result.execution_proof.broker_order_id if result.execution_proof else None
                 report = BetaCycleReport(
@@ -3000,7 +3020,8 @@ def run_single_beta_cycle(
                 ai_decision=diagnostics.get("agent_decision"),
                 ai_rationale=diagnostics.get("agent_rationale"),
                 regime=regime,
+                regime_source=regime_source,
                 proposal=_proposal_summary(sized) if sized is not None else proposed,
             )
     except Exception as error:
-        return _error_report(error)
+        return replace(_error_report(error), regime=regime, regime_source=regime_source)
