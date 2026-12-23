@@ -13,7 +13,7 @@ from threading import RLock
 from zoneinfo import ZoneInfo
 
 from alpaca.trading.enums import QueryOrderStatus
-from alpaca.trading.requests import GetOrdersRequest
+from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
 
 
 from lockean_lite.backtest_runner import resolve_strategy
@@ -438,7 +438,24 @@ class PostLossCooldowns:
     exempt_orders: frozenset[str]
 
 
-def _post_loss_close_evidence(records, orders, trades, now):
+def confirmed_empty_option_close(order, pair):
+    if (_text(getattr(order, "order_class", None)) != "mleg"
+            or _text(getattr(order, "status", None)) not in {"canceled", "expired", "rejected"}
+            or _number(getattr(order, "filled_qty", None)) != 0):
+        return False
+    legs = getattr(order, "legs", None) or ()
+    if not legs:
+        # The broker can omit nested legs for terminal orders with no execution.
+        return True
+    expected = dict(zip(("sell_to_close", "buy_to_close"), pair))
+    return len(legs) == 2 and {
+        _text(getattr(leg, "position_intent", None)): getattr(leg, "symbol", None) for leg in legs
+    } == expected and all(
+        getattr(leg, "filled_qty", None) is None or _number(leg.filled_qty) == 0 for leg in legs
+    )
+
+
+def _post_loss_close_evidence(client, records, orders, trades, now):
     """Verify all closing quantities independently of the journal's display rows."""
     allocated = defaultdict(int)
     for row in trades:
@@ -455,6 +472,22 @@ def _post_loss_close_evidence(records, orders, trades, now):
                       key=lambda row: row["revision"]):
         evidence[row["close_key"]] = row
     emitted = []
+
+    def record(key, pair, outcome):
+        previous = evidence.get(key, {})
+        if previous.get("outcome") == outcome:
+            return
+        direction = previous.get("direction") or ("bullish" if pair[0][9] == "C" else "bearish")
+        revision = journal_id((previous.get("event_id"), key, outcome))
+        event = {
+            "kind": "post_loss_evidence", "event_id": "post-loss-evidence:" + revision, "close_key": key,
+            "at": now.astimezone(timezone.utc).isoformat(), "direction": direction, "outcome": outcome,
+            "revision": previous.get("revision", 0) + 1,
+        }
+        emitted.append(event)
+        evidence[key] = event
+
+    observed = set()
     for order in orders:
         raw_id = str(getattr(order, "id", ""))
         key = journal_id(raw_id)
@@ -462,32 +495,34 @@ def _post_loss_close_evidence(records, orders, trades, now):
         expected = ("sell_to_close", "buy_to_close")
         broker_pair = tuple(getattr(legs.get(intent), "symbol", None) for intent in expected)
         pair = protective.get(raw_id) or broker_pair
-        previous = evidence.get(key, {})
-        if pair not in tracked and raw_id not in protective and not previous:
+        if pair not in tracked and raw_id not in protective and key not in evidence:
             continue
+        observed.add(raw_id)
+        fill = _read_fill(order)
         qty = _number(getattr(order, "filled_qty", None))
         leg_quantities = [_number(getattr(legs.get(intent), "filled_qty", None)) for intent in expected]
-        matched_legs = (
-            pair == broker_pair and len(getattr(order, "legs", None) or ()) == 2
-            and qty is not None and qty >= 0 and qty == qty.to_integral_value() and leg_quantities == [qty, qty]
-        )
-        status = _text(getattr(order, "status", None))
-        if matched_legs and qty > 0 and allocated[key] == qty:
+        if (pair == broker_pair and fill is not None and not fill.opening and fill.price is not None
+                and _text(getattr(order, "status", None)) in {"filled", "canceled", "expired", "rejected"}
+                and leg_quantities == [qty, qty] and allocated[key] == fill.units):
             outcome = "filled"
-        elif matched_legs and qty == 0 and status in {"canceled", "expired", "rejected", "replaced"}:
+        elif confirmed_empty_option_close(order, pair):
             outcome = "empty"
         else:
             outcome = "pending"
-        if previous.get("outcome") != outcome:
-            direction = previous.get("direction") or ("bullish" if pair[0][9] == "C" else "bearish")
-            revision = journal_id((previous.get("event_id"), key, outcome))
-            event = {
-                "kind": "post_loss_evidence", "event_id": "post-loss-evidence:" + revision, "close_key": key,
-                "at": now.astimezone(timezone.utc).isoformat(), "direction": direction, "outcome": outcome,
-                "revision": previous.get("revision", 0) + 1,
-            }
-            emitted.append(event)
-            evidence[key] = event
+        record(key, pair, outcome)
+
+    for raw_id, pair in protective.items():
+        key = journal_id(raw_id)
+        if raw_id in observed or evidence.get(key, {}).get("outcome") == "empty":
+            continue
+        # CLOSED can lag the direct order endpoint. Only an explicit terminal
+        # zero is enough to clear the fence without FIFO fill reconciliation.
+        try:
+            order = client.get_order_by_id(raw_id, filter=GetOrderByIdRequest(nested=True))
+            empty = str(getattr(order, "id", "")) == raw_id and confirmed_empty_option_close(order, pair)
+        except Exception:
+            empty = False
+        record(key, pair, "empty" if empty else "pending")
     return evidence, emitted
 
 
@@ -504,7 +539,7 @@ def reconcile_post_loss_cooldowns(client, journal, account, now, minutes):
     records = [*records, *revisions]
     trades = [row for (kind, _), row in latest_broker_records(records).items()
               if kind == "trade" and row.get("contracts")]
-    evidence, emitted = _post_loss_close_evidence(records, orders, trades, now)
+    evidence, emitted = _post_loss_close_evidence(client, records, orders, trades, now)
     reasons = {row["direction"]: "post_loss_reconciliation_pending"
                for row in evidence.values() if row["outcome"] == "pending"}
     exempt = {key for key, row in evidence.items() if row["outcome"] == "pending"}

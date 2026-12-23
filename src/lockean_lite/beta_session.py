@@ -54,7 +54,7 @@ from lockean_lite.risk_policy import (
 from lockean_lite.session_sync import bound_account
 from lockean_lite.trade_journal import (
     OptionTuning, TradeJournal, PostLossCooldowns, journal_id, pending_protective_exits,
-    protective_exit_event, reconcile_post_loss_cooldowns,
+    confirmed_empty_option_close, protective_exit_event, reconcile_post_loss_cooldowns,
 )
 from lockean_lite.option_leg import OptionLeg
 from lockean_lite.position_exit_manager import _history_structure_spread, identify_history_reconciled_debit_spreads
@@ -1295,7 +1295,8 @@ def _reconciled_option_close(trading, pending, remaining):
             return None
         if getattr(order, "qty", None) is not None and positive_decimal(order.qty) != pending.contracts:
             return None
-        filled = _spread_exit_filled(order, pending.long_symbol, pending.short_symbol)
+        pair = pending.long_symbol, pending.short_symbol
+        filled = Decimal(0) if confirmed_empty_option_close(order, pair) else _spread_exit_filled(order, *pair)
     except Exception:
         return None
     if _broker_field(order, "status") == "filled" and filled != pending.contracts:
@@ -1323,7 +1324,7 @@ def _has_unreconciled_option_close(trading, profit_state):
         remaining = held.get(key[0]) if key[0] & symbols else 0
         if remaining is None or not _option_close_reconciled(trading, order, remaining):
             return True
-        if remaining > 0 and order.stale_credit is not None:
+        if remaining > 0 and (order.stale_credit is not None or profit_state[key].protective_action in PROTECTIVE_ACTIONS):
             return True
         profit_state[key] = replace(profit_state[key], pending_close=None)
     return False
@@ -1462,10 +1463,10 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                 issue = _hold("spread_close_pending", "Waiting for the broker to reconcile the previous option close.")
                 continue
             now = retry_clock(trading.get_clock).timestamp
-            _persist_option_close(config, pending_key, pending_state,
-                                  "cancel_confirmed" if pending.stale_credit is not None else "settled",
+            requires_close = pending_state.protective_action in PROTECTIVE_ACTIONS
+            _persist_option_close(config, pending_key, pending_state, "cancel_confirmed" if requires_close else "settled",
                                   now, **_close_terminal_telemetry(order, pending, spread.contracts, now))
-            if pending.stale_credit is not None:
+            if requires_close:
                 retry = pending_state
             else:
                 profit_state[pending_key] = replace(pending_state, pending_close=None)
@@ -1488,7 +1489,9 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                 trigger = "TAKE_PROFIT_EXIT"
             state = profit_state.get(identity)
         if retry is not None and action is None:
-            credit = _protective_retry_credit(retry.pending_close.stale_credit, credit, retry.retries)
+            stale_credit = retry.pending_close.stale_credit
+            if stale_credit is not None:
+                credit = _protective_retry_credit(stale_credit, credit, retry.retries)
             trigger = "RISK_STOP_EXIT" if trigger == "RISK_STOP_EXIT" else retry.protective_action
         if trigger:
             candidates.append((change, spread, credit, trigger, oldest, identity, state, pending_key, retry, quote_details))
@@ -1503,6 +1506,8 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                 profit_state.pop(pending_key, None)
             previous = state or OptionProfitState(Decimal(0), False, False)
             protective_action = trigger if trigger in PROTECTIVE_ACTIONS else None
+            if retry is not None and protective_action is None:
+                protective_action = retry.protective_action
             predecessor = retry.pending_close if retry is not None else None
             pending = PendingOptionClose(
                 report.paper_order_id, spread.long_symbol, spread.short_symbol, spread.contracts,
@@ -1513,9 +1518,6 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                               retries=retry.retries + 1 if retry is not None else 0, pending_close=pending)
             profit_state[identity] = updated
             try:
-                if predecessor is not None and protective_action is None:
-                    now = retry_clock(trading.get_clock).timestamp
-                    _persist_option_close(config, pending_key, retry, "settled", now, remaining_qty=spread.contracts)
                 _persist_option_close(
                     config, identity, updated, "submitted", oldest,
                     **quote_details, requested_limit_price=str(-credit), remaining_qty=spread.contracts,
