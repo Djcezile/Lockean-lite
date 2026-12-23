@@ -156,6 +156,9 @@ def test_configured_session_passes_local_keys_and_slider_values_to_beta(monkeypa
     assert config.take_profit_pct == Decimal("2.5")
     assert config.trailing_stop_pct == Decimal("0.6")
     assert config.require_profit_first_trend is False
+    assert config.protective_account == journal_id("paper-account")
+    assert config.protective_journal is not None
+    assert config.post_loss_cooldown_minutes == "15"
     assert os.environ["ALPACA_API_KEY"] == "shared-key"
     assert app.session_state["live_decisions"][-1][1].authority_status == "REJECTED"
     control(app.button, "View Decision & Authority Log").click().run()

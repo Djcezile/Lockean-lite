@@ -3181,7 +3181,7 @@ def test_b8_no_key_resolves_adaptive_regime(beta, monkeypatch, tmp_path, entry_p
         ]
         monkeypatch.setattr(session_launcher, "sleep", Mock())
         journal = TradeJournal(tmp_path / "journal.jsonl")
-        account = journal_id("paper")
+        account = journal_id("paper-account")
         profile = StrategyProfile.from_config(module.resolve_strategy("auto_regime"), settings)
         creds = SimpleNamespace(api_key="fake-key", secret_key="fake-secret")
         assert session_launcher.run_adaptive_session(
@@ -3195,3 +3195,161 @@ def test_b8_no_key_resolves_adaptive_regime(beta, monkeypatch, tmp_path, entry_p
     assert source == "deterministic_adaptive"
     module.create_openai_recommendation_model.assert_not_called()
     module.fetch_spy_market_news.assert_not_called()
+
+
+@pytest.mark.parametrize("age,expected", [(9, False), (10, True)])
+def test_b9_working_partial_protective_exit_stales_after_ten_seconds(age, expected):
+    from lockean_lite.beta_session import is_working_protective_exit, _stale_spread_exit
+
+    spread = SimpleNamespace(long_symbol="long", short_symbol="short")
+    order = SimpleNamespace(
+        id="partial", client_order_id="lockean-tp-call-protection", order_class="mleg",
+        type="limit", status="partially_filled", qty="2", filled_qty="1",
+        submitted_at=NOW-timedelta(seconds=age),
+        legs=[SimpleNamespace(symbol="long", position_intent="sell_to_close", filled_qty="1"),
+              SimpleNamespace(symbol="short", position_intent="buy_to_close", filled_qty="1")],
+    )
+    assert is_working_protective_exit(order)
+    assert _stale_spread_exit(order, spread, NOW-timedelta(seconds=10), protective=True) is expected
+
+
+def test_b9_protective_retry_recovers_from_private_account_journal(tmp_path):
+    from lockean_lite.beta_session import (
+        OptionProfitState, PendingOptionClose, _restore_option_closes,
+    )
+    from lockean_lite.trade_journal import TradeJournal, journal_id, protective_exit_event
+
+    account = journal_id("paper-account")
+    journal = TradeJournal(tmp_path / "paper.jsonl")
+    key = (frozenset({"long", "short"}), frozenset(), Decimal("1.20"))
+    pending = PendingOptionClose("retry-order", "long", "short", 2, Decimal("1.01"),
+                                 original_order_id="original")
+    state = OptionProfitState(Decimal(10), True, True, "TRAILING_PROFIT_EXIT", pending, 1)
+    journal.append(account, [protective_exit_event(key, state, "cancel_requested", NOW)])
+    restored = {}
+    _restore_option_closes(journal.read(account), restored)
+    assert list(restored.values()) == [replace(state, pending_close=replace(pending, cold_restart_recovered=True,
+                                                                           cancel_requested_at=NOW))]
+    untouched = {}
+    _restore_option_closes(journal.read(journal_id("other-account")), untouched)
+    assert untouched == {}
+
+
+@pytest.mark.parametrize("price,reason", [(None, "post_loss_reconciliation_pending"),
+                                          ("-.75", "same_direction_stop_cooldown"), ("-1.25", None)])
+@pytest.mark.parametrize("exit_status", ["TRAILING_PROFIT_EXIT", "RISK_STOP_EXIT"])
+def test_b9_broker_reconciled_loss_is_directional_and_durable(tmp_path, price, reason, exit_status):
+    from lockean_lite.trade_journal import TradeJournal, journal_id, reconcile_post_loss_cooldowns
+
+    account = journal_id("acct")
+    journal = TradeJournal(tmp_path / "journal.jsonl")
+    now = NOW
+    long, short = "SPY240105C00470000", "SPY240105C00475000"
+    entry = SimpleNamespace(id="entry", order_class="mleg", filled_qty="2", filled_avg_price="1.00",
+                            filled_at=now-timedelta(minutes=10),
+                            legs=[SimpleNamespace(symbol=long, position_intent="buy_to_open"),
+                                  SimpleNamespace(symbol=short, position_intent="sell_to_open")])
+    exit_order = SimpleNamespace(id="exit", order_class="mleg", filled_qty="2", filled_avg_price=price,
+                                 status="filled", filled_at=now-timedelta(minutes=1),
+                                 legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close", filled_qty="2"),
+                                       SimpleNamespace(symbol=short, position_intent="buy_to_close", filled_qty="2")])
+    journal.append(account, [
+        {"kind":"decision", "event_id":"entry", "order":journal_id("entry"),
+         "strategy":"test", "status":"SUBMITTED", "option_entry":True},
+        {"kind":"decision", "event_id":"exit", "order":journal_id("exit"), "status":exit_status},
+    ])
+    trading = Mock()
+    trading.get_orders.return_value = [entry, exit_order]
+    for _ in range(2):
+        result = reconcile_post_loss_cooldowns(trading, journal, account, now, 15)
+        assert result.reasons.get("bullish") == reason
+        assert "bearish" not in result.reasons
+    events = [row for row in journal.read(account) if row["kind"] == "post_loss_cooldown"]
+    assert len(events) == int(price == "-.75")
+    if events:
+        assert events[0]["account_hash"] == account
+        assert datetime.fromisoformat(events[0]["cooldown_until_utc"]) == now + timedelta(minutes=14)
+
+def test_b9_partial_exit_restarts_and_reprices_exact_remaining_contract_with_telemetry(beta, tmp_path):
+    from lockean_lite.trade_journal import TradeJournal, journal_id
+
+    module, _, _, trading = beta
+    configure_mock_share_positions(beta, [])
+    long, short, history = option_tranche_inventory(beta, 1)
+    stale = SimpleNamespace(
+        id="original", order_class="mleg", type="limit", status="partially_filled",
+        client_order_id="lockean-sl-call-test", qty="2", submitted_at=NOW-timedelta(seconds=11),
+        filled_at=NOW-timedelta(seconds=2), filled_qty="1", limit_price="-.70",
+        legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close", filled_qty="1"),
+              SimpleNamespace(symbol=short, position_intent="buy_to_close", filled_qty="1")],
+    )
+    opened = [stale]
+    trading.get_orders.side_effect = lambda *, filter: history if filter.status == "closed" else opened
+    trading.get_order_by_id.return_value = stale
+    journal = TradeJournal(tmp_path / "journal.jsonl")
+    account = journal_id("paper-account")
+    settings = config(protective_journal=journal, protective_account=account)
+    snapshot = module.read_live_paper_portfolio_snapshot.return_value
+    snapshot.positions[0].qty, snapshot.positions[1].qty = Decimal(1), Decimal(-1)
+    snapshot.managed_spreads = 1
+
+    # This cancel is allowed even though the CLOSED history has not seen the partial.
+    assert module.monitor_beta_share_exits(settings, {}, option_profit_state={}).status == "STALE_EXIT_CANCELED"
+    trading.cancel_order_by_id.assert_called_once_with("original")
+    stale.status = "canceled"
+    opened.clear()
+    history.append(stale)
+    fresh = NOW + timedelta(seconds=5)
+    trading.get_clock.return_value.timestamp = fresh
+    module.OptionHistoricalDataClient.return_value.get_option_latest_quote.return_value = {
+        long: SimpleNamespace(symbol=long, bid_price="1.80", ask_price="1.85", bid_size=4, timestamp=fresh),
+        short: SimpleNamespace(symbol=short, bid_price=".99", ask_price="1", ask_size=5, timestamp=fresh),
+    }
+    trading.submit_order.return_value = SimpleNamespace(id="replacement")
+    # No in-memory profit state survives the restart.
+    assert module.monitor_beta_share_exits(settings, {}, option_profit_state={}).status == "RISK_STOP_EXIT"
+    order = trading.submit_order.call_args.kwargs["order_data"]
+    assert (order.qty, order.limit_price) == (1, -.68)
+    rows = {row["phase"]: row for row in journal.read(account) if row["kind"] == "protective_exit"}
+    assert rows["submitted"]["retry_count"] == 1
+    assert rows["submitted"]["original_order_id"] == "original"
+    assert rows["submitted"]["quote_timestamp"] == fresh.isoformat()
+    assert (rows["submitted"]["bid_size"], rows["submitted"]["ask_size"]) == ("4", "5")
+    assert rows["submitted"]["requested_limit_price"] == "-0.68"
+    assert rows["cancel_confirmed"]["broker_limit_price"] == "-.70"
+    assert rows["cancel_confirmed"]["submit_to_fill_ms"] == 9000
+    assert rows["cancel_confirmed"]["cancel_to_confirm_ms"] == 5000
+    assert rows["submitted"]["cold_restart_recovered"] is True
+
+    # OPEN is lagging. The replacement's independently queried ID must match.
+    assert module.monitor_beta_share_exits(settings, {}, option_profit_state={}).reason == "spread_close_pending"
+    trading.submit_order.assert_called_once()
+
+def test_b9_missing_broker_quantity_fences_direction_across_history_gap(tmp_path):
+    from lockean_lite.trade_journal import TradeJournal, journal_id, reconcile_post_loss_cooldowns
+
+    account = journal_id("paper")
+    journal = TradeJournal(tmp_path / "journal.jsonl")
+    journal.append(account, [{"kind": "decision", "event_id": "entry", "order": journal_id("entry"),
+                              "status": "SUBMITTED", "option_entry": True, "strategy": "test"}])
+    long, short = "SPY240105P00475000", "SPY240105P00470000"
+    entry = SimpleNamespace(id="entry", order_class="mleg", filled_qty="1", filled_avg_price="1.00",
+                            filled_at=NOW-timedelta(minutes=10),
+                            legs=[SimpleNamespace(symbol=long, position_intent="buy_to_open"),
+                                  SimpleNamespace(symbol=short, position_intent="sell_to_open")])
+    close = SimpleNamespace(id="close", order_class="mleg", status="filled", filled_qty=None,
+                            filled_at=NOW-timedelta(minutes=1), filled_avg_price="-.65",
+                            legs=[SimpleNamespace(symbol=long, position_intent="sell_to_close"),
+                                  SimpleNamespace(symbol=short, position_intent="buy_to_close")])
+    trading = Mock()
+    trading.get_orders.side_effect = [[entry, close], [entry], [entry, close], [entry, close]]
+
+    def evaluate():
+        return reconcile_post_loss_cooldowns(trading, TradeJournal(journal.path), account, NOW, 15)
+
+    assert evaluate().reasons == {"bearish": "post_loss_reconciliation_pending"}
+    assert evaluate().reasons == {"bearish": "post_loss_reconciliation_pending"}
+    close.filled_qty = "1"
+    assert evaluate().reasons == {"bearish": "post_loss_reconciliation_pending"}
+    close.legs[0].filled_qty = close.legs[1].filled_qty = "1"
+    assert evaluate().reasons == {"bearish": "same_direction_stop_cooldown"}

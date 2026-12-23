@@ -17,13 +17,14 @@ from lockean_lite import autonomous_session
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
 from lockean_lite.alpaca_credentials import load_alpaca_credentials_from_environment
 from lockean_lite.beta_session import (
-    BetaSessionConfig, configure_beta_alpaca_timeouts, monitor_beta_share_exits, run_single_beta_cycle,
+    PROTECTIVE_ACTIONS, PROTECTIVE_POLL_SECONDS, BetaSessionConfig, configure_beta_alpaca_timeouts,
+    has_working_protective_exit, monitor_beta_share_exits, run_single_beta_cycle,
 )
 from lockean_lite.risk_policy import fresh_equity, read_equity_sample, resolve_config_budgets
 from lockean_lite.session_sync import PROFILE_SCHEMA_VERSION, ProfileValidationError, SessionBusy, acquire_session, load_profile, runtime_root
 from lockean_lite.trade_journal import (
     TradeJournal, authorized_share_close_hashes, broker_journal_events, completed_trades, journal_id,
-    option_gain_observations, strategy_journal_key, tune_options, unconfirmed_submission,
+    option_gain_observations, pending_protective_exits, strategy_journal_key, tune_options, unconfirmed_submission,
 )
 from lockean_lite.safe_error_reporting import safe_exception_reason
 
@@ -249,12 +250,16 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
     config = BetaSessionConfig(
         alpaca_key=creds.api_key, alpaca_secret=creds.secret_key,
         openai_key=os.environ.get("OPENAI_API_KEY", "").strip(),
+        protective_journal=journal, protective_account=account,
+        post_loss_cooldown_minutes=os.environ.get("LOCKEAN_EXPERIMENTAL_POST_LOSS_MINUTES", "15"),
         **profile.config_settings(),
     )
     journal_started = False
     session_id = uuid4().hex
     share_state, option_state, option_ranges = {}, {}, {}
     next_cycle = None
+    next_regular_poll = None
+    fast_protection = False
     session_date = None
     outcomes = {}
     market_timezone = ZoneInfo("America/New_York")
@@ -267,7 +272,7 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
                 raise ValueError("invalid_market_clock")
         except Exception as error:
             print(f"PROFILE CLOCK: entries paused | {safe_exception_reason(error)}")
-            sleep(30)
+            sleep(PROTECTIVE_POLL_SECONDS if fast_protection else 30)
             continue
         if not clock.is_open:
             if session_date is not None:
@@ -284,6 +289,17 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
             return 1
         session_date = now.date()
         records = _sync_profile_journal(journal, client, account)
+        try:
+            fast_protection = (has_working_protective_exit(client)
+                               or bool(pending_protective_exits(records or ()))
+                               or any(state.pending_close and state.protective_action in PROTECTIVE_ACTIONS
+                                      for state in option_state.values()))
+        except Exception as error:
+            print(f"PROFILE EXIT STATUS: entries paused | {safe_exception_reason(error)}")
+            records = None
+        regular_poll = next_regular_poll is None or now >= next_regular_poll
+        if regular_poll:
+            next_regular_poll = now + timedelta(seconds=30)
         if records is not None:
             if unconfirmed_submission(records):
                 print("SESSION PAUSED: reconcile the previous unconfirmed paper submission before restarting.")
@@ -336,12 +352,13 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
         entry_cycle = False
         if config.auto_flatten_eod and remaining <= timedelta(minutes=5):
             cycle_args = {"eod_only": True}
-        elif records is not None and remaining > timedelta(minutes=30) and (next_cycle is None or now >= next_cycle):
+        elif (not fast_protection and regular_poll and records is not None
+              and remaining > timedelta(minutes=30) and (next_cycle is None or now >= next_cycle)):
             cycle_args = {"completed_through": completed_through, "expiration": expiration, "monitor_share_exits": True}
             entry_cycle = True
         else:
             cycle = monitor_beta_share_exits
-            cycle_args = {}
+            cycle_args = {"protective_only": True} if fast_protection and not regular_poll else {}
         report = run_profile_tick(
             config, client, journal, account, now, cycle=cycle, lease=lease, reconcile=False,
             session_id=session_id, git_commit=git_commit, observations=observations, **common, **cycle_args,
@@ -355,7 +372,13 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
             if report.status == "SUBMISSION_UNCONFIRMED":
                 print("SESSION PAUSED: reconcile the previous unconfirmed paper submission before restarting.")
                 return 2
-        sleep(30)
+        if report and report.status in PROTECTIVE_ACTIONS:
+            fast_protection = True
+        fast_protection = fast_protection or any(
+            state.pending_close and state.protective_action in PROTECTIVE_ACTIONS for state in option_state.values()
+        )
+        until_regular = max(1, (next_regular_poll - now).total_seconds())
+        sleep(PROTECTIVE_POLL_SECONDS if fast_protection else min(30, until_regular))
     records = _sync_profile_journal(journal, client, account)
     if records is None:
         return 1

@@ -201,9 +201,9 @@ def _read_fill(order):
         price = -price if price <= 0 else None
     if opening and price is not None and price <= 0:
         price = None
-    return OptionFill(journal_id(order_id), *symbols, opening, int(qty),
-                      _instant(getattr(order, "submitted_at", None)),
-                      _instant(getattr(order, "filled_at", None)), price)
+    submitted = _instant(getattr(order, "submitted_at", None))
+    filled = _instant(getattr(order, "filled_at", None))
+    return OptionFill(journal_id(order_id), *symbols, opening, int(qty), submitted, filled, price)
 
 
 def latest_broker_records(records):
@@ -395,12 +395,159 @@ def _sh_events(orders, decisions):
     return output
 
 
-def broker_journal_events(client, records):
+def protective_exit_event(identity, state, phase, at, **telemetry):
+    """Internal account-scoped exit checkpoint. Raw IDs are never exported."""
+    order = state.pending_close
+    return {
+        "kind": "protective_exit", "event_id": f"protective:{journal_id(order.order_id)}:{phase}",
+        "at": at.isoformat(), "phase": phase, "order_id": order.order_id,
+        "original_order_id": order.original_order_id or order.order_id,
+        "previous_order_id": order.previous_order_id,
+        "long_symbol": order.long_symbol, "short_symbol": order.short_symbol,
+        "contracts": order.contracts, "basis": str(identity[2]), "retry_count": state.retries,
+        "exit_trigger": state.protective_action, "peak": str(state.peak_return_pct),
+        "activated": state.activated, "exit_triggered": state.exit_triggered,
+        "stale_credit": str(order.stale_credit) if order.stale_credit is not None else None,
+        "quote_timestamp": None, "bid_size": None, "ask_size": None, "requested_limit_price": None,
+        "broker_limit_price": None, "submit_to_fill_ms": None, "cancel_to_confirm_ms": None,
+        "remaining_qty": None, "cold_restart_recovered": order.cold_restart_recovered,
+        **telemetry,
+    }
+
+
+def pending_protective_exits(records):
+    phases = {"submitted": 0, "cancel_requested": 1, "cancel_accepted": 2}
+    latest, settled = {}, set()
+    for row in records:
+        if row["kind"] != "protective_exit":
+            continue
+        if row.get("previous_order_id"):
+            settled.add(row["previous_order_id"])
+        order_id = row["order_id"]
+        phase = row["phase"]
+        if phase == "settled":
+            settled.add(order_id)
+        elif phase in phases and (order_id not in latest or phases[phase] > phases[latest[order_id]["phase"]]):
+            latest[order_id] = row
+    return [row for order_id, row in latest.items() if order_id not in settled]
+
+
+@dataclass(frozen=True)
+class PostLossCooldowns:
+    reasons: dict[str, str]
+    exempt_orders: frozenset[str]
+
+
+def _post_loss_close_evidence(records, orders, trades, now):
+    """Verify all closing quantities independently of the journal's display rows."""
+    allocated = defaultdict(int)
+    for row in trades:
+        if not row.get("retracted"):
+            for key, units in row.get("close_allocations", {}).items():
+                allocated[key] += units
+    entries = {row["order"] for row in records if row["kind"] == "decision" and row.get("option_entry") and row.get("order")}
+    tracked = {(fill.long, fill.short) for order in orders
+               if (fill := _read_fill(order)) is not None and fill.opening and fill.key in entries}
+    protective = {row["order_id"]: (row["long_symbol"], row["short_symbol"]) for row in records
+                  if row["kind"] == "protective_exit"}
+    evidence = {}
+    for row in sorted((row for row in records if row["kind"] == "post_loss_evidence"),
+                      key=lambda row: row["revision"]):
+        evidence[row["close_key"]] = row
+    emitted = []
+    for order in orders:
+        raw_id = str(getattr(order, "id", ""))
+        key = journal_id(raw_id)
+        legs = {_text(getattr(leg, "position_intent", None)): leg for leg in (getattr(order, "legs", None) or ())}
+        expected = ("sell_to_close", "buy_to_close")
+        broker_pair = tuple(getattr(legs.get(intent), "symbol", None) for intent in expected)
+        pair = protective.get(raw_id) or broker_pair
+        previous = evidence.get(key, {})
+        if pair not in tracked and raw_id not in protective and not previous:
+            continue
+        qty = _number(getattr(order, "filled_qty", None))
+        leg_quantities = [_number(getattr(legs.get(intent), "filled_qty", None)) for intent in expected]
+        matched_legs = (
+            pair == broker_pair and len(getattr(order, "legs", None) or ()) == 2
+            and qty is not None and qty >= 0 and qty == qty.to_integral_value() and leg_quantities == [qty, qty]
+        )
+        status = _text(getattr(order, "status", None))
+        if matched_legs and qty > 0 and allocated[key] == qty:
+            outcome = "filled"
+        elif matched_legs and qty == 0 and status in {"canceled", "expired", "rejected", "replaced"}:
+            outcome = "empty"
+        else:
+            outcome = "pending"
+        if previous.get("outcome") != outcome:
+            direction = previous.get("direction") or ("bullish" if pair[0][9] == "C" else "bearish")
+            revision = journal_id((previous.get("event_id"), key, outcome))
+            event = {
+                "kind": "post_loss_evidence", "event_id": "post-loss-evidence:" + revision, "close_key": key,
+                "at": now.astimezone(timezone.utc).isoformat(), "direction": direction, "outcome": outcome,
+                "revision": previous.get("revision", 0) + 1,
+            }
+            emitted.append(event)
+            evidence[key] = event
+    return evidence, emitted
+
+
+def reconcile_post_loss_cooldowns(client, journal, account, now, minutes):
+    """Reconcile real fills before applying the cooldown. Unpriced closes fence entries."""
+    records = journal.read(account)
+    if not any(row["kind"] == "protective_exit" or (row["kind"] == "decision" and row.get("option_entry"))
+               for row in records):
+        return PostLossCooldowns({}, frozenset())
+    orders = client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, nested=True))
+    if len(orders) >= 500:
+        raise ValueError("broker_history_incomplete")
+    revisions = broker_journal_events(client, records, orders=orders)
+    records = [*records, *revisions]
+    trades = [row for (kind, _), row in latest_broker_records(records).items()
+              if kind == "trade" and row.get("contracts")]
+    evidence, emitted = _post_loss_close_evidence(records, orders, trades, now)
+    reasons = {row["direction"]: "post_loss_reconciliation_pending"
+               for row in evidence.values() if row["outcome"] == "pending"}
+    exempt = {key for key, row in evidence.items() if row["outcome"] == "pending"}
+    existing = {row["trigger_group_id"]: row for row in records if row["kind"] == "post_loss_cooldown"}
+    for row in trades:
+        direction = row["direction"].lower()
+        ids = row.get("close_order_keys", ())
+        pnl, closed = _number(row.get("net_pnl")), _instant(row.get("closed_at"))
+        if not ids and closed is not None and now - closed > timedelta(minutes=120):
+            # Old pre-B9 display rows may have no closing-order linkage.
+            continue
+        proven = bool(ids) and all(evidence.get(key, {}).get("outcome") == "filled" for key in ids)
+        if not proven or pnl is None or closed is None or closed > now or row.get("retracted"):
+            exempt.update(ids)
+            reasons[direction] = "post_loss_reconciliation_pending"
+        elif pnl < 0:
+            exempt.update(ids)
+            group = row["trade"]
+            event = existing.get(group)
+            if event is None:
+                until = (closed + timedelta(minutes=minutes)).astimezone(timezone.utc)
+                event = {
+                    "kind": "post_loss_cooldown", "event_id": "post-loss:" + group,
+                    "at": now.isoformat(), "account_hash": account, "direction": row["direction"],
+                    "cooldown_until_utc": until.isoformat(), "trigger_group_id": group,
+                }
+                emitted.append(event)
+            until = _instant(event["cooldown_until_utc"])
+            if until is None:
+                reasons[direction] = "post_loss_reconciliation_pending"
+            elif now < until:
+                reasons.setdefault(direction, "same_direction_stop_cooldown")
+    journal.append(account, [*revisions, *emitted])
+    return PostLossCooldowns(reasons, frozenset(exempt))
+
+
+def broker_journal_events(client, records, *, orders=None):
     """Rebuild confirmed option and SH fills for locally recorded submissions."""
     decisions = {row["order"]: row for row in records if row["kind"] == "decision" and row.get("order")}
     if not any(row["status"] == "SUBMITTED" for row in decisions.values()):
         return []
-    orders = client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, nested=True))
+    if orders is None:
+        orders = client.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, nested=True))
     if len(orders) >= 500:
         raise ValueError("broker_history_incomplete")
     groups = defaultdict(dict)
@@ -444,22 +591,23 @@ def broker_journal_events(client, records):
         open_entries = deque()
         for fill in fills:
             if fill.opening:
-                open_entries.append([fill, fill.units, Decimal(0), []])
+                open_entries.append([fill, fill.units, Decimal(0), [], defaultdict(int)])
                 continue
             remaining = fill.units
             if sum(item[1] for item in open_entries) < remaining:
                 open_entries.clear()
                 continue
             while remaining:
-                entry, units, credit, reasons = open_entries[0]
+                entry, units, credit, reasons, close_keys = open_entries[0]
                 matched = min(remaining, units)
                 remaining -= matched
                 units -= matched
                 credit = credit + fill.price * matched if credit is not None and fill.price is not None else None
                 exit_decision = decisions.get(fill.key, {})
                 reasons.append(_EXIT_REASONS.get(exit_decision.get("status"), "Broker confirmed a close"))
+                close_keys[fill.key] += matched
                 if units:
-                    open_entries[0] = [entry, units, credit, reasons]
+                    open_entries[0] = [entry, units, credit, reasons, close_keys]
                     continue
                 open_entries.popleft()
                 decision = decisions.get(entry.key)
@@ -474,7 +622,7 @@ def broker_journal_events(client, records):
                     "at": fill.filled.isoformat(), "closed_at": fill.filled.isoformat(),
                     "entry_at": entry.filled.isoformat(), "contracts": entry.units,
                     "strategy": decision["strategy"], "strategy_key": decision.get("strategy_key"), "direction": "Bullish" if long[9] == "C" else "Bearish",
-                    "exit_reason": ", ".join(dict.fromkeys(reasons)),
+                    "exit_reason": ", ".join(dict.fromkeys(reasons)), "close_order_keys": list(close_keys), "close_allocations": dict(close_keys),
                     "net_pnl": str(gain * 100) if gain is not None else None,
                     "exit_gain": str(gain * 100 / cost) if gain is not None else None,
                 })

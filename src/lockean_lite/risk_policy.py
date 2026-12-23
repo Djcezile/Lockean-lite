@@ -16,6 +16,16 @@ RISK_MODES = {"fixed_dollars", "equity_pct"}
 EXECUTION_MODES = {"auto", "pdt_swing", "active_scalp"}
 
 
+def post_loss_cooldown_minutes(value):
+    """Validate the optional experimental post-loss timer independently of profile v2."""
+    if not isinstance(value, (int, str)) or isinstance(value, bool):
+        raise ValueError("invalid_post_loss_cooldown")
+    text = str(value).strip()
+    if not text.isascii() or not text.isdecimal() or len(text) > 3 or not 1 <= int(text) <= 120:
+        raise ValueError("invalid_post_loss_cooldown")
+    return int(text)
+
+
 def positive_decimal(value):
     if not isinstance(value, (Decimal, str, int)) or isinstance(value, bool):
         return None

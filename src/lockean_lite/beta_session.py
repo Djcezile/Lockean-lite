@@ -49,12 +49,15 @@ from lockean_lite.market_evidence import MarketBar
 from lockean_lite.filled_spread_basis import recover_open_spread_entry_basis
 from lockean_lite.risk_policy import (
     ACTIVE_EQUITY_MINIMUM, CENT, MIN_BETA_OPTION_DEBIT, SAME_DIRECTION_STOP_COOLDOWN,
-    SessionEquity, positive_decimal, resolve_config_budgets,
+    SessionEquity, positive_decimal, post_loss_cooldown_minutes, resolve_config_budgets,
 )
 from lockean_lite.session_sync import bound_account
-from lockean_lite.trade_journal import OptionTuning, journal_id
+from lockean_lite.trade_journal import (
+    OptionTuning, TradeJournal, PostLossCooldowns, journal_id, pending_protective_exits,
+    protective_exit_event, reconcile_post_loss_cooldowns,
+)
 from lockean_lite.option_leg import OptionLeg
-from lockean_lite.position_exit_manager import identify_history_reconciled_debit_spreads
+from lockean_lite.position_exit_manager import _history_structure_spread, identify_history_reconciled_debit_spreads
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
 from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
 from lockean_lite.portfolio_gate import PortfolioEntryDecision, evaluate_portfolio_entry
@@ -189,6 +192,8 @@ _HOLD_MESSAGES = {
     "market_closed": "Alpaca reports that the market is closed.",
     "same_direction_stop_cooldown": "Waiting 15 minutes before trading in the same direction as a recent stop-loss.",
     "option_debit_below_minimum": "This option spread costs less than the $0.65 minimum per spread ($65 per contract).",
+    "post_loss_reconciliation_pending": "New trades in this direction are paused until the broker confirms the closing fills and prices.",
+    "post_loss_history_unavailable": "New entries are paused until the trade history can be verified.",
     "post_exit_cooldown": "New entries are paused after a recent paper share exit.",
     "new_entry_cutoff": "The new-entry window has closed. Auto-Session can still manage exits.",
     "end_of_day_entry_cutoff": "The market is too close to its scheduled close for a new entry.",
@@ -242,6 +247,9 @@ class BetaSessionConfig:
     opening_option_cooldown_minutes: int = 5
     share_close_account: str | None = field(default=None, repr=False)
     share_close_order_hashes: frozenset[str] = field(default_factory=frozenset, repr=False)
+    protective_journal: TradeJournal | None = field(default=None, repr=False, compare=False)
+    protective_account: str | None = field(default=None, repr=False)
+    post_loss_cooldown_minutes: int | str = 15
 
 
 PDT_EQUITY_THRESHOLD = ACTIVE_EQUITY_MINIMUM
@@ -1029,11 +1037,16 @@ def _close_quote(trading, options, spread):
         bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
         if not bid.is_finite() or not ask.is_finite() or not 0 < bid <= ask:
             raise ValueError("spread_exit_quote_invalid")
-        prices.append((bid, ask, quote.timestamp))
+        prices.append((bid, ask, quote.timestamp, quote))
     credit = natural_close_credit(prices[0][0], prices[1][1])
     if credit > abs(spread.long_strike - spread.short_strike):
         raise ValueError("spread_exit_quote_invalid")
-    return credit, min(row[2] for row in prices)
+    oldest = min(row[2] for row in prices)
+    return credit, oldest, {
+        "quote_timestamp": oldest.isoformat(),
+        "bid_size": str(getattr(prices[0][3], "bid_size", "") or "") or None,
+        "ask_size": str(getattr(prices[1][3], "ask_size", "") or "") or None,
+    }
 
 
 def _submit_vertical_close(trading, config, spread, credit, action, oldest):
@@ -1081,19 +1094,46 @@ def _submit_vertical_close(trading, config, spread, credit, action, oldest):
     )
 
 
-def _stale_spread_exit(order, spread, stale_before):
+PROTECTIVE_POLL_SECONDS = 5
+PROTECTIVE_STALE_SECONDS = 10
+PROTECTIVE_ACTIONS = frozenset({"RISK_STOP_EXIT", "TAKE_PROFIT_EXIT", "TRAILING_PROFIT_EXIT"})
+
+
+def is_working_protective_exit(order):
+    tag = str(getattr(order, "client_order_id", "") or "")
+    return (
+        tag.startswith(("lockean-tp-call-", "lockean-tp-put-", "lockean-sl-call-", "lockean-sl-put-"))
+        and _broker_field(order, "order_class") == "mleg"
+        and _broker_field(order, "type") == "limit"
+        and _broker_field(order, "status") in {"new", "accepted", "pending_new", "partially_filled"}
+    )
+
+
+def has_working_protective_exit(trading):
+    orders = _open_orders(trading)
+    if len(orders) >= 500:
+        raise ValueError("option_open_order_snapshot_incomplete")
+    return any(is_working_protective_exit(order) for order in orders)
+
+
+def _stale_spread_exit(order, spread, stale_before, *, protective=False):
     submitted = getattr(order, "submitted_at", None)
     if (
         not getattr(order, "id", None)
-        or _broker_field(order, "status") not in {"new", "accepted", "pending_new"}
+        or (_broker_field(order, "status") not in {"new", "accepted", "pending_new"}
+            and not (protective and is_working_protective_exit(order)))
         or _broker_field(order, "order_class") != "mleg"
         or _broker_field(order, "type") != "limit"
         or not isinstance(submitted, datetime)
         or submitted.utcoffset() is None
-        or submitted >= stale_before
+        or submitted > stale_before or (submitted == stale_before and not protective)
     ):
         return False
-    return _spread_exit_filled(order, spread.long_symbol, spread.short_symbol) == 0
+    filled = _spread_exit_filled(order, spread.long_symbol, spread.short_symbol)
+    if filled == 0:
+        return _broker_field(order, "status") != "partially_filled"
+    qty = positive_decimal(getattr(order, "qty", None))
+    return protective and filled is not None and qty is not None and qty == qty.to_integral_value() and 0 < filled < qty
 
 
 def _spread_exit_filled(order, long_symbol, short_symbol):
@@ -1118,6 +1158,11 @@ class PendingOptionClose:
     short_symbol: str
     contracts: int
     stale_credit: Decimal | None = None
+    original_order_id: str | None = None
+    previous_order_id: str | None = None
+    cancel_requested_at: datetime | None = None
+    cold_restart_recovered: bool = False
+    cancel_acknowledged: bool = False
 
 
 @dataclass(frozen=True)
@@ -1149,7 +1194,64 @@ def _option_profit_key(spread, history):
     return structure, frozenset(ids) if None not in ids else frozenset(), spread.entry_debit_per_contract
 
 
-def _remember_stale_protective_exit(profit_state, spread, history, order):
+def _protective_rows(trading, config):
+    if config.protective_journal is None:
+        return ()
+    account = journal_id(trading.get_account().id)
+    if account != config.protective_account or (bound_account() is not None and bound_account() != account):
+        raise ValueError("paper_journal_account_mismatch")
+    return config.protective_journal.read(account)
+
+
+def _persist_option_close(config, identity, state, phase, at, **telemetry):
+    if config.protective_journal is not None and state.protective_action in PROTECTIVE_ACTIONS:
+        config.protective_journal.append(config.protective_account, [
+            protective_exit_event(identity, state, phase, at, **telemetry),
+        ])
+
+
+def _restore_option_closes(records, profit_state):
+    current = {state.pending_close.order_id for state in profit_state.values()
+               if getattr(state, "pending_close", None)}
+    for row in pending_protective_exits(records):
+        if row["order_id"] in current:
+            continue
+        symbols = frozenset((row["long_symbol"], row["short_symbol"]))
+        if any(key[0] == symbols and getattr(state, "pending_close", None)
+               for key, state in profit_state.items()):
+            raise ValueError("spread_exit_recovery_ambiguous")
+        key = symbols, frozenset(), Decimal(row["basis"])
+        canceled = datetime.fromisoformat(row.get("cancel_requested_at", row["at"])) if row["phase"] != "submitted" else None
+        pending = PendingOptionClose(
+            row["order_id"], row["long_symbol"], row["short_symbol"], row["contracts"],
+            Decimal(row["stale_credit"]) if row["stale_credit"] is not None else None,
+            row["original_order_id"], row.get("previous_order_id"), canceled, True,
+            row["phase"] == "cancel_accepted",
+        )
+        profit_state[key] = OptionProfitState(
+            Decimal(row["peak"]), row["activated"], row["exit_triggered"],
+            row["exit_trigger"], pending, row["retry_count"],
+        )
+
+
+def _cancel_age_ms(earlier, later):
+    if (isinstance(earlier, datetime) and earlier.utcoffset() is not None
+            and isinstance(later, datetime) and later.utcoffset() is not None and later >= earlier):
+        return int((later - earlier) / timedelta(milliseconds=1))
+    return None
+
+
+def _close_terminal_telemetry(order, pending, remaining, observed_at):
+    return {
+        "broker_limit_price": str(order.limit_price) if getattr(order, "limit_price", None) is not None else None,
+        "submit_to_fill_ms": _cancel_age_ms(getattr(order, "submitted_at", None), getattr(order, "filled_at", None)),
+        "cancel_to_confirm_ms": _cancel_age_ms(pending.cancel_requested_at, observed_at),
+        "remaining_qty": remaining,
+        "cold_restart_recovered": pending.cold_restart_recovered,
+    }
+
+
+def _remember_stale_protective_exit(profit_state, spread, history, order, at):
     identity = _option_profit_key(spread, history)
     identity, previous = _pending_option_close(profit_state, identity)
     previous = previous or profit_state.get(identity, OptionProfitState(Decimal(0), False, False))
@@ -1167,9 +1269,15 @@ def _remember_stale_protective_exit(profit_state, spread, history, order):
         return
     limit = str(getattr(order, "limit_price", None))
     credit = positive_decimal(limit[1:]) if limit.startswith("-") and action else None
-    pending = pending or PendingOptionClose(str(order.id), spread.long_symbol, spread.short_symbol, spread.contracts)
-    profit_state[identity] = replace(previous, protective_action=action,
-                                     pending_close=replace(pending, stale_credit=credit))
+    qty = positive_decimal(getattr(order, "qty", None))
+    if pending is None:
+        pending = PendingOptionClose(str(order.id), spread.long_symbol, spread.short_symbol,
+                                     int(qty) if qty is not None else spread.contracts, original_order_id=str(order.id))
+    state = replace(previous, protective_action=action, pending_close=replace(
+        pending, stale_credit=credit, cancel_requested_at=pending.cancel_requested_at or at,
+    ))
+    profit_state[identity] = state
+    return identity, state
 
 
 def _pending_option_close(profit_state, identity):
@@ -1177,20 +1285,26 @@ def _pending_option_close(profit_state, identity):
                  if key[0] == identity[0] and state.pending_close is not None), (identity, None))
 
 
-def _option_close_reconciled(trading, pending, remaining):
+def _reconciled_option_close(trading, pending, remaining):
     """Require a terminal order and matching broker inventory before another close."""
     try:
         order = trading.get_order_by_id(pending.order_id, filter=GetOrderByIdRequest(nested=True))
         if (str(getattr(order, "id", None)) != pending.order_id
                 or _broker_field(order, "order_class") != "mleg"
                 or _broker_field(order, "status") not in {"canceled", "expired", "rejected", "filled"}):
-            return False
+            return None
+        if getattr(order, "qty", None) is not None and positive_decimal(order.qty) != pending.contracts:
+            return None
         filled = _spread_exit_filled(order, pending.long_symbol, pending.short_symbol)
     except Exception:
-        return False
+        return None
     if _broker_field(order, "status") == "filled" and filled != pending.contracts:
-        return False
-    return filled is not None and pending.contracts - filled == remaining
+        return None
+    return order if filled is not None and pending.contracts - filled == remaining else None
+
+
+def _option_close_reconciled(trading, pending, remaining):
+    return _reconciled_option_close(trading, pending, remaining) is not None
 
 
 def _has_unreconciled_option_close(trading, profit_state):
@@ -1222,6 +1336,7 @@ def _protective_retry_credit(previous_credit, natural_credit, retries):
 def _monitor_options(trading, config, resources, action=None, *, profit_state=None):
     if profit_state is None:
         profit_state = {}
+    _restore_option_closes(_protective_rows(trading, config), profit_state)
     snapshot = read_live_paper_portfolio_snapshot(trading_client=trading)
     symbols = _spy_option_symbols(snapshot)
     issue = None
@@ -1232,48 +1347,96 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                 state.peak_return_pct, state.activated, state.exit_triggered,
             )
         if not key[0] & symbols:
-            if state.pending_close is not None and not _option_close_reconciled(trading, state.pending_close, 0):
+            pending = state.pending_close
+            order = _reconciled_option_close(trading, pending, 0) if pending else None
+            if pending is not None and order is None:
                 issue = _hold("spread_close_pending", "Waiting for the broker to reconcile the previous option close.")
             else:
+                if order is not None:
+                    now = retry_clock(trading.get_clock).timestamp
+                    _persist_option_close(config, key, state, "settled", now, **_close_terminal_telemetry(order, pending, 0, now))
                 del profit_state[key]
     if not symbols:
         return issue
     history = recover_open_spread_entry_basis(trading_client=trading, verify_tranche_chronology=True)
     spreads = managed_spy_spreads(trading, snapshot, history=history)
-    if not spreads:
-        return _hold("spread_inventory_unreconciled", "Check unmatched SPY option legs in Alpaca Paper.")
     timeout = config.stale_exit_cancel_seconds
     if type(timeout) is not int or timeout <= 0:
         return _hold("invalid_stale_exit_timeout", "The stale exit cutoff must be a positive number of seconds.")
     orders = _open_orders(trading)
     if len(orders) >= 500:
         return _hold("spread_close_pending", "The open order response reached its limit. Check broker orders.")
+    options = None
+
+    def option_client():
+        nonlocal options
+        if options is None:
+            options = OptionHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
+            resources.callback(_close_client, options._session.close)
+            configure_beta_alpaca_timeouts(options)
+        return options
+
     if orders:
         now = retry_clock(trading.get_clock).timestamp
-        stale_before = now - timedelta(seconds=timeout)
-        candidates = [order for order in orders if any(
-            _stale_spread_exit(order, spread, stale_before) for spread in spreads
-        )]
-        for order in candidates:
+
+        def stale(order, spread):
+            protective = is_working_protective_exit(order)
+            seconds = PROTECTIVE_STALE_SECONDS if protective else timeout
+            return _stale_spread_exit(order, spread, now - timedelta(seconds=seconds), protective=protective)
+
+        for order in orders:
+            protective = is_working_protective_exit(order)
+            if protective:
+                # A partial fill may change positions before the closed history
+                # sees it. Use the original history only to poll/cancel, never
+                # to authorize a replacement.
+                symbols_on_order = frozenset(getattr(leg, "symbol", None) for leg in (getattr(order, "legs", None) or ()))
+                lots = history.open_lots_by_structure.get(symbols_on_order)
+                spread = _history_structure_spread(structure=symbols_on_order, lots=lots) if lots else None
+                if spread is not None:
+                    with suppress(ValueError, ArithmeticError, RequestException):
+                        _close_quote(trading, option_client(), spread)
+            else:
+                spread = next((item for item in spreads if stale(order, item)), None)
+            if spread is None or not stale(order, spread):
+                continue
             try:
                 current = trading.get_order_by_id(order.id, filter=GetOrderByIdRequest(nested=True))
             except Exception:
                 return _hold("spread_close_pending", "Could not confirm the current status of a stale option exit.")
-            if str(getattr(current, "id", None)) == str(order.id) and any(
-                _stale_spread_exit(current, spread, stale_before) for spread in spreads
-            ):
-                result = _request_order_cancellations(
-                    trading, [current], status="STALE_EXIT_CANCELED", reason="paper_exit_cancellation_requested",
-                    description="stale SPY option exit",
-                )
-                if result.status == "STALE_EXIT_CANCELED":
-                    for spread in spreads:
-                        if _stale_spread_exit(current, spread, stale_before):
-                            _remember_stale_protective_exit(profit_state, spread, history, current)
-                return result
-    options = OptionHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
-    resources.callback(_close_client, options._session.close)
-    configure_beta_alpaca_timeouts(options)
+            if str(getattr(current, "id", None)) != str(order.id) or not stale(current, spread):
+                continue
+            _, existing_close = _pending_option_close(profit_state, _option_profit_key(spread, history))
+            if existing_close is not None and (existing_close.pending_close.order_id != str(current.id)
+                                               or existing_close.pending_close.cancel_acknowledged):
+                continue
+            checkpoint = _remember_stale_protective_exit(profit_state, spread, history, current, now)
+            if checkpoint is not None:
+                key, state = checkpoint
+                pending = state.pending_close
+                filled = _spread_exit_filled(current, spread.long_symbol, spread.short_symbol)
+                _persist_option_close(config, key, state, "cancel_requested", pending.cancel_requested_at,
+                                      remaining_qty=int(pending.contracts - filled),
+                                      broker_limit_price=str(current.limit_price) if getattr(current, "limit_price", None) is not None else None,
+                                      cold_restart_recovered=pending.cold_restart_recovered)
+            result = _request_order_cancellations(
+                trading, [current], status="STALE_EXIT_CANCELED", reason="paper_exit_cancellation_requested",
+                description="stale SPY option exit",
+            )
+            if checkpoint is not None and result.status == "STALE_EXIT_CANCELED":
+                state = replace(state, pending_close=replace(pending, cancel_acknowledged=True))
+                profit_state[key] = state
+                try:
+                    _persist_option_close(config, key, state, "cancel_accepted", now,
+                                          cancel_requested_at=pending.cancel_requested_at.isoformat())
+                except Exception as error:
+                    raise PaperSubmissionUnconfirmed("paper_cancel_unconfirmed") from error
+            return result
+    if not spreads:
+        if any(is_working_protective_exit(order) for order in orders):
+            return _hold("spread_close_pending", "Waiting for the broker to reconcile the working option close.")
+        return _hold("spread_inventory_unreconciled", "Check unmatched SPY option legs in Alpaca Paper.")
+    options = option_client()
     profile = _read_execution_profile(config, trading.get_account())
     _, _, activate, drawdown = _option_profit_levels(config)
     candidates = []
@@ -1282,7 +1445,7 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
             issue = _hold("spread_close_pending", "Open order on a spread leg. Verify fills in Alpaca.")
             continue
         try:
-            credit, oldest = _close_quote(trading, options, spread)
+            credit, oldest, quote_details = _close_quote(trading, options, spread)
         except (ValueError, ArithmeticError, RequestException):
             issue = _hold("spread_quote_unavailable", "No executable spread credit. Check open legs in Alpaca.")
             continue
@@ -1294,9 +1457,14 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
         retry = None
         if pending_state is not None:
             pending = pending_state.pending_close
-            if not _option_close_reconciled(trading, pending, spread.contracts):
+            order = _reconciled_option_close(trading, pending, spread.contracts)
+            if order is None:
                 issue = _hold("spread_close_pending", "Waiting for the broker to reconcile the previous option close.")
                 continue
+            now = retry_clock(trading.get_clock).timestamp
+            _persist_option_close(config, pending_key, pending_state,
+                                  "cancel_confirmed" if pending.stale_credit is not None else "settled",
+                                  now, **_close_terminal_telemetry(order, pending, spread.contracts, now))
             if pending.stale_credit is not None:
                 retry = pending_state
             else:
@@ -1323,21 +1491,38 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
             credit = _protective_retry_credit(retry.pending_close.stale_credit, credit, retry.retries)
             trigger = "RISK_STOP_EXIT" if trigger == "RISK_STOP_EXIT" else retry.protective_action
         if trigger:
-            candidates.append((change, spread, credit, trigger, oldest, identity, state, pending_key, retry))
+            candidates.append((change, spread, credit, trigger, oldest, identity, state, pending_key, retry, quote_details))
     if not candidates:
         return issue
     # Reconcile broker inventory on each tick before closing another structure.
-    for _, spread, credit, trigger, oldest, identity, state, pending_key, retry in sorted(candidates, key=lambda item: item[0]):
+    for candidate in sorted(candidates, key=lambda item: item[0]):
+        _, spread, credit, trigger, oldest, identity, state, pending_key, retry, quote_details = candidate
         report = _submit_vertical_close(trading, config, spread, credit, trigger, oldest)
         if report.status == trigger:
             if pending_key != identity:
                 profit_state.pop(pending_key, None)
             previous = state or OptionProfitState(Decimal(0), False, False)
-            protective_action = trigger if trigger in {"RISK_STOP_EXIT", "TAKE_PROFIT_EXIT", "TRAILING_PROFIT_EXIT"} else None
-            profit_state[identity] = replace(
-                previous, protective_action=protective_action, retries=retry.retries + 1 if retry is not None else 0,
-                pending_close=PendingOptionClose(report.paper_order_id, spread.long_symbol, spread.short_symbol, spread.contracts),
+            protective_action = trigger if trigger in PROTECTIVE_ACTIONS else None
+            predecessor = retry.pending_close if retry is not None else None
+            pending = PendingOptionClose(
+                report.paper_order_id, spread.long_symbol, spread.short_symbol, spread.contracts,
+                original_order_id=predecessor.original_order_id if predecessor else report.paper_order_id,
+                previous_order_id=predecessor.order_id if predecessor else None,
             )
+            updated = replace(previous, protective_action=protective_action,
+                              retries=retry.retries + 1 if retry is not None else 0, pending_close=pending)
+            profit_state[identity] = updated
+            try:
+                if predecessor is not None and protective_action is None:
+                    now = retry_clock(trading.get_clock).timestamp
+                    _persist_option_close(config, pending_key, retry, "settled", now, remaining_qty=spread.contracts)
+                _persist_option_close(
+                    config, identity, updated, "submitted", oldest,
+                    **quote_details, requested_limit_price=str(-credit), remaining_qty=spread.contracts,
+                    cold_restart_recovered=bool(predecessor and predecessor.cold_restart_recovered),
+                )
+            except Exception as error:
+                raise PaperSubmissionUnconfirmed("paper_submission_unconfirmed") from error
         if report.reason != "pdt_day_trade_limit_reached":
             return report
         issue = report
@@ -1438,7 +1623,32 @@ def _unfilled_entry_order(order) -> bool:
     )
 
 
-def _entry_cooldown_active(trading, now: datetime, cooldown_seconds: int = 0, *, direction=None) -> bool:
+def _post_loss_state(trading, config, now):
+    if config.protective_journal is None:
+        return PostLossCooldowns({}, frozenset())
+    try:
+        account = journal_id(trading.get_account().id)
+        if account != config.protective_account:
+            raise ValueError("paper_journal_account_mismatch")
+        minutes = post_loss_cooldown_minutes(config.post_loss_cooldown_minutes)
+        return reconcile_post_loss_cooldowns(trading, config.protective_journal, account, now, minutes)
+    except Exception:
+        return PostLossCooldowns(
+            dict.fromkeys(("bullish", "bearish"), "post_loss_history_unavailable"), frozenset(),
+        )
+
+
+def _directional_stop_reason(trading, config, now, direction):
+    state = _post_loss_state(trading, config, now)
+    if reason := state.reasons.get(direction):
+        return reason
+    if _entry_cooldown_active(trading, now, direction=direction):
+        return "same_direction_stop_cooldown"
+    return None
+
+
+def _entry_cooldown_active(trading, now: datetime, cooldown_seconds: int = 0, *,
+                           direction=None, exclude_orders=frozenset()) -> bool:
     # Include tagged option exits and qualifying share sells
     # as exits so the cooldown survives browser changes and server restarts.
     orders = trading.get_orders(filter=GetOrdersRequest(
@@ -1449,6 +1659,8 @@ def _entry_cooldown_active(trading, now: datetime, cooldown_seconds: int = 0, *,
         raise ValueError("share_exit_order_snapshot_incomplete")
     earliest = now - (SAME_DIRECTION_STOP_COOLDOWN if direction else timedelta(seconds=cooldown_seconds))
     for order in orders:
+        if exclude_orders and journal_id(getattr(order, "id", "")) in exclude_orders:
+            continue
         tag = str(getattr(order, "client_order_id", "") or "")
         stop_direction = _tagged_stop_direction(tag)
         if tag.startswith(PAPER_SHARE_STOP_PREFIX):
@@ -1916,6 +2128,7 @@ def _monitor_share_exits(
 def monitor_beta_share_exits(
     config: BetaSessionConfig, profit_state: dict[str, ShareProfitState], *,
     option_profit_state: dict[OptionProfitKey, OptionProfitState] | None = None,
+    protective_only: bool = False,
 ) -> BetaCycleReport | None:
     """Evaluate share and option exits between decisions, with no entry path."""
     if not config.alpaca_key.strip() or not config.alpaca_secret.strip():
@@ -1929,6 +2142,8 @@ def monitor_beta_share_exits(
             )
             if now is None:
                 return _hold(market.reason)
+            if protective_only:
+                return _monitor_options(trading, config, resources, profit_state=option_profit_state)
             stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
             resources.callback(_close_client, stock._session.close)
             configure_beta_alpaca_timeouts(stock)
@@ -2076,8 +2291,8 @@ def _run_inverse_etf_entry(
 
     direction = "bearish" if symbol == "SH" else "bullish"
     entry_time = as_of or retry_clock(trading.get_clock).timestamp
-    if _entry_cooldown_active(trading, entry_time, direction=direction):
-        return _hold("same_direction_stop_cooldown")
+    if reason := _directional_stop_reason(trading, config or BetaSessionConfig(), entry_time, direction):
+        return _hold(reason)
     if symbol == "SH":
         if reason := sh_entry_guard(entry_time):
             return _hold(reason)
@@ -2179,8 +2394,10 @@ def _run_inverse_etf_entry(
         if symbol == "SH":
             if reason := sh_entry_guard(retry_clock(trading.get_clock).timestamp):
                 return PortfolioEntryDecision(False, reason)
-        if _entry_cooldown_active(trading, retry_clock(trading.get_clock).timestamp, direction=direction):
-            return PortfolioEntryDecision(False, "same_direction_stop_cooldown")
+        if reason := _directional_stop_reason(
+            trading, config or BetaSessionConfig(), retry_clock(trading.get_clock).timestamp, direction,
+        ):
+            return PortfolioEntryDecision(False, reason)
         gate = recheck_entry()
         if gate.allowed and not quote.fresh_at(datetime.now(timezone.utc)):
             return PortfolioEntryDecision(False, "inverse_etf_quote_invalid")
@@ -2444,9 +2661,11 @@ def run_single_beta_cycle(
                         ),
                     )
                     return canceled or _hold("share_fill_reconciliation_pending")
-            if (not monitor_share_exits and option_profit_state
-                    and _has_unreconciled_option_close(trading, option_profit_state)):
-                return _hold("spread_close_pending")
+            if not monitor_share_exits:
+                option_profit_state = option_profit_state if option_profit_state is not None else {}
+                _restore_option_closes(_protective_rows(trading, config), option_profit_state)
+                if _has_unreconciled_option_close(trading, option_profit_state):
+                    return _hold("spread_close_pending")
             if not market.allowed:
                 return _hold(market.reason)
             observed_at = datetime.now(timezone.utc)
@@ -2482,7 +2701,11 @@ def run_single_beta_cycle(
             pdt = _pdt_gate(trading, config, clock_time)
             if not pdt.allowed:
                 return _hold(pdt.reason)
-            if _entry_cooldown_active(trading, clock_time, profile.cooldown_seconds):
+            loss_state = _post_loss_state(trading, config, clock_time)
+            if "post_loss_history_unavailable" in loss_state.reasons.values():
+                return _hold("post_loss_history_unavailable")
+            if _entry_cooldown_active(trading, clock_time, profile.cooldown_seconds,
+                                      exclude_orders=loss_state.exempt_orders):
                 return _hold("post_exit_cooldown")
             if config.instrument_mode == "options_only" and opening_option_limits(config, clock_time)[0]:
                 return _hold("opening_option_entry_cooldown")
@@ -2548,7 +2771,7 @@ def run_single_beta_cycle(
                     require_options_power=not (shares_only or (fallback and allow_short)),
                 )
 
-            def recheck_entry():
+            def recheck_entry(direction=None):
                 risk = portfolio_check()
                 if not risk.allowed:
                     return risk
@@ -2585,7 +2808,13 @@ def run_single_beta_cycle(
                 pdt = _pdt_gate(trading, config, latest_time)
                 if not pdt.allowed:
                     return pdt
-                if _entry_cooldown_active(trading, latest_time, current.cooldown_seconds):
+                loss_state = _post_loss_state(trading, config, latest_time)
+                if "post_loss_history_unavailable" in loss_state.reasons.values():
+                    return PortfolioEntryDecision(False, "post_loss_history_unavailable")
+                if direction is not None and (reason := loss_state.reasons.get(direction)):
+                    return PortfolioEntryDecision(False, reason)
+                if _entry_cooldown_active(trading, latest_time, current.cooldown_seconds,
+                                          exclude_orders=loss_state.exempt_orders):
                     return PortfolioEntryDecision(False, "post_exit_cooldown")
                 return _market_entry_check(trading, new_entry_cutoff_minutes=config.new_entry_cutoff_minutes)[0]
 
@@ -2732,8 +2961,8 @@ def run_single_beta_cycle(
                     raise ValueError(reason)
                 now = retry_clock(trading.get_clock).timestamp
                 direction = "bearish" if bearish else "bullish"
-                if _entry_cooldown_active(trading, now, direction=direction):
-                    raise ValueError("same_direction_stop_cooldown")
+                if reason := _directional_stop_reason(trading, config, now, direction):
+                    raise ValueError(reason)
                 cooling, spread_cap = opening_option_limits(config, now)
                 if cooling:
                     raise ValueError("opening_option_entry_cooldown")
@@ -2905,8 +3134,8 @@ def run_single_beta_cycle(
                         return PortfolioEntryDecision(False, issue)
                     now = retry_clock(trading.get_clock).timestamp
                     direction = "bearish" if sized.strategy == "bear_put_spread" else "bullish"
-                    if _entry_cooldown_active(trading, now, direction=direction):
-                        return PortfolioEntryDecision(False, "same_direction_stop_cooldown")
+                    if reason := _directional_stop_reason(trading, config, now, direction):
+                        return PortfolioEntryDecision(False, reason)
                     cooling, spread_cap = opening_option_limits(config, now)
                     if cooling:
                         return PortfolioEntryDecision(False, "opening_option_entry_cooldown")
@@ -2978,10 +3207,11 @@ def run_single_beta_cycle(
             except (_BearishSignal, _BuySpyShares) as signal:
                 if config.instrument_mode == "options_only" or (isinstance(signal, _BuySpyShares) and not shares_only):
                     return _hold("instrument_mode_blocked")
+                bullish = isinstance(signal, _BuySpyShares)
                 report = _run_inverse_etf_entry(
-                    symbol="SPY" if isinstance(signal, _BuySpyShares) else "SH",
+                    symbol="SPY" if bullish else "SH",
                     trading=trading, stock=stock, risk_limit=proposal_limit,
-                    recheck_entry=recheck_entry, rationale=str(signal),
+                    recheck_entry=lambda: recheck_entry("bullish" if bullish else "bearish"), rationale=str(signal),
                     as_of=clock_time, share_cap=config.share_position_cap, take_profit_rate=take_profit_rate,
                     max_tranches=config.max_tranches if monitor_share_exits else 1, profit_state=profit_state,
                     config=config, profile=profile,

@@ -293,6 +293,7 @@ def test_cli_submitted_order_retains_marker_when_journal_append_fails(tmp_path, 
 
     save_profile(tmp_path, ACCOUNT, _profile())
     client = Mock()
+    client.get_orders.return_value = []
     monkeypatch.setattr(session_launcher, "create_paper_trading_client", lambda *args, **kwargs: client)
     monkeypatch.setattr(session_launcher, "configure_beta_alpaca_timeouts", Mock())
     monkeypatch.setattr(session_launcher, "load_alpaca_credentials_from_environment", lambda: SimpleNamespace(
@@ -438,6 +439,7 @@ def test_b7_cli_persists_price_range_and_tuning_only_on_change(tmp_path, monkeyp
         {"kind": "fill", "event_id": "basis", "at": at, "trade": entry, "debit": "1.00"},
     ])
     client = Mock()
+    client.get_orders.return_value = []
     client.get_account.return_value.equity = "97000"
     close = NOW.replace(hour=21)
     client.get_clock.side_effect = [
@@ -473,3 +475,28 @@ def test_b7_cli_persists_price_range_and_tuning_only_on_change(tmp_path, monkeyp
     [adjustment] = [row for row in rows if row["kind"] == "auto_tuning_adjustment"]
     assert adjustment["settings"]["Bullish"]["contract_limit"] == 2
     assert "private-key" not in repr(rows) and "private-secret" not in repr(rows)
+
+
+def test_b9_cli_working_exit_uses_fast_protective_polls_without_entry(monkeypatch, tmp_path):
+    from lockean_lite import session_launcher
+    from datetime import timedelta
+
+    client = Mock()
+    client.get_account.return_value.equity = "100000"
+    clock = SimpleNamespace(is_open=True, timestamp=NOW, next_close=NOW+timedelta(hours=4))
+    working = SimpleNamespace(id="exit", order_class="mleg", type="limit", status="partially_filled",
+                              client_order_id="lockean-sl-call-working")
+    client.get_clock.side_effect = [clock, SimpleNamespace(is_open=False, timestamp=clock.next_close,
+                                                          next_close=clock.next_close)]
+    client.get_orders.return_value = [working]
+    delay, entry, monitor = Mock(), Mock(), Mock(return_value=None)
+    monkeypatch.setattr(session_launcher, "sleep", delay)
+    monkeypatch.setattr(session_launcher, "run_single_beta_cycle", entry)
+    monkeypatch.setattr(session_launcher, "monitor_beta_share_exits", monitor)
+    creds = SimpleNamespace(api_key="mock-key", secret_key="mock-secret")
+    assert session_launcher.run_adaptive_session(
+        client, creds, _profile(), TradeJournal(tmp_path/"journal.jsonl"), ACCOUNT, NOW.date(), None,
+    ) == 0
+    delay.assert_called_once_with(5)
+    monitor.assert_called_once()
+    entry.assert_not_called()

@@ -329,6 +329,8 @@ PLAIN_DECISIONS = {
     "agent_declined_trade": "The strategy found no trade worth proposing.",
     "baseline_no_trade": "The strategy found no eligible entry.",
     "risk_management_only": "New entries were disabled while the system monitored risk.",
+    "post_loss_reconciliation_pending": "Waiting for the broker to confirm the closing fills before trading in this direction again.",
+    "post_loss_history_unavailable": "New trades are paused until the broker fill history can be verified.",
     "profit_first_trend_not_confirmed": "The strategy did not find a clear enough trend to enter.",
     "max_loss_exceeds_limit": "The proposal exceeded the loss cap.",
     "daily_loss_limit_reached": "The account reached its daily loss limit.",
@@ -1439,7 +1441,12 @@ def feedback_link():
 
 
 def paper_backend_ready() -> bool:
-    return hasattr(beta_session, "PendingOptionClose") and callable(getattr(trade_journal, "option_gain_observations", None))
+    return (
+        hasattr(beta_session, "PendingOptionClose")
+        and hasattr(beta_session, "PROTECTIVE_POLL_SECONDS")
+        and callable(getattr(trade_journal, "option_gain_observations", None))
+        and callable(getattr(trade_journal, "reconcile_post_loss_cooldowns", None))
+    )
 
 
 def run_and_record_paper_cycle(config: BetaSessionConfig, *, rerun: bool = True, eod_only: bool = False) -> BetaCycleReport:
@@ -1612,10 +1619,14 @@ def with_journal_settings(config):
                 "at": now.isoformat(), "explanation": " ".join(messages) or "Automatic adjustments ended. Your settings are in use.",
             })
     close_hashes = authorized_share_close_hashes(records)
-    return replace(config, option_tuning=tuning, option_observer=observe_option_gain,
-                   share_close_account=st.session_state.journal_account, share_close_order_hashes=close_hashes,
-                   stop_loss_reset_at=st.session_state.get("stop_loss_reset_at"),
-                   stop_loss_reset_account=st.session_state.journal_account)
+    config = replace(config, option_tuning=tuning, option_observer=observe_option_gain,
+                     share_close_account=st.session_state.journal_account, share_close_order_hashes=close_hashes,
+                     stop_loss_reset_at=st.session_state.get("stop_loss_reset_at"),
+                     stop_loss_reset_account=st.session_state.journal_account)
+    if hasattr(config, "protective_journal"):
+        config = replace(config, protective_journal=session_journal(), protective_account=st.session_state.journal_account,
+                         post_loss_cooldown_minutes=os.environ.get("LOCKEAN_EXPERIMENTAL_POST_LOSS_MINUTES", "15"))
+    return config
 
 
 def journal_decision_text(report):
@@ -2177,7 +2188,9 @@ def render_cycle_action(config: BetaSessionConfig, clock) -> None:
         with st.spinner("Requesting paper share closes…"):
             try:
                 option_state = st.session_state.setdefault("option_profit_state", {})
-                _journal_paper_action(config, lambda: beta_session.flatten_beta_positions(config, option_profit_state=option_state))
+                _journal_paper_action(config, lambda: beta_session.flatten_beta_positions(
+                    with_journal_settings(config), option_profit_state=option_state,
+                ))
             except (SessionBusy, OSError):
                 record_paper_report(config, _locked_paper_report())
         _refresh_paper_after_action(config)

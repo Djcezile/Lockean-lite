@@ -60,3 +60,13 @@ Automatic Market Adaptation works in the dashboard and in autonomous profile ses
 An OpenAI key entered in the dashboard or configured for the CLI enables an optional second opinion. If OpenAI cannot complete the request, the session uses the local signal and checks the current entry and paper trading limits. A successful second opinion can still decline a trade. The decision journal records `deterministic_adaptive` for local decisions and `ai_adaptive` when the optional advisor was used.
 
 The dashboard leaves the optional bullish-only trend pre-filter off for live cycles and newly saved plans. Existing v2 profiles still accept `require_profit_first_trend` and keep their saved value when loaded. To turn off that filter in a previously saved plan, save the plan again from the dashboard. The dashboard asks testers to rearm any browser schedules carried over from before the update. Existing entry and paper risk checks still apply.
+
+## B9 protective exits and post-loss cooldown
+
+The autonomous profile launcher checks working protective option exits every five seconds between normal entry evaluations. Entry deadlines stay on the existing cadence. The account writer lease serializes broker mutations. A working protective limit order becomes eligible for cancellation after ten seconds, including when a matched partial fill is visible. A replacement requires terminal broker confirmation, matching signed positions and history for the remaining quantity, and a fresh spread quote. The first replacement gives up $0.02 of asking credit, the second $0.04, and further attempts increase by $0.02 each, subject to the executable quote and the $0.01 floor.
+
+The private account journal keeps retry lineage and exit telemetry. Quote depth is the long leg's bid size and short leg's ask size. Fill latency is reported only when broker timestamps establish it. The recovery marker for a submission with an unknown outcome still requires reconciliation before another writer can trade.
+
+A completed spread group with confirmed negative P&L pauses new entries in its direction for 15 minutes, even if the close was originally triggered by a profit lock. Missing closing quantities or prices pause that direction until the broker evidence is reconciled. The opposite direction still uses its existing entry checks, and the daily loss halt and protective exits remain active.
+
+Operators can set LOCKEAN_EXPERIMENTAL_POST_LOSS_MINUTES from 1 to 120 for new cooldowns. Existing recorded expirations retain their original deadline, and the legacy 15-minute minimum for tagged stop exits still applies. Use the same setting on hosts sharing a journal. Profile v2 and the explicit legacy profit-first launcher mode keep their existing configuration contracts.
