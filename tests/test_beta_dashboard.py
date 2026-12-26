@@ -1012,8 +1012,12 @@ def test_b10_welcome_explains_spy_and_routes_categorized_feedback(monkeypatch):
     assert app.session_state["demo_open"]
 
 
-def test_b10_launch_tags_are_session_only_allowlisted_and_stable():
-    tags = {"utm_source": "commercial", "utm_medium": "organic_social", "utm_campaign": "beta_launch"}
+ORGANIC_TAGS = {"utm_source": "commercial", "utm_medium": "organic_social", "utm_campaign": "beta_launch"}
+CLOUDFLARE_TAGS = {"utm_source": "cloudflare", "utm_medium": "redirect", "utm_campaign": "beta_consolidation"}
+
+
+@pytest.mark.parametrize("tags", [ORGANIC_TAGS, CLOUDFLARE_TAGS], ids=["organic", "cloudflare"])
+def test_b101_launch_tags_are_exact_and_session_only(tags, tmp_path):
     app = AppTest.from_file(str(APP), default_timeout=15)
     app.query_params.update({**tags, "ref": "private-input"})
     app.run()
@@ -1023,8 +1027,24 @@ def test_b10_launch_tags_are_session_only_allowlisted_and_stable():
     control(app.button, "Explore Verified Demo (No Keys)").click().run()
     assert not app.exception
     assert app.session_state["launch_attribution"] == tags
-    invalid = AppTest.from_file(str(APP), default_timeout=15)
-    invalid.query_params.update({**tags, "utm_source": ["commercial", "other"]})
-    invalid.run()
-    assert not invalid.exception
-    assert not invalid.session_state["launch_attribution"]
+
+    separate_session = AppTest.from_file(str(APP), default_timeout=15).run()
+    assert not separate_session.exception
+    assert separate_session.session_state["launch_attribution"] == {}
+    assert not (tmp_path / "session_journal.jsonl").exists()
+
+
+@pytest.mark.parametrize(("tags", "override"), [
+    (ORGANIC_TAGS, {"utm_medium": "redirect"}),
+    (CLOUDFLARE_TAGS, {"utm_campaign": "beta_launch"}),
+    (ORGANIC_TAGS, {"utm_source": ["commercial", "commercial"]}),
+    (CLOUDFLARE_TAGS, {"utm_medium": ["redirect", "other"]}),
+    (ORGANIC_TAGS, {"utm_campaign": None}),
+    (CLOUDFLARE_TAGS, {"utm_source": "unknown"}),
+], ids=["mixed-medium", "mixed-campaign", "identical-duplicate", "different-duplicate", "missing", "unknown"])
+def test_b101_launch_tags_reject_non_exact_tuples(tags, override):
+    app = AppTest.from_file(str(APP), default_timeout=15)
+    app.query_params.update({key: value for key, value in (tags | override).items() if value is not None})
+    app.run()
+    assert not app.exception
+    assert app.session_state["launch_attribution"] == {}

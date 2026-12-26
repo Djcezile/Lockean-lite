@@ -1387,17 +1387,19 @@ def welcome_walkthrough() -> None:
         )
 
 
-ORGANIC_LAUNCH_TAGS = {
-    "utm_source": "commercial",
-    "utm_medium": "organic_social",
-    "utm_campaign": "beta_launch",
-}
+LAUNCH_ATTRIBUTION_TAGS = (
+    {"utm_source": "commercial", "utm_medium": "organic_social", "utm_campaign": "beta_launch"},
+    {"utm_source": "cloudflare", "utm_medium": "redirect", "utm_campaign": "beta_consolidation"},
+)
 
 
 def capture_launch_attribution() -> None:
     if "launch_attribution" not in st.session_state:
-        recognized = all(st.query_params.get_all(name) == [value] for name, value in ORGANIC_LAUNCH_TAGS.items())
-        st.session_state.launch_attribution = dict(ORGANIC_LAUNCH_TAGS) if recognized else {}
+        st.session_state.launch_attribution = next(
+            (dict(tags) for tags in LAUNCH_ATTRIBUTION_TAGS
+             if all(st.query_params.get_all(name) == [value] for name, value in tags.items())),
+            {},
+        )
 
 
 def brand_footer() -> None:

@@ -75,8 +75,11 @@ Operators can set `LOCKEAN_EXPERIMENTAL_POST_LOSS_MINUTES` from 1 to 120 for new
 
 ## Organic launch attribution and customer discovery
 
-Share the [standard organic launch URL](https://lockean-lite.streamlit.app/?utm_source=commercial&utm_medium=organic_social&utm_campaign=beta_launch).
+Use the canonical URL for each launch route.
 
-On the first run in a Streamlit session, the app records the recognized source, medium, and campaign in session memory when each tag appears exactly once with the expected value. The tags remain available through reruns and entry into the demo. Unknown or duplicate values create no attribution. The app does not capture HTTP referrers or other query parameters, write attribution to trade logs, or send it to an external service. This is session context and provides no aggregate click or conversion report.
+- [Organic commercial launch](https://lockean-lite.streamlit.app/?utm_source=commercial&utm_medium=organic_social&utm_campaign=beta_launch)
+- [Legacy Cloudflare redirect](https://lockean-lite.streamlit.app/?utm_source=cloudflare&utm_medium=redirect&utm_campaign=beta_consolidation)
+
+On the first run in a Streamlit session, the app records the recognized source, medium, and campaign in session memory only when all three tags match one canonical URL and each appears exactly once. The tags remain available through reruns and entry into the demo. Mixed combinations, missing tags, duplicates, and unknown values leave attribution empty. The app does not capture HTTP referrers or other query parameters, write attribution to trade logs, or send it to an external service. This is session context and provides no aggregate click or conversion report.
 
 Welcome visitors can open a prefilled GitHub issue for **Bug Report / Edge Case**, **UX Confusion / Onboarding Friction**, or **Next Requested Asset Beyond SPY**. Each issue starts with [Beta Feedback] so the existing triage workflow can route it after submission. GitHub sign-in is required to submit. Keep credentials and account details out of issues.

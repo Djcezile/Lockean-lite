@@ -82,6 +82,6 @@ Target sequence:
 ## Locked Principle
 
 AI proposes.
-Lockean validates.
+Lockean proves.
 Authority decides.
 Only then may software act.
