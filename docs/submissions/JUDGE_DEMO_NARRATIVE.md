@@ -640,7 +640,7 @@ Target time: 30–45 seconds.
 
 > "It is to let powerful AI participate in consequential systems without giving it unilateral authority over the final action."
 
-> "AI proposes. Lockean verifies. Authority decides. Only then may software act."
+> "AI proposes. Lockean validates. Authority decides. Only then may software act."
 
 ---
 

@@ -500,7 +500,7 @@ Execution authority exists outside the model.
 
 Permission is cryptographically authenticated, short-lived, and bound to the exact proposal fingerprint.
 
-**3. Lockean proves both denial and permission.**
+**3. Lockean validates both denial and permission.**
 
 It can stop a real trade before the AI is even reached, and it can permit a real trade only after independent authorization.
 

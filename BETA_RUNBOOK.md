@@ -1,5 +1,7 @@
 # Beta feedback runbook
 
+> **AI proposes. Lockean validates. Authority decides. Only then may software act.**
+
 Classify one issue using one label.
 
 - **bug** — Existing beta behavior fails, crashes, or displays incorrect information.
@@ -70,3 +72,11 @@ The private account journal keeps retry lineage and exit telemetry. Quote depth 
 A completed option spread group with confirmed negative P&L pauses new entries in its direction for 15 minutes, even if the close was originally triggered by a profit lock. A known close missing from broker history, or a close with unresolved quantities or prices, pauses that direction until the broker evidence reconciles. A confirmed terminal order with zero fills creates no loss cooldown. If exposure remains, the protective exit intent is carried into the next authorized limit order. SH equity trades retain the existing tagged-stop protections. The opposite direction still uses its existing entry checks, and the daily loss halt and protective exits remain active.
 
 Operators can set `LOCKEAN_EXPERIMENTAL_POST_LOSS_MINUTES` from 1 to 120 for new cooldowns. The default is 15 minutes. Existing recorded expirations retain their original deadline, and the legacy 15-minute minimum for tagged stop exits still applies. Use the same setting on hosts sharing a journal. Profile v2 and the explicit legacy profit-first launcher mode keep their existing configuration contracts.
+
+## Organic launch attribution and customer discovery
+
+Share the [standard organic launch URL](https://lockean-lite.streamlit.app/?utm_source=commercial&utm_medium=organic_social&utm_campaign=beta_launch).
+
+On the first run in a Streamlit session, the app records the recognized source, medium, and campaign in session memory when each tag appears exactly once with the expected value. The tags remain available through reruns and entry into the demo. Unknown or duplicate values create no attribution. The app does not capture HTTP referrers or other query parameters, write attribution to trade logs, or send it to an external service. This is session context and provides no aggregate click or conversion report.
+
+Welcome visitors can open a prefilled GitHub issue for **Bug Report / Edge Case**, **UX Confusion / Onboarding Friction**, or **Next Requested Asset Beyond SPY**. Each issue starts with [Beta Feedback] so the existing triage workflow can route it after submission. GitHub sign-in is required to submit. Keep credentials and account details out of issues.

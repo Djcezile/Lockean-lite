@@ -192,7 +192,7 @@ Return to the Lockean title / architecture.
 
 > "The AI can be creative and probabilistic. Execution permission remains deterministic, specific, short-lived, and independently verified."
 
-> "AI proposes. Lockean verifies. Authority decides. Only then may software act."
+> "AI proposes. Lockean validates. Authority decides. Only then may software act."
 
 ---
 

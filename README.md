@@ -1,5 +1,7 @@
 # Lockean Lite
 
+> **AI proposes. Lockean validates. Authority decides. Only then may software act.**
+
 Lockean Lite is built for **retail algo and paper traders who want hard, deterministic risk guardrails on AI trading decisions**.
 
 > **AI proposes → Lockean Authority verifies hard loss caps → Only cryptographically signed proposals reach Alpaca Paper.**

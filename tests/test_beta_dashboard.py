@@ -46,6 +46,29 @@ def open_demo():
     return control(app.button, "Explore Verified Demo (No Keys)").click().run()
 
 
+CANONICAL_PRINCIPLE = "AI proposes. Lockean validates. Authority decides. Only then may software act."
+
+
+def test_canonical_branding_renders_on_welcome_and_workspace():
+    footer = f'<div role="contentinfo">{CANONICAL_PRINCIPLE}</div>'
+    app = AppTest.from_file(str(APP), default_timeout=15).run()
+    assert not app.exception
+    assert footer in [item.value for item in app.markdown]
+
+    control(app.button, "Explore Verified Demo (No Keys)").click().run()
+    assert not app.exception
+    assert footer in [item.value for item in app.markdown]
+
+
+def test_canonical_brand_constant_and_docs_agree():
+    from lockean_lite.branding import BRAND_PRINCIPLE
+
+    assert BRAND_PRINCIPLE == CANONICAL_PRINCIPLE
+    repo = APP.parents[1]
+    for name in ("README.md", "BETA_RUNBOOK.md", "docs/submissions/FINAL_SUBMISSION_COPY.md"):
+        assert CANONICAL_PRINCIPLE in (repo / name).read_text(encoding="utf-8")
+
+
 def test_demo_dashboard_loads_and_runs_a_backtest_without_credentials(monkeypatch):
     factory = Mock(side_effect=AssertionError("Demo must never use a shared account"))
     monkeypatch.setattr("lockean_lite.alpaca_client_factory.create_paper_trading_client", factory)
@@ -964,3 +987,44 @@ def test_b6_upgrade_requires_rearming_before_new_risk_limits(monkeypatch):
     assert "queued_paper_cycle" not in app.session_state
     assert any("Review the new paper risk settings" in item.value for item in app.warning)
     cycle.assert_not_called()
+
+
+def test_b10_welcome_explains_spy_and_routes_categorized_feedback(monkeypatch):
+    buttons = Mock(wraps=st.link_button)
+    monkeypatch.setattr(st, "link_button", buttons)
+    app = AppTest.from_file(str(APP), default_timeout=15).run()
+    assert not app.exception
+    welcome = " ".join(item.value for item in app.markdown)
+    assert "AI proposes. Lockean validates. Authority decides. Only then may software act." in welcome
+    assert "SPY Paper-Trading Beta" in welcome and "liquidity benchmark" in welcome
+    assert not control(app.button, "Explore Verified Demo (No Keys)").disabled
+    labels = {"Bug Report / Edge Case", "UX Confusion / Onboarding Friction", "Next Requested Asset Beyond SPY"}
+    links = dict(call.args for call in buttons.call_args_list if call.args[0] in labels)
+    assert links.keys() == labels
+    for category, url in links.items():
+        parsed = urlsplit(url)
+        assert (parsed.netloc, parsed.path) == ("github.com", "/Djcezile/Lockean-lite/issues/new")
+        query = parse_qs(parsed.query)
+        assert query["title"][0].startswith("[Beta Feedback]")
+        assert category in query["body"][0]
+    control(app.button, "Explore Verified Demo (No Keys)").click().run()
+    assert not app.exception
+    assert app.session_state["demo_open"]
+
+
+def test_b10_launch_tags_are_session_only_allowlisted_and_stable():
+    tags = {"utm_source": "commercial", "utm_medium": "organic_social", "utm_campaign": "beta_launch"}
+    app = AppTest.from_file(str(APP), default_timeout=15)
+    app.query_params.update({**tags, "ref": "private-input"})
+    app.run()
+    assert not app.exception
+    assert app.session_state["launch_attribution"] == tags
+    app.query_params.update({"utm_campaign": "unrecognized"})
+    control(app.button, "Explore Verified Demo (No Keys)").click().run()
+    assert not app.exception
+    assert app.session_state["launch_attribution"] == tags
+    invalid = AppTest.from_file(str(APP), default_timeout=15)
+    invalid.query_params.update({**tags, "utm_source": ["commercial", "other"]})
+    invalid.run()
+    assert not invalid.exception
+    assert not invalid.session_state["launch_attribution"]

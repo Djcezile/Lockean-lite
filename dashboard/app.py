@@ -62,6 +62,7 @@ from lockean_lite.beta_session import (
     configure_beta_alpaca_timeouts,
     run_single_beta_cycle,
 )
+from lockean_lite.branding import BRAND_PRINCIPLE
 from lockean_lite.decision_report import BetaCycleReport
 from lockean_lite.forward_ledger import load_ledger
 from lockean_lite.risk_policy import fresh_equity, positive_decimal, resolve_config_budgets
@@ -300,6 +301,10 @@ def value_hero() -> None:
         <div class="hero">
           {brand_logo(88)}
           <h1>Lockean Lite</h1>
+          <p><strong>{escape(BRAND_PRINCIPLE)}</strong></p>
+          <h2>SPY Paper-Trading Beta</h2>
+          <p>SPY serves as an institutional-grade liquidity benchmark. The beta uses SPY option spreads
+          to evaluate fills and risk controls in paper trading before any expansion to other assets or live execution.</p>
           <p><strong>Autonomous AI Trading with Hard, Cryptographic Risk Guardrails.</strong></p>
           <p>Test AI trading ideas with a hard loss cap on every proposed entry.
           Only cryptographically signed approvals can reach Alpaca Paper.</p>
@@ -1382,6 +1387,26 @@ def welcome_walkthrough() -> None:
         )
 
 
+ORGANIC_LAUNCH_TAGS = {
+    "utm_source": "commercial",
+    "utm_medium": "organic_social",
+    "utm_campaign": "beta_launch",
+}
+
+
+def capture_launch_attribution() -> None:
+    if "launch_attribution" not in st.session_state:
+        recognized = all(st.query_params.get_all(name) == [value] for name, value in ORGANIC_LAUNCH_TAGS.items())
+        st.session_state.launch_attribution = dict(ORGANIC_LAUNCH_TAGS) if recognized else {}
+
+
+def brand_footer() -> None:
+    st.markdown(
+        f'<div role="contentinfo">{escape(BRAND_PRINCIPLE)}</div>',
+        unsafe_allow_html=True,
+    )
+
+
 def landing():
     with st.container(key="welcome_page"):
         value_hero()
@@ -1417,13 +1442,32 @@ def landing():
         st.markdown(
             f'<p class="welcome-links" style="text-align:center">'
             '<a href="https://github.com/Djcezile/Lockean-lite">GitHub</a> · '
-            '<a href="https://djcezile.github.io/Lockean-lite/">Proof Site</a> · '
-            f'<a href="{escape(feedback_url())}">Give Beta Feedback</a></p>',
+            '<a href="https://djcezile.github.io/Lockean-lite/">Proof Site</a></p>',
             unsafe_allow_html=True,
         )
+        st.subheader("Give Beta Feedback")
+        st.write("Choose a category to open a prefilled GitHub issue. GitHub requires sign-in to submit. "
+                 "Leave out API keys and account details.")
+        for category, prompt in DISCOVERY_FEEDBACK.items():
+            st.link_button(category, feedback_url(category, prompt))
+        brand_footer()
 
 
-def feedback_url():
+DISCOVERY_FEEDBACK = {
+    "Bug Report / Edge Case": "What did you expect, what happened, and how can we reproduce it?",
+    "UX Confusion / Onboarding Friction": "Where did you get stuck, and what did you expect to see next?",
+    "Next Requested Asset Beyond SPY": "Which ticker or asset would you try next, and what would you use it for?",
+}
+
+
+def feedback_url(category=None, prompt=None):
+    if category is not None:
+        query = urlencode({
+            "title": f"[Beta Feedback] {category}: ",
+            "body": f"**Category:** {category}\n\n**Mode tested:**\n\n{prompt}\n",
+        })
+        return f"https://github.com/Djcezile/Lockean-lite/issues/new?{query}"
+
     feedback_query = urlencode({
         "title": "[Beta Feedback] ",
         "body": (
@@ -2687,6 +2731,8 @@ if not st.session_state.get("bullish_trend_filter_removed"):
         reset_cycle_scheduling()
     st.session_state.bullish_trend_filter_removed = True
 
+capture_launch_attribution()
+
 if on_welcome():
     reset_cycle_scheduling()
     landing()
@@ -2727,3 +2773,5 @@ with sandbox:
     backtest_sandbox(config)
 with log:
     decision_log()
+
+brand_footer()

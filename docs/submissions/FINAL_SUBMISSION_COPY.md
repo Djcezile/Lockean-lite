@@ -22,7 +22,7 @@ When a real market session legitimately qualifies, the exact production path is:
 
 There is no AI-to-broker shortcut and no demo-only bypass.
 
-**AI proposes. Lockean verifies. Authority decides. Only then may software act.**
+**AI proposes. Lockean validates. Authority decides. Only then may software act.**
 
 ---
 
