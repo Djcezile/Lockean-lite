@@ -83,3 +83,9 @@ Use the canonical URL for each launch route.
 On the first run in a Streamlit session, the app records the recognized source, medium, and campaign in session memory only when all three tags match one canonical URL and each appears exactly once. The tags remain available through reruns and entry into the demo. Mixed combinations, missing tags, duplicates, and unknown values leave attribution empty. The app does not capture HTTP referrers or other query parameters, write attribution to trade logs, or send it to an external service. This is session context and provides no aggregate click or conversion report.
 
 Welcome visitors can open a prefilled GitHub issue for **Bug Report / Edge Case**, **UX Confusion / Onboarding Friction**, or **Next Requested Asset Beyond SPY**. Each issue starts with [Beta Feedback] so the existing triage workflow can route it after submission. GitHub sign-in is required to submit. Keep credentials and account details out of issues.
+
+## Protective close evidence and operator escalation
+
+The end-of-day flatten window starts five minutes before the scheduled close, normally 3:55 PM ET. A missing or stale executable quote, or an unavailable holdings read during an active protective or end-of-day close, raises an operator alert. Verify the remaining positions and any working close orders in Alpaca Paper. The runner keeps checking while the market is open. It uses fresh bounded limit pricing and can still leave positions open if the required evidence does not arrive before the bell.
+
+A change in signed holdings invalidates the proposed close size. The next poll must reconcile the remaining quantity and obtain a new approval before it can submit a smaller close. The private paper journal records deferred, bounded, and escalated checks with reason codes and available quantity bounds. These records exclude credentials and raw broker errors.
