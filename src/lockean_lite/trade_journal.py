@@ -1,4 +1,5 @@
 """Account-scoped paper journal, broker reconciliation, and option tuning."""
+
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 from statistics import median
 from threading import RLock
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from alpaca.trading.enums import QueryOrderStatus
@@ -393,6 +395,15 @@ def _sh_events(orders, decisions):
         entries.clear()
         exits.clear()
     return output
+
+
+def degraded_protective_exit_event(at, disposition, reason, trigger, *, requested_qty=None, verified_qty=None):
+    """Audit a degraded check without exception text, account IDs, or broker payloads."""
+    return {
+        "kind": "protective_exit_degraded", "event_id": "degraded-exit:" + uuid4().hex,
+        "at": at.isoformat(), "disposition": disposition, "reason": reason,
+        "exit_trigger": trigger, "requested_qty": requested_qty, "verified_qty": verified_qty,
+    }
 
 
 def protective_exit_event(identity, state, phase, at, **telemetry):

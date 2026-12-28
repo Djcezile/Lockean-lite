@@ -355,6 +355,8 @@ PLAIN_DECISIONS = {
     "small_account_spread_width": "Swing mode requires a $1–$2 wide spread.",
     "small_account_cash_limit": "The spread exceeds the available swing cash budget.",
     "option_quote_invalid": "Fresh two-sided option quotes are required.",
+    "spread_exit_escalation_required": "The close needs attention. Verify positions and working orders in Alpaca Paper.",
+    "spread_inventory_unavailable": "The broker holdings could not be verified. No new order was sent.",
     "spread_quote_unavailable": "No executable close credit. Check outstanding options in Alpaca.",
     "automatic_setup_pause": "Recent trades in this direction lost money, so new option trades are on pause.",
     "option_tranche_limit_reached": "The account already holds the allowed number of open option entries.",
