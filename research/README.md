@@ -40,3 +40,14 @@ The same entry universe feeds all 12 exit policies. Each existing strategy famil
 Track 1 measures every counterfactual through the same 15:55 ET comparison horizon. Track 2 accepts one open position at a time, keeps the day's realized cash, and records each concurrency or capital skip. The OOS JSON skip ranges include the start and exclude the end in the common zero-based OOS entry list. Fold reports start each portfolio with the configured capital. Pooled OOS metrics carry capital across the distinct test sessions.
 
 The policy grid stays fixed even if traditional-run holding or passive options are passed to the CLI. ATR uses the mean true range through the 14th observation and Wilder smoothing thereafter. The ATR policies scale return thresholds by this entry-time ATR divided by vertical strike width. Single-leg thresholds use its entry bid-ask width, with a one-cent floor. No synthetic comparison authorizes paper or live promotion.
+
+
+## B11 edge discovery sweep
+
+Run the synthetic qualification with python -m research.edge_discovery_sweep. It writes b11_edge_sweep_summary.md and b11_edge_sweep_summary.json under research/reports. Repeated runs require a fresh --output-dir.
+
+For historical exploration, supply --manifest and --manifest-sha256 using the existing pre-R&D input contract, plus --vix and --vix-sha256 from a separate approval. The approved VIX file must be named pre-rnd-vix.json, with schema lockean.offline.vix-closes.v1 and a closes array of chronological objects with date and close fields. Only a prior dated close within seven calendar days is used. The command reads no journals and makes no network requests.
+
+SMA50/200, RSI-14 and Wilder-style ADX use completed intraday bars. VWAP resets daily. The 1, 3 and 7 calendar-day expirations are theoretical; contract listings and executable option quotes are outside this model. The sweep uses theoretical $2 spreads because a wider near-the-money spread can exceed the $150 premium cap even at one contract. The entry and exit model uses the next completed bar and charges spread crossing and fees on every closed trade. Both sizing modes share the study's two-stop and daily-loss halts. Drawdown includes intratrade liquidation marks after costs. Annualized Sharpe uses daily returns.
+
+Treat the ranking as exploratory. Below 30 trades the report flags insufficient sample, and even positive results above that threshold require separate out-of-sample confirmation.

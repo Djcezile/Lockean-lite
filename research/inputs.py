@@ -96,7 +96,7 @@ def _verified_file(root, filename, expected):
     return raw
 
 
-def load_approved_inputs(path: Path, expected_manifest: str):
+def load_approved_inputs(path: Path, expected_manifest: str, *, include_journal=True, model_options=True):
     """Open only slices listed in a separately trusted, pre-cutoff manifest."""
     if not _expected(expected_manifest):
         raise ValueError("An externally approved manifest SHA-256 is required")
@@ -126,7 +126,7 @@ def load_approved_inputs(path: Path, expected_manifest: str):
     journal_rows = {}
     for day, record in records:
         sessions.append(_session(day, _verified_file(path.parent, record["file"], record["sha256"])))
-        if journal := record.get("journal"):
+        if include_journal and (journal := record.get("journal")):
             raw = _verified_file(path.parent, journal["file"], journal["sha256"])
             for line in raw.splitlines():
                 if not line.strip():
@@ -144,7 +144,7 @@ def load_approved_inputs(path: Path, expected_manifest: str):
     if historical_quotes and not all(frame.quotes for session in sessions for frame in session.frames):
         raise ValueError("Do not mix source and modeled option snapshots inside a study")
     scope = "LOCAL_QUOTES_UNVERIFIED" if historical_quotes else "LOCAL_SPY_WITH_MODELED_OPTIONS"
-    if not historical_quotes:
+    if model_options and not historical_quotes:
         sessions = [with_modeled_options(session) for session in sessions]
     return tuple(sessions), tuple(journal_rows.values()), scope, expected_manifest
 
