@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from lockean_lite import autonomous_session
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
 from lockean_lite.alpaca_credentials import load_alpaca_credentials_from_environment
+from lockean_lite.automation.session_watchdog import PROTECTIVE_EXIT_RECONCILED_MARKER
 from lockean_lite.beta_session import (
     PROTECTIVE_ACTIONS, PROTECTIVE_POLL_SECONDS, BetaSessionConfig, configure_beta_alpaca_timeouts,
     has_working_protective_exit, monitor_beta_share_exits, run_single_beta_cycle,
@@ -260,6 +261,8 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
     next_cycle = None
     next_regular_poll = None
     fast_protection = False
+    # A restarted runner may inherit an unresolved marker from an earlier log.
+    needs_flat_verification = True
     session_date = None
     outcomes = {}
     market_timezone = ZoneInfo("America/New_York")
@@ -345,7 +348,14 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
         def observe_option_gain(order_ids, credit, instant):
             observations.extend(option_gain_observations(records or (), option_ranges, order_ids, credit, instant))
 
-        config = replace(config, option_observer=observe_option_gain)
+        flat_verified = False
+
+        def observe_protective_flat():
+            nonlocal flat_verified
+            flat_verified = True
+
+        config = replace(config, option_observer=observe_option_gain,
+                         protective_flat_observer=observe_protective_flat if needs_flat_verification else None)
         remaining = clock.next_close - now
         common = dict(profit_state=share_state, option_profit_state=option_state)
         cycle = run_single_beta_cycle
@@ -372,6 +382,11 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
             if report.status == "SUBMISSION_UNCONFIRMED":
                 print("SESSION PAUSED: reconcile the previous unconfirmed paper submission before restarting.")
                 return 2
+        if report and report.reason == "spread_exit_escalation_required":
+            needs_flat_verification = True
+        elif flat_verified:
+            print(PROTECTIVE_EXIT_RECONCILED_MARKER)
+            needs_flat_verification = False
         if report and report.status in PROTECTIVE_ACTIONS:
             fast_protection = True
         fast_protection = fast_protection or any(

@@ -1,6 +1,8 @@
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from lockean_lite.automation.notification import AlertEvent
 from lockean_lite.automation.session_watchdog import (
     AlertLedger,
@@ -208,3 +210,139 @@ def test_watchdog_audits_without_notification_transport(monkeypatch, tmp_path):
     audit = next((tmp_path / "logs").glob("watchdog_*.log")).read_text()
     assert "ALERT DETECTED: task_not_started" in audit
     assert "ALERT DELIVERY FAILED" not in audit
+
+@pytest.mark.parametrize("complete", [False, True], ids=["healthy-heartbeat", "successful-exit"])
+def test_watchdog_delivers_unresolved_protective_alert_independently_of_lifecycle(tmp_path, complete):
+    from lockean_lite.automation.notification import build_notification_payload
+
+    now = MARKET_CLOSE + timedelta(minutes=16) if complete else MARKET_OPEN + timedelta(minutes=10)
+    secret = "synthetic-secret-never-include-in-alert"
+    log = (
+        f"SESSION HEARTBEAT: iteration=4 | observed_at={now.isoformat()}\n"
+        "PROFILE CYCLE: HOLD | spread_exit_escalation_required\n"
+        f"{secret}\n"
+        "PROFILE CYCLE: HOLD | spread_close_pending\n"
+    )
+    if complete:
+        log += "MARKET CLOSED: autonomous session complete\nSESSION RUN RESULT: COMPLETE | exit_code=0\n"
+    evidence = SessionEvidence(started=True, session_log=log, completed_record=complete)
+    alerts = _evaluate(now=now, evidence=evidence)
+    expected = "protective_exit_unresolved_at_completion" if complete else "protective_exit_unresolved"
+    assert [alert.code for alert in alerts] == [expected]
+    assert ("ended" in alerts[0].message.lower()) is complete
+    delivered = []
+    for _ in range(2):
+        dispatch_new_alerts(
+            alerts, market_date=MARKET_DATE, ledger=AlertLedger(tmp_path / "ledger.json"),
+            sender=lambda event, day: delivered.append(build_notification_payload(event, market_date=day.isoformat())),
+        )
+    assert len(delivered) == 1
+    assert secret not in repr(delivered)
+    assert "Alpaca Paper" in repr(delivered)
+
+
+def test_watchdog_resolution_is_explicit_and_ordered():
+    now = MARKET_OPEN + timedelta(minutes=10)
+    heartbeat = f"SESSION HEARTBEAT: iteration=4 | observed_at={now.isoformat()}\n"
+    escalation = "PROFILE CYCLE: HOLD | spread_exit_escalation_required\n"
+    resolution = "PROFILE PROTECTIVE EXIT: RECONCILED FLAT\n"
+    assert _evaluate(now=now, evidence=SessionEvidence(started=True, session_log=heartbeat + escalation + resolution)) == ()
+    repeated = heartbeat + escalation + resolution + escalation
+    assert [event.code for event in _evaluate(now=now, evidence=SessionEvidence(started=True, session_log=repeated))] == [
+        "protective_exit_unresolved",
+    ]
+
+@pytest.mark.parametrize("flat_verified", [False, True])
+def test_profile_launcher_logs_resolution_only_after_broker_flat_verification(monkeypatch, tmp_path, capsys, flat_verified):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from lockean_lite import session_launcher
+    from lockean_lite.beta_session import BetaSessionConfig
+    from lockean_lite.backtest_runner import resolve_strategy
+    from lockean_lite.decision_report import BetaCycleReport
+    from lockean_lite.session_sync import StrategyProfile
+    from lockean_lite.trade_journal import TradeJournal, journal_id
+
+    client = Mock()
+    client.get_orders.return_value = []
+    client.get_account.return_value.equity = "100000"
+    client.get_clock.side_effect = [
+        SimpleNamespace(is_open=True, timestamp=MARKET_CLOSE-timedelta(minutes=5), next_close=MARKET_CLOSE),
+        SimpleNamespace(is_open=True, timestamp=MARKET_CLOSE-timedelta(minutes=4), next_close=MARKET_CLOSE),
+        SimpleNamespace(is_open=False, timestamp=MARKET_CLOSE, next_close=MARKET_CLOSE),
+    ]
+    monkeypatch.setattr(session_launcher, "sleep", Mock())
+    checks = []
+
+    def cycle(config, **_kwargs):
+        checks.append(config.protective_flat_observer)
+        if len(checks) == 1:
+            return BetaCycleReport("HOLD", "spread_exit_escalation_required", "Synthetic outage")
+        if flat_verified:
+            config.protective_flat_observer()
+        return BetaCycleReport("HOLD", "test_followup", "Synthetic follow-up")
+
+    monkeypatch.setattr(session_launcher, "run_single_beta_cycle", cycle)
+    profile = StrategyProfile.from_config(resolve_strategy("auto_regime"), BetaSessionConfig())
+    journal = TradeJournal(tmp_path / "journal.jsonl")
+    credentials = SimpleNamespace(api_key="fake-paper-key", secret_key="fake-paper-secret")
+    assert session_launcher.run_adaptive_session(
+        client, credentials, profile, journal, journal_id("fake-paper"), MARKET_DATE, None,
+    ) == 0
+    log = capsys.readouterr().out
+    assert len(checks) == 2 and all(callable(check) for check in checks)
+    assert ("PROFILE PROTECTIVE EXIT: RECONCILED FLAT" in log) is flat_verified
+    assert "fake-paper-secret" not in log
+
+
+
+def test_watchdog_preserves_unresolved_alert_across_runner_restart(tmp_path):
+    from lockean_lite.automation.session_watchdog import discover_session_evidence
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    for marker in ("started", "completed"):
+        (state / f"{marker}_{MARKET_DATE.isoformat()}.json").write_text("{}")
+    # Day numbers sort differently as strings. Use launch timestamps.
+    (logs / "lockean_lite_DAY9_20261012_094000.log").write_text(
+        "PROFILE CYCLE: HOLD | spread_exit_escalation_required\n"
+    )
+    latest = logs / "lockean_lite_DAY10_20261012_110000.log"
+    done = "MARKET CLOSED: autonomous session complete\nSESSION RUN RESULT: COMPLETE | exit_code=0\n"
+    latest.write_text("PROFILE CYCLE: HOLD | spread_close_pending\n" + done)
+    now = MARKET_CLOSE + timedelta(minutes=16)
+
+    def events():
+        return _evaluate(now=now, evidence=discover_session_evidence(
+            repo_root=tmp_path, automation_root=tmp_path, market_date=MARKET_DATE,
+        ))
+
+    assert [alert.code for alert in events()] == ["protective_exit_unresolved_at_completion"]
+    latest.write_text("PROFILE PROTECTIVE EXIT: RECONCILED FLAT\n" + done)
+    assert events() == ()
+
+
+def test_watchdog_delivers_distinct_completion_warning_after_intraday_delivery(tmp_path):
+    now = MARKET_OPEN + timedelta(minutes=10)
+    close = MARKET_CLOSE + timedelta(minutes=16)
+    log = (f"SESSION HEARTBEAT: iteration=4 | observed_at={now.isoformat()}\n"
+           "PROFILE CYCLE: HOLD | spread_exit_escalation_required\n")
+    done = "MARKET CLOSED: autonomous session complete\nSESSION RUN RESULT: COMPLETE | exit_code=0\n"
+    delivered = []
+    for _ in range(2):
+        for at, evidence in (
+            (now, SessionEvidence(started=True, session_log=log)),
+            (close, SessionEvidence(started=True, session_log=log + done, completed_record=True)),
+        ):
+            dispatch_new_alerts(
+                _evaluate(now=at, evidence=evidence), market_date=MARKET_DATE,
+                ledger=AlertLedger(tmp_path / "ledger.json"),
+                sender=lambda alert, _: delivered.append(alert),
+            )
+    assert [alert.code for alert in delivered] == [
+        "protective_exit_unresolved", "protective_exit_unresolved_at_completion",
+    ]
+    assert "ended" in delivered[1].message

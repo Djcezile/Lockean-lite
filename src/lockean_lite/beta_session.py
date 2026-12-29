@@ -55,7 +55,9 @@ from lockean_lite.risk_policy import (
 from lockean_lite.session_sync import bound_account
 from lockean_lite.trade_journal import (
     OptionTuning, TradeJournal, PostLossCooldowns, journal_id, pending_protective_exits,
-    confirmed_empty_option_close, degraded_protective_exit_event, protective_exit_event, reconcile_post_loss_cooldowns,
+    confirmed_empty_option_close, degraded_protective_exit_event, pending_protective_exit_intents,
+    protective_exit_event, protective_exit_intent_event, reconciled_protective_exit_intent_event,
+    reconcile_post_loss_cooldowns,
 )
 from lockean_lite.option_leg import OptionLeg
 from lockean_lite.position_exit_manager import _history_structure_spread, identify_history_reconciled_debit_spreads
@@ -249,6 +251,7 @@ class BetaSessionConfig:
     share_close_account: str | None = field(default=None, repr=False)
     share_close_order_hashes: frozenset[str] = field(default_factory=frozenset, repr=False)
     protective_journal: TradeJournal | None = field(default=None, repr=False, compare=False)
+    protective_flat_observer: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     protective_account: str | None = field(default=None, repr=False)
     post_loss_cooldown_minutes: int | str = 15
 
@@ -1241,6 +1244,16 @@ class PendingOptionClose:
 
 
 @dataclass(frozen=True)
+class OptionExitIntent:
+    intent_id: str
+    long_symbol: str
+    short_symbol: str
+    contracts: int
+    triggered_at: datetime
+    observed_since: datetime
+
+
+@dataclass(frozen=True)
 class OptionProfitState:
     peak_return_pct: Decimal
     activated: bool
@@ -1248,6 +1261,7 @@ class OptionProfitState:
     protective_action: str | None = None
     pending_close: PendingOptionClose | None = None
     retries: int = 0
+    exit_intent: OptionExitIntent | None = None
 
 
 OptionProfitKey = tuple[frozenset[str], frozenset[str], Decimal]
@@ -1307,6 +1321,83 @@ def _restore_option_closes(records, profit_state):
             Decimal(row["peak"]), row["activated"], row["exit_triggered"],
             row["exit_trigger"], pending, row["retry_count"],
         )
+
+    for row in pending_protective_exit_intents(records):
+        intent = OptionExitIntent(row["intent_id"], row["long_symbol"], row["short_symbol"],
+                                  row["contracts"], datetime.fromisoformat(row["at"]),
+                                  datetime.fromisoformat(row["observed_since"]))
+        symbols = frozenset((intent.long_symbol, intent.short_symbol))
+        existing = next((state for key, state in profit_state.items() if key[0] == symbols
+                         and (getattr(state, "exit_intent", None) or getattr(state, "pending_close", None))), None)
+        if existing is not None:
+            if getattr(existing, "exit_intent", None) != intent:
+                raise ValueError("spread_exit_recovery_ambiguous")
+            continue
+        key = symbols, frozenset(row["entry_order_ids"]), Decimal(row["basis"])
+        profit_state[key] = replace(
+            profit_state.get(key, OptionProfitState(Decimal(0), False, False)),
+            protective_action=row["exit_trigger"], exit_intent=intent,
+        )
+
+
+def _pre_submit_exit_intent(profit_state, identity):
+    return next(((key, state) for key, state in profit_state.items()
+                 if key[0] == identity[0] and getattr(state, "exit_intent", None)), (identity, None))
+
+
+def _latch_exit_intent(config, profit_state, identity, state, spread, trigger, at, observed_since):
+    intent = OptionExitIntent(uuid4().hex, spread.long_symbol, spread.short_symbol, spread.contracts, at, observed_since)
+    if config.protective_journal is not None:
+        config.protective_journal.append(config.protective_account, [
+            protective_exit_intent_event(intent.intent_id, spread, identity[1], trigger, at, observed_since),
+        ])
+    saved = replace(state or OptionProfitState(Decimal(0), False, False),
+                    protective_action=trigger, exit_intent=intent)
+    profit_state[identity] = saved
+    return saved
+
+
+def _reconcile_external_option_close(trading, config, intent):
+    """Require exact filled closes for the saved exposure before settling a flat holding."""
+    try:
+        if not _spread_clear(trading, intent):
+            return False
+        orders = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, nested=True))
+        if len(orders) >= 500:
+            return False
+        now = retry_clock(trading.get_clock).timestamp
+    except BROKER_EXIT_READ_ERRORS:
+        return False
+    symbols = {intent.long_symbol, intent.short_symbol}
+    filled_orders = {}
+    for order in orders:
+        legs = getattr(order, "legs", None) or ()
+        if {getattr(leg, "symbol", None) for leg in legs} != symbols:
+            continue
+        filled_at = getattr(order, "filled_at", None)
+        if not isinstance(filled_at, datetime) or filled_at.utcoffset() is None or filled_at < intent.triggered_at:
+            continue
+        order_id = getattr(order, "id", None)
+        status = _broker_field(order, "status")
+        qty = positive_decimal(getattr(order, "qty", None))
+        filled = _spread_exit_filled(order, intent.long_symbol, intent.short_symbol)
+        submitted = getattr(order, "submitted_at", None)
+        if (not order_id or order_id in filled_orders
+                or not isinstance(submitted, datetime) or submitted.utcoffset() is None
+                or not intent.observed_since <= submitted <= filled_at <= now
+                or _broker_field(order, "order_class") != "mleg"
+                or status not in {"canceled", "expired", "rejected", "filled"}
+                or filled is None or qty is None or qty != qty.to_integral_value()
+                or not 0 < filled <= qty or (status == "filled" and filled != qty)):
+            return False
+        filled_orders[order_id] = filled
+    if sum(filled_orders.values()) != intent.contracts:
+        return False
+    if config.protective_journal is not None:
+        config.protective_journal.append(config.protective_account, [
+            reconciled_protective_exit_intent_event(intent.intent_id, now),
+        ])
+    return True
 
 
 def _cancel_age_ms(earlier, later):
@@ -1385,6 +1476,8 @@ def _option_close_reconciled(trading, pending, remaining):
 
 def _has_unreconciled_option_close(trading, profit_state):
     """Fence one-shot entries without starting or modifying a protective exit."""
+    if any(getattr(state, "exit_intent", None) for state in profit_state.values()):
+        return True
     pending = [(key, order) for key, state in profit_state.items()
                if (order := getattr(state, "pending_close", None)) is not None]
     if not pending:
@@ -1409,7 +1502,7 @@ def _protective_retry_credit(previous_credit, natural_credit, retries):
     return max(CENT, min(natural_credit, previous_credit - CENT * 2 * (retries + 1)))
 
 
-def _monitor_options(trading, config, resources, action=None, *, profit_state=None):
+def _monitor_options(trading, config, resources, action=None, *, profit_state=None, observed_since=None):
     if profit_state is None:
         profit_state = {}
     _restore_option_closes(_protective_rows(trading, config), profit_state)
@@ -1428,6 +1521,15 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
             )
         if not key[0] & symbols:
             pending = state.pending_close
+            if getattr(state, "exit_intent", None):
+                if _reconcile_external_option_close(trading, config, state.exit_intent):
+                    del profit_state[key]
+                    continue
+                issue = _degraded_option_hold(
+                    config, "spread_close_pending", action or state.protective_action,
+                    message="The saved protective exit still needs broker reconciliation.",
+                )
+                continue
             order = _reconciled_option_close(trading, pending, 0) if pending else None
             if pending is not None and order is None:
                 issue = _degraded_option_hold(
@@ -1441,6 +1543,19 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                     _persist_option_close(config, key, state, "settled", now, **_close_terminal_telemetry(order, pending, 0, now))
                 del profit_state[key]
     if not symbols:
+        if issue is None and config.protective_flat_observer is not None:
+            try:
+                open_orders = _open_orders(trading)
+            except BROKER_EXIT_READ_ERRORS:
+                return _degraded_option_hold(config, "spread_inventory_unavailable", active_exit)
+            if len(open_orders) >= 500 or any(
+                (not getattr(order, "symbol", None) and not getattr(order, "legs", None))
+                or any(_has_symbol(item, "SPY") and item.symbol != "SPY"
+                       for item in (order, *(getattr(order, "legs", None) or ())))
+                for order in open_orders
+            ):
+                return _degraded_option_hold(config, "spread_close_pending", active_exit)
+            config.protective_flat_observer()
         return issue
     timeout = config.stale_exit_cancel_seconds
     if type(timeout) is not int or timeout <= 0:
@@ -1569,7 +1684,16 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
     for spread in spreads:
         identity = _option_profit_key(spread, history)
         pending_key, pending_state = _pending_option_close(profit_state, identity)
-        saved = pending_state or profit_state.get(identity)
+        intent_key, intent_state = _pre_submit_exit_intent(profit_state, identity)
+        saved = pending_state or intent_state or profit_state.get(identity)
+        if intent_state is not None and (intent_key != identity and
+                                         not (identity[1] and identity[1] <= intent_key[1])):
+            issue = _degraded_option_hold(
+                config, "spread_close_pending", action or intent_state.protective_action,
+                message="The saved protective exit does not match the current entry lots.",
+                requested_qty=spread.contracts,
+            )
+            continue
         exit_intent = action or (_active_option_exit({identity: saved}) if saved is not None else None)
         if not _spread_clear_in_orders(orders, spread):
             issue = _degraded_option_hold(config, "spread_close_pending", exit_intent,
@@ -1625,7 +1749,8 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                     with suppress(Exception):
                         config.option_observer(identity[1], credit, oldest)
                 for key in tuple(profit_state):
-                    if key[0] == identity[0] and key != identity and profit_state[key].pending_close is None:
+                    if (key[0] == identity[0] and key != identity and profit_state[key].pending_close is None
+                            and not getattr(profit_state[key], "exit_intent", None)):
                         del profit_state[key]
                 trigger = _option_trailing_trigger(profit_state, identity, change, activation, drawdown)
             if change <= -profile.option_stop:
@@ -1639,21 +1764,34 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                 credit = _protective_retry_credit(stale_credit, credit, retry.retries)
             if action is None:
                 trigger = "RISK_STOP_EXIT" if trigger == "RISK_STOP_EXIT" else retry.protective_action
+        if intent_state is not None and trigger != "RISK_STOP_EXIT" and action is None:
+            trigger = intent_state.protective_action
         if trigger:
-            candidates.append((change, spread, credit, trigger, oldest, identity, state, pending_key, retry, quote_details))
+            candidates.append((change, spread, credit, trigger, oldest, identity, state, pending_key,
+                               retry, quote_details, intent_key, intent_state))
     if not candidates:
         return issue
     # Reconcile broker inventory on each tick before closing another structure.
     for candidate in sorted(candidates, key=lambda item: item[0]):
-        _, spread, credit, trigger, oldest, identity, state, pending_key, retry, quote_details = candidate
+        (_, spread, credit, trigger, oldest, identity, state, pending_key,
+         retry, quote_details, intent_key, intent_state) = candidate
+        if intent_state is None and retry is None and trigger in PROTECTIVE_ACTIONS:
+            triggered_at = observed_since or oldest
+            with suppress(*BROKER_EXIT_READ_ERRORS):
+                triggered_at = max(triggered_at, retry_clock(trading.get_clock).timestamp)
+            intent_state = _latch_exit_intent(
+                config, profit_state, identity, state, spread, trigger, triggered_at, observed_since or triggered_at,
+            )
         report = _submit_vertical_close(trading, config, spread, credit, trigger, oldest)
         if report.reason in {"spread_quote_unavailable", "spread_inventory_unavailable", "spread_close_pending"}:
             return _degraded_option_hold(config, report.reason, trigger, requested_qty=spread.contracts)
         if report.status == trigger:
             if pending_key != identity:
                 profit_state.pop(pending_key, None)
-            previous = state or OptionProfitState(Decimal(0), False, False)
+            previous = state or intent_state or OptionProfitState(Decimal(0), False, False)
             protective_action = trigger if trigger in PROTECTIVE_ACTIONS else None
+            if protective_action is None and intent_state is not None:
+                protective_action = intent_state.protective_action
             if retry is not None and protective_action is None:
                 protective_action = retry.protective_action
             if protective_action is None and trigger == "EOD_FLATTENED":
@@ -1665,14 +1803,18 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                 previous_order_id=predecessor.order_id if predecessor else None,
             )
             updated = replace(previous, protective_action=protective_action,
-                              retries=retry.retries + 1 if retry is not None else 0, pending_close=pending)
+                              retries=retry.retries + 1 if retry is not None else 0,
+                              pending_close=pending, exit_intent=None)
             profit_state[identity] = updated
             try:
                 _persist_option_close(
                     config, identity, updated, "submitted", oldest,
                     **quote_details, requested_limit_price=str(-credit), remaining_qty=spread.contracts,
                     cold_restart_recovered=bool(predecessor and predecessor.cold_restart_recovered),
+                    exit_intent_id=intent_state.exit_intent.intent_id if intent_state is not None else None,
                 )
+                if intent_key != identity:
+                    profit_state.pop(intent_key, None)
             except Exception as error:
                 raise PaperSubmissionUnconfirmed("paper_submission_unconfirmed") from error
         if report.reason != "pdt_day_trade_limit_reached":
@@ -2285,7 +2427,7 @@ def _monitor_paper_exits(trading, stock, now, config, resources, share_state, op
         _restore_option_closes(_protective_rows(trading, config), option_state)
         return _degraded_option_hold(config, "spread_inventory_unavailable", _active_option_exit(option_state))
     if report is None or report.status == "HOLD":
-        return _monitor_options(trading, config, resources, profit_state=option_state) or report
+        return _monitor_options(trading, config, resources, profit_state=option_state, observed_since=now) or report
     return report
 
 
@@ -2307,7 +2449,7 @@ def monitor_beta_share_exits(
             if now is None:
                 return _hold(market.reason)
             if protective_only:
-                return _monitor_options(trading, config, resources, profit_state=option_profit_state)
+                return _monitor_options(trading, config, resources, profit_state=option_profit_state, observed_since=now)
             stock = StockHistoricalDataClient(config.alpaca_key, config.alpaca_secret)
             resources.callback(_close_client, stock._session.close)
             configure_beta_alpaca_timeouts(stock)

@@ -406,6 +406,29 @@ def degraded_protective_exit_event(at, disposition, reason, trigger, *, requeste
     }
 
 
+def protective_exit_intent_event(intent_id, spread, entry_order_ids, trigger, at, observed_since):
+    """Record a triggered close before handing its proposal to the gateway."""
+    return {
+        "kind": "protective_exit_intent", "event_id": "protective-intent:" + intent_id,
+        "intent_id": intent_id, "at": at.isoformat(), "exit_trigger": trigger,
+        "long_symbol": spread.long_symbol, "short_symbol": spread.short_symbol,
+        "entry_order_ids": sorted(entry_order_ids), "basis": str(spread.entry_debit_per_contract),
+        "contracts": spread.contracts, "observed_since": observed_since.isoformat(),
+    }
+
+
+def pending_protective_exit_intents(records):
+    claimed = {row["exit_intent_id"] for row in records
+               if row["kind"] == "protective_exit" and row["phase"] == "submitted" and row.get("exit_intent_id")}
+    claimed.update(row["intent_id"] for row in records if row["kind"] == "protective_exit_intent_reconciled")
+    return [row for row in records if row["kind"] == "protective_exit_intent" and row["intent_id"] not in claimed]
+
+
+def reconciled_protective_exit_intent_event(intent_id, at):
+    return {"kind": "protective_exit_intent_reconciled", "event_id": "protective-intent-reconciled:" + intent_id,
+            "intent_id": intent_id, "at": at.isoformat()}
+
+
 def protective_exit_event(identity, state, phase, at, **telemetry):
     """Internal account-scoped exit checkpoint. Raw IDs are never exported."""
     order = state.pending_close

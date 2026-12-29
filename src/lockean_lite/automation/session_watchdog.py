@@ -25,6 +25,8 @@ HEARTBEAT_PATTERN = re.compile(
 RUNNER_EXIT_PATTERN = re.compile(r"RUNNER_EXIT_CODE: ([0-9]+)")
 COMPLETE_MARKER = "SESSION RUN RESULT: COMPLETE | exit_code=0"
 CLOSE_MARKER = "MARKET CLOSED: autonomous session complete"
+PROTECTIVE_EXIT_ESCALATION_MARKER = "PROFILE CYCLE: HOLD | spread_exit_escalation_required"
+PROTECTIVE_EXIT_RECONCILED_MARKER = "PROFILE PROTECTIVE EXIT: RECONCILED FLAT"
 UNEXPECTED_TERMINALS = (
     "SESSION RUN RESULT: ABORTED",
     "SESSION RUN RESULT: FAILED",
@@ -39,6 +41,7 @@ class SessionEvidence:
     scheduler_audit: str = ""
     session_log: str | None = None
     completed_record: bool = False
+    protective_exit_unresolved: bool | None = None
 
 
 def _deduplicate(events: list[AlertEvent]) -> tuple[AlertEvent, ...]:
@@ -64,6 +67,15 @@ def _latest_heartbeat(text: str) -> datetime | None:
     return observed
 
 
+def _protective_exit_status(text: str) -> bool | None:
+    for line in reversed(text.splitlines()):
+        if line == PROTECTIVE_EXIT_ESCALATION_MARKER:
+            return True
+        if line == PROTECTIVE_EXIT_RECONCILED_MARKER:
+            return False
+    return None
+
+
 def evaluate_session_health(
     *,
     now: datetime,
@@ -74,7 +86,7 @@ def evaluate_session_health(
     heartbeat_timeout: timedelta,
     completion_grace: timedelta,
 ) -> tuple[AlertEvent, ...]:
-    """Classify only lifecycle evidence; never inspect balances or positions."""
+    """Classify lifecycle and escalation markers without inspecting balances or positions."""
     if now.tzinfo is None or market_open.tzinfo is None or market_close.tzinfo is None:
         raise ValueError("watchdog_datetimes_must_be_timezone_aware")
     if now.astimezone(NEW_YORK).date() != market_date:
@@ -88,6 +100,19 @@ def evaluate_session_health(
         and CLOSE_MARKER in session_log
         and COMPLETE_MARKER in session_log
     )
+
+    unresolved = evidence.protective_exit_unresolved
+    if unresolved is None and session_log:
+        unresolved = _protective_exit_status(session_log)
+    if unresolved:
+        message = (
+            "The paper session ended with an unresolved protective exit."
+            if complete else "A protective paper exit remains unresolved."
+        )
+        events.append(AlertEvent(
+            "protective_exit_unresolved_at_completion" if complete else "protective_exit_unresolved",
+            message + " Verify positions and working orders in Alpaca Paper.",
+        ))
 
     if "PLANNER FAILURE:" in audit:
         events.append(
@@ -194,14 +219,22 @@ def discover_session_evidence(
     candidates = sorted(
         (repo_root / "logs").glob(
             f"lockean_lite_DAY*_{date_compact}_*.log"
-        )
+        ),
+        key=lambda path: (path.stem.rsplit("_", 1)[-1], path.name),
     )
     session_log = _read_optional(candidates[-1]) if candidates else None
+    unresolved = _protective_exit_status(session_log or "")
+    # A restarted launcher may have no new escalation or reconciliation yet.
+    for previous_log in reversed(candidates[:-1]):
+        if unresolved is not None:
+            break
+        unresolved = _protective_exit_status(_read_optional(previous_log))
     return SessionEvidence(
         started=any(path.is_file() for path in start_paths),
         scheduler_audit=_read_optional(audit_path),
         session_log=session_log,
         completed_record=completed_path.is_file(),
+        protective_exit_unresolved=unresolved,
     )
 
 

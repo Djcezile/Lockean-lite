@@ -1,5 +1,6 @@
 """Synthetic broker and quote fixtures for the beta protective-exit boundary."""
 
+from dataclasses import replace
 from datetime import timedelta, datetime, timezone
 from decimal import Decimal
 import json
@@ -328,3 +329,89 @@ def test_eod_partial_cancellation_checks_journaled_identity(paper, mismatch):
     paper.trader.submit_order.assert_called_once()
     [pending] = pending_protective_exits(paper.journal.read(ACCOUNT))
     assert (pending["long_symbol"], pending["short_symbol"], pending["contracts"]) == (LONG, SHORT, 3)
+
+def test_stop_intent_survives_rejected_gateway_recheck_and_restart(paper, monkeypatch):
+    quote_pair(paper, long_bid="1.65")
+    with monkeypatch.context() as patch:
+        # The quote passes signal evaluation, then ages out during the gateway's final check.
+        patch.setattr(beta, "monotonic", Mock(side_effect=[0, 61]))
+        denied = beta.monitor_beta_share_exits(paper.settings, {}, protective_only=True, option_profit_state={})
+    assert denied.status == "HOLD" and denied.reason == "spread_exit_escalation_required"
+    paper.trader.submit_order.assert_not_called()
+
+    paper.quotes.get_option_latest_quote.return_value = None
+    still_out = beta.monitor_beta_share_exits(paper.settings, {}, protective_only=True, option_profit_state={})
+    assert still_out.status == "HOLD" and still_out.reason == "spread_exit_escalation_required"
+    assert audit_rows(paper)[-1]["exit_trigger"] == "RISK_STOP_EXIT"
+    # One-shot entries cannot jump ahead of the latch.
+    assert beta.run_single_beta_cycle(paper.settings).reason == "spread_close_pending"
+
+    quote_pair(paper, long_bid="2.00")
+    retried = beta.monitor_beta_share_exits(paper.settings, {}, protective_only=True, option_profit_state={})
+    assert retried.status == "RISK_STOP_EXIT" and retried.receipt_fingerprint
+    assert retried.authority_status == "AUTHORIZED"
+    observe_flat = Mock()
+    observing = replace(paper.settings, protective_flat_observer=observe_flat)
+    # OPEN and direct order confirmation may lag the submission.
+    paper.trader.get_order_by_id.side_effect = Timeout("synthetic order read outage")
+    waiting = beta.monitor_beta_share_exits(observing, {}, protective_only=True, option_profit_state={})
+    assert waiting.reason == "spread_close_pending"
+    observe_flat.assert_not_called()
+    paper.trader.submit_order.assert_called_once()
+    paper.trader.get_order_by_id.side_effect = None
+    paper.trader.get_order_by_id.return_value = spread_order("replacement")
+    paper.closed.append(paper.trader.get_order_by_id.return_value)
+    paper.trader.get_all_positions.return_value = []
+    assert beta.monitor_beta_share_exits(observing, {}, protective_only=True, option_profit_state={}) is None
+    observe_flat.assert_called_once_with()
+    assert not pending_protective_exits(paper.journal.read(ACCOUNT))
+    paper.trader.submit_order.assert_called_once()
+
+
+
+@pytest.mark.parametrize("submit_during_monitor", [False, True], ids=["after-trigger", "before-trigger"])
+def test_restored_intent_requires_matching_broker_fills_to_reconcile_external_close(paper, monkeypatch, submit_during_monitor):
+    from lockean_lite.trade_journal import pending_protective_exit_intents
+
+    quote_pair(paper, long_bid="1.65")
+    read_close_quote = beta._close_quote
+    manual = spread_order("manual-close")
+    manual.submitted_at = paper.clock.timestamp + timedelta(seconds=1)
+
+    def advance_before_latching(*args):
+        evidence = read_close_quote(*args)
+        paper.clock.timestamp += timedelta(seconds=2)
+        paper.opened.append(manual)
+        return evidence
+
+    with monkeypatch.context() as patch:
+        if submit_during_monitor:
+            patch.setattr(beta, "_close_quote", advance_before_latching)
+        patch.setattr(beta, "monotonic", Mock(side_effect=[0, 61]))
+        denied = beta.monitor_beta_share_exits(paper.settings, {}, protective_only=True, option_profit_state={})
+    expected = "spread_close_pending" if submit_during_monitor else "spread_exit_escalation_required"
+    assert denied.reason == expected
+    paper.trader.submit_order.assert_not_called()
+    paper.opened.clear()
+
+    observer = Mock()
+    observing = replace(paper.settings, protective_flat_observer=observer)
+    paper.clock.timestamp += timedelta(seconds=5)
+    manual.filled_at = paper.clock.timestamp - timedelta(seconds=1)
+    paper.trader.get_all_positions.return_value = []
+    paper.closed.append(manual)
+    manual.legs[0].filled_qty = "2"
+    held = beta.monitor_beta_share_exits(observing, {}, protective_only=True, option_profit_state={})
+    assert held.reason == "spread_close_pending"
+    observer.assert_not_called()
+
+    manual.legs[0].filled_qty = "3"
+    paper.opened.append(spread_order("working", status="new", filled=0))
+    assert beta.monitor_beta_share_exits(observing, {}, protective_only=True, option_profit_state={}).reason == "spread_close_pending"
+    observer.assert_not_called()
+    paper.opened.clear()
+    assert beta.monitor_beta_share_exits(observing, {}, protective_only=True, option_profit_state={}) is None
+    assert not pending_protective_exit_intents(paper.journal.read(ACCOUNT))
+    assert beta.monitor_beta_share_exits(paper.settings, {}, protective_only=True, option_profit_state={}) is None
+    observer.assert_called_once_with()
+    paper.trader.submit_order.assert_not_called()
