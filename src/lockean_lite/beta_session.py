@@ -54,15 +54,15 @@ from lockean_lite.risk_policy import (
 )
 from lockean_lite.session_sync import bound_account
 from lockean_lite.trade_journal import (
-    OptionTuning, TradeJournal, PostLossCooldowns, journal_id, pending_protective_exits,
+    OptionTuning, TradeJournal, PostLossCooldowns, authorized_share_close_hashes, journal_id, pending_protective_exits,
     confirmed_empty_option_close, degraded_protective_exit_event, pending_protective_exit_intents,
     protective_exit_event, protective_exit_intent_event, reconciled_protective_exit_intent_event,
-    reconcile_post_loss_cooldowns,
+    reconcile_post_loss_cooldowns, unconfirmed_submission,
 )
 from lockean_lite.option_leg import OptionLeg
 from lockean_lite.position_exit_manager import _history_structure_spread, identify_history_reconciled_debit_spreads
 from lockean_lite.openai_recommendation_model import create_openai_recommendation_model
-from lockean_lite.paper_portfolio_snapshot import read_live_paper_portfolio_snapshot
+from lockean_lite.paper_portfolio_snapshot import create_paper_portfolio_snapshot, read_live_paper_portfolio_snapshot
 from lockean_lite.portfolio_gate import PortfolioEntryDecision, evaluate_portfolio_entry
 from lockean_lite.profit_first_entry_policy import evaluate_profit_first_entry
 from lockean_lite.production_runtime import (
@@ -1474,6 +1474,136 @@ def _option_close_reconciled(trading, pending, remaining):
     return _reconciled_option_close(trading, pending, remaining) is not None
 
 
+def _settle_flat_option_close(trading, config, identity, state, *, at=None):
+    pending = state.pending_close
+    order = _reconciled_option_close(trading, pending, 0)
+    if order is None:
+        return False
+    now = at if at is not None else retry_clock(trading.get_clock).timestamp
+    _persist_option_close(config, identity, state, "settled", now, **_close_terminal_telemetry(order, pending, 0, now))
+    return True
+
+
+def _completion_share_fills_confirmed(trading, records, share_state, at, market_date):
+    start = datetime.combine(market_date, datetime.min.time(), tzinfo=NEW_YORK)
+    expected = {
+        journal_id(order_id): (symbol, qty)
+        for symbol, state in share_state.items()
+        for order_id, qty in state.protective_sells
+    }
+    decisions = [row for row in records if row["kind"] == "decision" and row.get("authority") == "AUTHORIZED"
+                 and row.get("share_close_order_hashes") and datetime.fromisoformat(row["at"]) >= start]
+    authorized = authorized_share_close_hashes(decisions) | expected.keys()
+    for row in decisions:
+        keys = row["share_close_order_hashes"]
+        if len(keys) != 1:
+            continue
+        key = keys[0]
+        saved_symbol, saved_qty = expected.get(key, (None, None))
+        symbol, raw_qty = row.get("share_symbol"), row.get("share_quantity")
+        qty = positive_decimal(raw_qty)
+        if (symbol is not None and (symbol not in PAPER_SHARE_SYMBOLS or saved_symbol not in {None, symbol})
+                or raw_qty is not None and (qty is None or saved_qty not in {None, qty})):
+            return False
+        expected[key] = (symbol or saved_symbol, qty or saved_qty)
+    if not authorized:
+        return True
+    orders = trading.get_orders(filter=GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500, after=start))
+    if not isinstance(orders, (list, tuple)) or len(orders) >= 500:
+        return False
+    seen = set()
+    by_symbol = {}
+    terminal_fields = {"filled": "filled_at", "canceled": "canceled_at", "expired": "expired_at", "rejected": "failed_at"}
+    for order in orders:
+        order_id = getattr(order, "id", None)
+        if not order_id or (key := journal_id(order_id)) not in authorized:
+            continue
+        symbol = getattr(order, "symbol", None)
+        qty = positive_decimal(getattr(order, "qty", None))
+        if (key in seen or symbol not in PAPER_SHARE_SYMBOLS or qty is None or getattr(order, "legs", None)
+                or _broker_field(order, "position_intent") not in {None, "", "sell_to_close"}):
+            return False
+        saved_symbol, saved_qty = expected.get(key, (None, None))
+        terminal, filled = _protective_sell_progress(order, saved_symbol or symbol, str(order_id), saved_qty or qty)
+        if not terminal:
+            return False
+        terminal_at = getattr(order, terminal_fields[_broker_field(order, "status")], None)
+        submitted_at = getattr(order, "submitted_at", None)
+        if (_cancel_age_ms(submitted_at, terminal_at) is None or not start <= submitted_at <= terminal_at <= at):
+            return False
+        seen.add(key)
+        by_symbol.setdefault(symbol, []).append((submitted_at, terminal_at, qty, filled))
+    if seen != authorized:
+        return False
+
+    for group in by_symbol.values():
+        previous_terminal, outstanding = start, Decimal(0)
+        for submitted_at, terminal_at, qty, filled in sorted(group):
+            # A canceled remainder is accounted for only by a later,
+            # non-overlapping close for the exact remaining shares.
+            if submitted_at < previous_terminal or (outstanding and qty != outstanding):
+                return False
+            previous_terminal, outstanding = terminal_at, qty - filled
+        if outstanding:
+            return False
+    return True
+
+
+def reconcile_protective_completion(trading, config, option_state, share_state, *, at, market_date):
+    """Verify closeout without submitting or canceling orders. None means an intentional carry."""
+    records = _protective_rows(trading, config)
+    if unconfirmed_submission(records):
+        return False
+    _restore_option_closes(records, option_state)
+
+    # Read working orders before holdings so an order that fills between reads
+    # cannot disappear from both observations.
+    orders = _open_orders(trading)
+    if not isinstance(orders, (list, tuple)) or len(orders) >= 500:
+        return False
+    positions = trading.get_all_positions()
+    if not isinstance(positions, (list, tuple)) or any(not getattr(position, "symbol", None) for position in positions):
+        return False
+
+    def managed(item):
+        return any(_has_symbol(item, symbol) for symbol in PAPER_SHARE_SYMBOLS)
+
+    exposed = any(managed(position) and Decimal(str(position.qty)) != 0 for position in positions)
+    for order in orders:
+        legs = getattr(order, "legs", None) or ()
+        if (not getattr(order, "symbol", None) and not legs) or any(not getattr(leg, "symbol", None) for leg in legs):
+            return False
+        if any(managed(item) for item in (order, *legs)):
+            return False
+    if not _completion_share_fills_confirmed(trading, records, share_state, at, market_date):
+        return False
+    if exposed:
+        if config.auto_flatten_eod or _active_option_exit(option_state):
+            return False
+        # An opted-out carry is intentional only if the held option legs
+        # still match broker-reconciled spreads in both direction and size.
+        snapshot = create_paper_portfolio_snapshot(account=trading.get_account(), positions=positions)
+        symbols = _spy_option_symbols(snapshot)
+        held = {position.symbol: position.qty for position in snapshot.positions if position.symbol in symbols}
+        matched = dict.fromkeys(symbols, 0)
+        for spread in managed_spy_spreads(trading, snapshot):
+            matched[spread.long_symbol] += spread.contracts
+            matched[spread.short_symbol] -= spread.contracts
+        return None if matched == held else False
+
+    for identity, state in tuple(option_state.items()):
+        if state.exit_intent:
+            if not _reconcile_external_option_close(trading, config, state.exit_intent):
+                return False
+        elif state.pending_close:
+            if not _settle_flat_option_close(trading, config, identity, state, at=at):
+                return False
+        elif _active_option_exit({identity: state}):
+            return False
+        del option_state[identity]
+    return True
+
+
 def _has_unreconciled_option_close(trading, profit_state):
     """Fence one-shot entries without starting or modifying a protective exit."""
     if any(getattr(state, "exit_intent", None) for state in profit_state.values()):
@@ -1530,17 +1660,13 @@ def _monitor_options(trading, config, resources, action=None, *, profit_state=No
                     message="The saved protective exit still needs broker reconciliation.",
                 )
                 continue
-            order = _reconciled_option_close(trading, pending, 0) if pending else None
-            if pending is not None and order is None:
+            if pending is not None and not _settle_flat_option_close(trading, config, key, state):
                 issue = _degraded_option_hold(
                     config, "spread_close_pending", action or state.protective_action,
                     message="Waiting for the broker to reconcile the previous option close.",
                     requested_qty=pending.contracts,
                 )
             else:
-                if order is not None:
-                    now = retry_clock(trading.get_clock).timestamp
-                    _persist_option_close(config, key, state, "settled", now, **_close_terminal_telemetry(order, pending, 0, now))
                 del profit_state[key]
     if not symbols:
         if issue is None and config.protective_flat_observer is not None:
@@ -2161,8 +2287,7 @@ def _share_profit_levels(config: BetaSessionConfig) -> tuple[Decimal, Decimal]:
     return take / 100, trail / 100
 
 
-def _read_protective_sell(trading, symbol, order_id, authorized_qty):
-    sell = trading.get_order_by_id(order_id)
+def _protective_sell_progress(sell, symbol, order_id, authorized_qty):
     status = _broker_field(sell, "status")
     terminal = status in {"filled", "canceled", "expired", "rejected"}
     working = status in {"new", "accepted", "pending_new", "partially_filled", "pending_cancel"}
@@ -2175,6 +2300,10 @@ def _read_protective_sell(trading, symbol, order_id, authorized_qty):
     ):
         raise ValueError("share_fill_order_mismatch")
     return terminal, filled
+
+
+def _read_protective_sell(trading, symbol, order_id, authorized_qty):
+    return _protective_sell_progress(trading.get_order_by_id(order_id), symbol, order_id, authorized_qty)
 
 
 def _protective_sell_retry_hold(trading, symbol, sells, visible_qty):

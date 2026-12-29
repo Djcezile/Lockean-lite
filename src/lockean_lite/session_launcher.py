@@ -16,10 +16,12 @@ from zoneinfo import ZoneInfo
 from lockean_lite import autonomous_session
 from lockean_lite.alpaca_client_factory import create_paper_trading_client
 from lockean_lite.alpaca_credentials import load_alpaca_credentials_from_environment
-from lockean_lite.automation.session_watchdog import PROTECTIVE_EXIT_RECONCILED_MARKER
+from lockean_lite.automation.session_watchdog import (
+    PROTECTIVE_EXIT_COMPLETION_FLAT, PROTECTIVE_EXIT_COMPLETION_UNRESOLVED, PROTECTIVE_EXIT_RECONCILED_MARKER,
+)
 from lockean_lite.beta_session import (
     PROTECTIVE_ACTIONS, PROTECTIVE_POLL_SECONDS, BetaSessionConfig, configure_beta_alpaca_timeouts,
-    has_working_protective_exit, monitor_beta_share_exits, run_single_beta_cycle,
+    has_working_protective_exit, monitor_beta_share_exits, reconcile_protective_completion, run_single_beta_cycle,
 )
 from lockean_lite.risk_policy import fresh_equity, read_equity_sample, resolve_config_budgets
 from lockean_lite.session_sync import PROFILE_SCHEMA_VERSION, ProfileValidationError, SessionBusy, acquire_session, load_profile, runtime_root
@@ -396,7 +398,16 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
         sleep(PROTECTIVE_POLL_SECONDS if fast_protection else min(30, until_regular))
     records = _sync_profile_journal(journal, client, account)
     if records is None:
+        print(PROTECTIVE_EXIT_COMPLETION_UNRESOLVED)
         return 1
+    try:
+        flat = reconcile_protective_completion(
+            client, config, option_state, share_state, at=now, market_date=session_date,
+        )
+    except Exception:
+        flat = False
+    if flat is not None:
+        print(PROTECTIVE_EXIT_COMPLETION_FLAT if flat else PROTECTIVE_EXIT_COMPLETION_UNRESOLVED)
     trades = [row for row in completed_trades(records) if row.get("session_id") == session_id]
     pnl = sum((Decimal(row["net_pnl"]) for row in trades if row.get("net_pnl") is not None), Decimal(0))
     journal.append(account, [{

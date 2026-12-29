@@ -415,3 +415,184 @@ def test_restored_intent_requires_matching_broker_fills_to_reconcile_external_cl
     assert beta.monitor_beta_share_exits(paper.settings, {}, protective_only=True, option_profit_state={}) is None
     observer.assert_called_once_with()
     paper.trader.submit_order.assert_not_called()
+
+
+
+@pytest.mark.parametrize("evidence", [
+    "accepted_unfilled", "partial", "competing_order", "orphan",
+    "positions_unavailable", "order_unavailable", "journal_unavailable", "verified_flat",
+    "accepted_share", "verified_flat_share", "intentional_carry", "orphan_opted_out",
+    "verified_share_retry", "share_retry_quantity_mismatch", "share_retry_overlap", "local_share_protection",
+    "wrong_share_symbol", "wrong_share_quantity",
+])
+def test_profile_completion_reconciles_protective_obligations_after_restart(
+    paper, monkeypatch, tmp_path, evidence,
+):
+    from io import StringIO
+
+    from lockean_lite import session_launcher
+    from lockean_lite.automation.notification import build_notification_payload
+    from lockean_lite.automation.session_watchdog import (
+        AlertLedger, discover_session_evidence, dispatch_new_alerts, evaluate_session_health,
+    )
+    from lockean_lite.backtest_runner import resolve_strategy
+    from lockean_lite.decision_report import BetaCycleReport
+    from lockean_lite.session_sync import StrategyProfile
+    from lockean_lite.trade_journal import pending_protective_exit_intents, protective_exit_intent_event
+
+    before_close = CLOSE - timedelta(minutes=1)
+    initial_clock = SimpleNamespace(is_open=True, timestamp=before_close, next_close=CLOSE)
+    closed_clock = SimpleNamespace(is_open=False, timestamp=CLOSE, next_close=CLOSE)
+    market_date = CLOSE.date()
+    paper.trader.get_all_positions.return_value = []
+    prior = spread_order("accepted-paper-option-id")
+    known_order = evidence in {"accepted_unfilled", "partial", "order_unavailable", "verified_flat"}
+    if known_order:
+        state = beta.OptionProfitState(
+            Decimal(0), False, False, "EOD_FLATTENED",
+            beta.PendingOptionClose(prior.id, LONG, SHORT, 3),
+        )
+        identity = frozenset({LONG, SHORT}), frozenset({"original-entry"}), Decimal(1)
+        paper.journal.append(ACCOUNT, [protective_exit_event(identity, state, "submitted", before_close)])
+        paper.trader.get_order_by_id.return_value = prior
+
+    if evidence == "accepted_unfilled":
+        prior.status = "new"
+        prior.filled_qty = "0"
+        paper.opened.append(prior)
+        paper.trader.get_all_positions.return_value = [position(LONG, 3), position(SHORT, -3)]
+    elif evidence == "partial":
+        # Broker OPEN and holdings can lag. The known order alone disproves flatness.
+        prior.status = "partially_filled"
+        prior.filled_qty = "1"
+        for leg in prior.legs:
+            leg.filled_qty = "1"
+    elif evidence == "competing_order":
+        spread = SimpleNamespace(long_symbol=LONG, short_symbol=SHORT, contracts=3,
+                                 entry_debit_per_contract=Decimal(1))
+        paper.journal.append(ACCOUNT, [protective_exit_intent_event(
+            "restart-intent", spread, frozenset({"original-entry"}), "RISK_STOP_EXIT",
+            before_close - timedelta(seconds=1), before_close - timedelta(seconds=2),
+        )])
+        paper.opened.append(spread_order("competing-order", filled=0, status="new"))
+    elif evidence in {"orphan", "orphan_opted_out"}:
+        paper.trader.get_all_positions.return_value = [position(ORPHAN, -1)]
+    elif evidence == "positions_unavailable":
+        paper.trader.get_all_positions.side_effect = Timeout(SECRET)
+    elif evidence == "order_unavailable":
+        paper.trader.get_order_by_id.side_effect = Timeout(SECRET)
+    elif evidence == "verified_flat":
+        paper.closed.append(prior)
+    elif evidence in {"accepted_share", "verified_flat_share", "wrong_share_symbol", "wrong_share_quantity"}:
+        order_id = "accepted-paper-share-id"
+        paper.journal.append(ACCOUNT, [{
+            "kind": "decision", "event_id": "paper-share-close", "at": before_close.isoformat(),
+            "order": journal_id(order_id), "share_close_order_hashes": [journal_id(order_id)],
+            "authority": "AUTHORIZED", "status": "EOD_FLATTENED", "share_symbol": "SH", "share_quantity": "3",
+        }])
+        if evidence != "accepted_share":
+            broker_symbol = "SPY" if evidence == "wrong_share_symbol" else "SH"
+            broker_qty = "2" if evidence == "wrong_share_quantity" else "3"
+            paper.closed.append(SimpleNamespace(
+                id=order_id, symbol=broker_symbol, side="sell", position_intent="sell_to_close",
+                status="filled", qty=broker_qty, filled_qty=broker_qty,
+                submitted_at=before_close, filled_at=CLOSE-timedelta(seconds=5),
+            ))
+    elif evidence in {"verified_share_retry", "share_retry_quantity_mismatch", "share_retry_overlap"}:
+        first_at = before_close - timedelta(minutes=1)
+        retry_at = before_close
+        qty = "1" if evidence == "share_retry_quantity_mismatch" else "2"
+        cancel_at = retry_at + timedelta(seconds=1) if evidence == "share_retry_overlap" else retry_at - timedelta(seconds=1)
+        for order in (
+            SimpleNamespace(id="first-sell", status="canceled", qty="3", filled_qty="1",
+                            submitted_at=first_at, canceled_at=cancel_at),
+            SimpleNamespace(id="retry-sell", status="filled", qty=qty, filled_qty=qty,
+                            submitted_at=retry_at, filled_at=retry_at+timedelta(seconds=1)),
+        ):
+            order.symbol, order.side, order.position_intent = "SH", "sell", "sell_to_close"
+            paper.closed.append(order)
+            paper.journal.append(ACCOUNT, [{
+                "kind": "decision", "event_id": journal_id(order.id), "at": order.submitted_at.isoformat(),
+                "order": journal_id(order.id), "share_close_order_hashes": [journal_id(order.id)],
+                "authority": "AUTHORIZED", "status": "RISK_STOP_EXIT",
+            }])
+    elif evidence == "intentional_carry":
+        paper.trader.get_all_positions.return_value = [position(LONG, 3), position(SHORT, -3)]
+    elif evidence == "local_share_protection":
+        paper.trader.get_all_positions.return_value = [position("SH", 3)]
+
+    carry_modes = {"intentional_carry", "orphan_opted_out", "local_share_protection"}
+    settings = replace(paper.settings, auto_flatten_eod=evidence not in carry_modes)
+    profile = StrategyProfile.from_config(resolve_strategy("auto_regime"), settings)
+    creds = SimpleNamespace(api_key="fixture-key", secret_key=SECRET)
+    automation = tmp_path / "automation"
+    (automation / "state").mkdir(parents=True)
+    for marker in ("started", "completed"):
+        (automation / "state" / f"{marker}_{market_date.isoformat()}.json").write_text("{}")
+    logger = Mock(return_value=BetaCycleReport("HOLD", "synthetic_last_cycle", "Synthetic cycle"))
+    monkeypatch.setattr(session_launcher, "sleep", Mock())
+    delivered = []
+    summaries = []
+
+    for start in (before_close - timedelta(minutes=1), before_close):
+        # A new launcher state and new watchdog instance use the existing journal and alert ledger.
+        paper.trader.get_clock.side_effect = None
+        paper.trader.get_clock.return_value = initial_clock
+        original_read = paper.journal.read
+
+        def complete_cycle(*_args, **kwargs):
+            paper.trader.get_clock.return_value = closed_clock
+            if evidence == "local_share_protection":
+                kwargs["profit_state"]["SH"] = SimpleNamespace(protective_sells=(("missing-sell", Decimal(3)),))
+            if evidence == "journal_unavailable":
+                monkeypatch.setattr(paper.journal, "read", Mock(side_effect=OSError(SECRET)))
+            return logger()
+
+        monkeypatch.setattr(session_launcher, "run_single_beta_cycle", complete_cycle)
+        monkeypatch.setattr(session_launcher, "monitor_beta_share_exits", complete_cycle)
+        code, path = session_launcher.run_logged_session(
+            repo_root=tmp_path, day_number=1, completed_through=market_date-timedelta(days=1),
+            expiration=market_date, now=start, console=StringIO(),
+            session_main=lambda _: session_launcher.run_adaptive_session(
+                paper.trader, creds, profile, paper.journal, ACCOUNT, market_date, None,
+            ),
+        )
+        summaries.append(path.read_text(encoding="utf-8"))
+        if evidence == "journal_unavailable":
+            monkeypatch.setattr(paper.journal, "read", original_read)
+        assert code == (1 if evidence == "journal_unavailable" else 0)
+        events = evaluate_session_health(
+            now=CLOSE + timedelta(minutes=1), market_date=market_date,
+            market_open=CLOSE-timedelta(hours=6, minutes=30), market_close=CLOSE,
+            evidence=discover_session_evidence(repo_root=tmp_path, automation_root=automation, market_date=market_date),
+            heartbeat_timeout=timedelta(minutes=3), completion_grace=timedelta(minutes=15),
+        )
+        dispatch_new_alerts(
+            events, market_date=market_date, ledger=AlertLedger(tmp_path / "delivery.json"),
+            sender=lambda event, day: delivered.append(
+                (event.code, build_notification_payload(event, market_date=day.isoformat()))
+            ),
+        )
+
+    flat = evidence in {"verified_flat", "verified_flat_share", "verified_share_retry"}
+    expected_codes = []
+    if not flat and evidence != "intentional_carry":
+        expected_codes.append("protective_exit_unresolved_at_completion")
+    if evidence == "journal_unavailable":
+        expected_codes.append("unexpected_terminal")
+    for log in summaries:
+        if evidence == "intentional_carry":
+            assert "PROFILE PROTECTIVE EXIT AT COMPLETION:" not in log
+        else:
+            state = "RECONCILED FLAT" if flat else "UNRESOLVED"
+            assert f"PROFILE PROTECTIVE EXIT AT COMPLETION: {state}" in log
+        assert SECRET not in log and "accepted-paper-option-id" not in log and "accepted-paper-share-id" not in log
+    assert [code for code, _ in delivered] == expected_codes
+    assert SECRET not in repr(delivered) and "accepted-paper-" not in repr(delivered)
+    records = paper.journal.read(ACCOUNT)
+    if known_order:
+        assert bool(pending_protective_exits(records)) is not flat
+    if evidence == "competing_order":
+        assert pending_protective_exit_intents(records)
+    paper.trader.submit_order.assert_not_called()
+    paper.trader.cancel_order_by_id.assert_not_called()

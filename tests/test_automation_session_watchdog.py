@@ -346,3 +346,82 @@ def test_watchdog_delivers_distinct_completion_warning_after_intraday_delivery(t
         "protective_exit_unresolved", "protective_exit_unresolved_at_completion",
     ]
     assert "ended" in delivered[1].message
+
+
+
+@pytest.mark.parametrize("terminal", ["COMPLETE | exit_code=0", "FAILED | exit_code=1"])
+def test_completion_exposure_marker_is_independent_of_lifecycle(tmp_path, terminal):
+    from lockean_lite.automation.notification import build_notification_payload
+
+    now = MARKET_CLOSE + timedelta(minutes=1)
+    session_log = (
+        "MARKET CLOSED: autonomous session complete\n"
+        "PROFILE PROTECTIVE EXIT AT COMPLETION: UNRESOLVED\n"
+        "exception payload: synthetic-token-not-for-notification\n"
+        f"SESSION RUN RESULT: {terminal}\n"
+    )
+    delivered = []
+    for _ in range(2):
+        dispatch_new_alerts(
+            _evaluate(now=now, evidence=SessionEvidence(
+                started=True, session_log=session_log, completed_record=True,
+            )),
+            market_date=MARKET_DATE, ledger=AlertLedger(tmp_path / "alert-ledger.json"),
+            sender=lambda alert, day: delivered.append(
+                (alert.code, build_notification_payload(alert, market_date=day.isoformat()))
+            ),
+        )
+    expected = ["protective_exit_unresolved_at_completion"]
+    if terminal.startswith("FAILED"):
+        expected.append("unexpected_terminal")
+    assert [code for code, _ in delivered] == expected
+    assert "Alpaca Paper" in repr(delivered)
+    assert "synthetic-token-not-for-notification" not in repr(delivered)
+
+
+def test_completion_flat_marker_overrides_older_unresolved_evidence():
+    log = (
+        "PROFILE CYCLE: HOLD | spread_exit_escalation_required\n"
+        "MARKET CLOSED: autonomous session complete\n"
+        "PROFILE PROTECTIVE EXIT AT COMPLETION: RECONCILED FLAT\n"
+        "SESSION RUN RESULT: COMPLETE | exit_code=0\n"
+    )
+    assert _evaluate(
+        now=MARKET_CLOSE + timedelta(minutes=16),
+        evidence=SessionEvidence(started=True, session_log=log, completed_record=True),
+    ) == ()
+
+
+
+def test_watchdog_deduplicates_completion_after_a_new_launcher_log(tmp_path):
+    from lockean_lite.automation.session_watchdog import discover_session_evidence
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / f"started_{MARKET_DATE.isoformat()}.json").write_text("{}")
+    (logs / "lockean_lite_DAY1_20261012_093000.log").write_text(
+        "MARKET CLOSED: autonomous session complete\n"
+        "PROFILE PROTECTIVE EXIT AT COMPLETION: UNRESOLVED\n"
+        "SESSION RUN RESULT: COMPLETE | exit_code=0\n"
+    )
+    now = MARKET_CLOSE + timedelta(minutes=1)
+    delivered = []
+
+    def poll():
+        dispatch_new_alerts(
+            _evaluate(now=now, evidence=discover_session_evidence(
+                repo_root=tmp_path, automation_root=tmp_path, market_date=MARKET_DATE,
+            )),
+            market_date=MARKET_DATE, ledger=AlertLedger(tmp_path / "delivery.json"),
+            sender=lambda event, _: delivered.append(event.code),
+        )
+
+    poll()
+    (logs / "lockean_lite_DAY1_20261012_160030.log").write_text(
+        f"SESSION HEARTBEAT: iteration=1 | observed_at={now.isoformat()}\n"
+        "PROFILE CYCLE: HOLD | spread_close_pending\n"
+    )
+    poll()
+    assert delivered == ["protective_exit_unresolved_at_completion"]

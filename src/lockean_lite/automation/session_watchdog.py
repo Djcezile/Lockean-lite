@@ -27,6 +27,10 @@ COMPLETE_MARKER = "SESSION RUN RESULT: COMPLETE | exit_code=0"
 CLOSE_MARKER = "MARKET CLOSED: autonomous session complete"
 PROTECTIVE_EXIT_ESCALATION_MARKER = "PROFILE CYCLE: HOLD | spread_exit_escalation_required"
 PROTECTIVE_EXIT_RECONCILED_MARKER = "PROFILE PROTECTIVE EXIT: RECONCILED FLAT"
+PROTECTIVE_EXIT_COMPLETION_UNRESOLVED = "PROFILE PROTECTIVE EXIT AT COMPLETION: UNRESOLVED"
+PROTECTIVE_EXIT_COMPLETION_FLAT = "PROFILE PROTECTIVE EXIT AT COMPLETION: RECONCILED FLAT"
+UNRESOLVED_EXIT_MARKERS = {PROTECTIVE_EXIT_ESCALATION_MARKER, PROTECTIVE_EXIT_COMPLETION_UNRESOLVED}
+FLAT_EXIT_MARKERS = {PROTECTIVE_EXIT_RECONCILED_MARKER, PROTECTIVE_EXIT_COMPLETION_FLAT}
 UNEXPECTED_TERMINALS = (
     "SESSION RUN RESULT: ABORTED",
     "SESSION RUN RESULT: FAILED",
@@ -41,7 +45,7 @@ class SessionEvidence:
     scheduler_audit: str = ""
     session_log: str | None = None
     completed_record: bool = False
-    protective_exit_unresolved: bool | None = None
+    protective_exit_marker: str | None = None
 
 
 def _deduplicate(events: list[AlertEvent]) -> tuple[AlertEvent, ...]:
@@ -67,13 +71,9 @@ def _latest_heartbeat(text: str) -> datetime | None:
     return observed
 
 
-def _protective_exit_status(text: str) -> bool | None:
-    for line in reversed(text.splitlines()):
-        if line == PROTECTIVE_EXIT_ESCALATION_MARKER:
-            return True
-        if line == PROTECTIVE_EXIT_RECONCILED_MARKER:
-            return False
-    return None
+def _latest_protective_exit_marker(text: str) -> str | None:
+    markers = UNRESOLVED_EXIT_MARKERS | FLAT_EXIT_MARKERS
+    return next((line for line in reversed(text.splitlines()) if line in markers), None)
 
 
 def evaluate_session_health(
@@ -101,16 +101,15 @@ def evaluate_session_health(
         and COMPLETE_MARKER in session_log
     )
 
-    unresolved = evidence.protective_exit_unresolved
-    if unresolved is None and session_log:
-        unresolved = _protective_exit_status(session_log)
-    if unresolved:
+    protective_marker = evidence.protective_exit_marker or _latest_protective_exit_marker(session_log or "")
+    if protective_marker in UNRESOLVED_EXIT_MARKERS:
+        at_completion = complete or protective_marker == PROTECTIVE_EXIT_COMPLETION_UNRESOLVED
         message = (
             "The paper session ended with an unresolved protective exit."
-            if complete else "A protective paper exit remains unresolved."
+            if at_completion else "A protective paper exit remains unresolved."
         )
         events.append(AlertEvent(
-            "protective_exit_unresolved_at_completion" if complete else "protective_exit_unresolved",
+            "protective_exit_unresolved_at_completion" if at_completion else "protective_exit_unresolved",
             message + " Verify positions and working orders in Alpaca Paper.",
         ))
 
@@ -223,18 +222,19 @@ def discover_session_evidence(
         key=lambda path: (path.stem.rsplit("_", 1)[-1], path.name),
     )
     session_log = _read_optional(candidates[-1]) if candidates else None
-    unresolved = _protective_exit_status(session_log or "")
-    # A restarted launcher may have no new escalation or reconciliation yet.
+    protective_marker = _latest_protective_exit_marker(session_log or "")
+    # Keep the prior marker and its alert category while a restarted launcher
+    # has no new protective evidence of its own.
     for previous_log in reversed(candidates[:-1]):
-        if unresolved is not None:
+        if protective_marker is not None:
             break
-        unresolved = _protective_exit_status(_read_optional(previous_log))
+        protective_marker = _latest_protective_exit_marker(_read_optional(previous_log))
     return SessionEvidence(
         started=any(path.is_file() for path in start_paths),
         scheduler_audit=_read_optional(audit_path),
         session_log=session_log,
         completed_record=completed_path.is_file(),
-        protective_exit_unresolved=unresolved,
+        protective_exit_marker=protective_marker,
     )
 
 
