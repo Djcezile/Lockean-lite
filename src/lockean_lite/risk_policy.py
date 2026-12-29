@@ -16,6 +16,90 @@ RISK_MODES = {"fixed_dollars", "equity_pct"}
 EXECUTION_MODES = {"auto", "pdt_swing", "active_scalp"}
 
 
+@dataclass(frozen=True, kw_only=True)
+class DynamicSpreadRisk:
+    trusted_net_debit: Decimal
+    stop_loss_pct: Decimal
+    daily_loss_limit_usd: Decimal
+    base_trade_risk_usd: Decimal = Decimal("150")
+    min_gap_risk_fraction: Decimal = Decimal(".50")
+    max_contracts_cap: int = 5
+    hard_proposal_max_loss_usd: Decimal = Decimal("150")
+    confirmed_session_stops: int = 0
+    daily_realized_pnl_usd: Decimal = Decimal(0)
+    elevated_volatility: bool = False
+
+    def evaluate(self):
+        debit, stop, gap, base, hard, realized, daily = (
+            Decimal(str(value)) for value in (
+                self.trusted_net_debit, self.stop_loss_pct, self.min_gap_risk_fraction,
+                self.base_trade_risk_usd, self.hard_proposal_max_loss_usd,
+                self.daily_realized_pnl_usd, self.daily_loss_limit_usd,
+            )
+        )
+        if (
+            not all(value.is_finite() for value in (debit, stop, gap, base, hard, realized, daily))
+            or min(debit, base, hard, daily) <= 0 or not (0 < stop <= 1 and 0 < gap <= 1)
+            or type(self.confirmed_session_stops) is not int or self.confirmed_session_stops < 0
+            or type(self.max_contracts_cap) is not int or self.max_contracts_cap < 1
+            or type(self.elevated_volatility) is not bool
+        ):
+            raise ValueError("invalid_dynamic_risk_evidence")
+        headroom = max(Decimal(0), daily + realized)
+        throttles = []
+        if self.elevated_volatility:
+            base *= Decimal(".50")
+            throttles.append("volatility_throttle")
+        if self.confirmed_session_stops == 1:
+            base *= Decimal(".50")
+            throttles.append("post_stop_throttle")
+        budget = min(base, headroom)
+        if self.confirmed_session_stops >= 2:
+            budget = Decimal(0)
+            throttles.append("stop_count_halt")
+        if not headroom:
+            throttles.append("daily_loss_halt")
+        maximum_loss = debit * 100
+        risk = maximum_loss * max(stop, gap)
+        quantity = min(int(budget // risk), int(hard // maximum_loss), self.max_contracts_cap)
+        return DynamicContractSizing(quantity, budget, risk, tuple(throttles))
+
+
+@dataclass(frozen=True)
+class DynamicContractSizing:
+    quantity: int
+    effective_risk_budget: Decimal
+    per_contract_risk: Decimal
+    active_throttles: tuple[str, ...]
+
+    def budget_fields(self, confirmed_stops):
+        return {
+            "effective_risk_budget": str(self.effective_risk_budget),
+            "per_contract_risk": str(self.per_contract_risk),
+            "active_throttles": list(self.active_throttles),
+            "confirmed_session_stops": confirmed_stops,
+        }
+
+
+def compute_dynamic_contract_quantity(
+    *, trusted_net_debit, stop_loss_pct, daily_loss_limit_usd,
+    base_trade_risk_usd=Decimal("150"), min_gap_risk_fraction=Decimal(".50"),
+    max_contracts_cap=5, hard_proposal_max_loss_usd=Decimal("150"),
+    confirmed_session_stops=0, daily_realized_pnl_usd=Decimal(0), elevated_volatility=False,
+) -> int:
+    try:
+        return DynamicSpreadRisk(
+            trusted_net_debit=trusted_net_debit, stop_loss_pct=stop_loss_pct,
+            daily_loss_limit_usd=daily_loss_limit_usd, base_trade_risk_usd=base_trade_risk_usd,
+            min_gap_risk_fraction=min_gap_risk_fraction, max_contracts_cap=max_contracts_cap,
+            hard_proposal_max_loss_usd=hard_proposal_max_loss_usd,
+            confirmed_session_stops=confirmed_session_stops, daily_realized_pnl_usd=daily_realized_pnl_usd,
+            elevated_volatility=elevated_volatility,
+        ).evaluate().quantity
+    except (ArithmeticError, ValueError):
+        return 0
+
+
 def post_loss_cooldown_minutes(value):
     """Validate the optional experimental post-loss timer independently of profile v2."""
     if not isinstance(value, (int, str)) or isinstance(value, bool):

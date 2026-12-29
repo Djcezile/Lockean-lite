@@ -1,3 +1,4 @@
+import json
 import os
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
@@ -58,6 +59,7 @@ from lockean_lite.paper_portfolio_snapshot import (
 )
 from lockean_lite.portfolio_gate import (
     PortfolioEntryDecision,
+    _committed_spread_units,
     evaluate_session_stop_loss_capacity,
 )
 from lockean_lite.profit_first_entry_policy import (
@@ -106,6 +108,15 @@ class SessionCycleClients:
     beta_pdt_swing: bool = False
     observe_spy_price: Callable | None = None
     option_quote_clock: Callable[[], datetime] | None = None
+    vertical_risk_provider: Callable | None = None
+    observe_vix: Callable | None = None
+
+
+@dataclass(frozen=True)
+class ProfitFirstSpreadRisk:
+    stop_loss_pct: Decimal
+    daily_loss_limit_usd: Decimal
+    maximum_open_spreads: int
 
 
 def _get_default_vix_source():
@@ -142,6 +153,7 @@ def run_live_production_autonomous_cycle(
     loss_loop_state_provider=None,
     session_clients: SessionCycleClients | None = None,
     require_profit_first_trend: bool = True,
+    profit_first_risk: ProfitFirstSpreadRisk | None = None,
 ):
     if not authorization_signing_key:
         raise ValueError(
@@ -226,6 +238,7 @@ def run_live_production_autonomous_cycle(
         loss_loop_state=loss_loop_state,
         loss_loop_state_provider=loss_loop_state_provider,
         **({"session_clients": session_clients} if session_clients is not None else {}),
+        **({"profit_first_risk": profit_first_risk} if profit_first_risk is not None else {}),
         **({"require_profit_first_trend": False} if not require_profit_first_trend else {}),
     )
 
@@ -264,6 +277,7 @@ def run_production_autonomous_cycle(
     loss_loop_state_provider=None,
     session_clients: SessionCycleClients | None = None,
     require_profit_first_trend: bool = True,
+    profit_first_risk: ProfitFirstSpreadRisk | None = None,
 ):
     if not authorization_signing_key:
         raise ValueError(
@@ -288,6 +302,13 @@ def run_production_autonomous_cycle(
             os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"],
         )
         model = create_openai_recommendation_model()
+        if profit_first_risk is not None:
+            original_model = model
+            target_cap = min(5, profit_first_risk.maximum_open_spreads, maximum_same_structure_units)
+
+            def model(prompt):
+                return original_model(prompt + f"\nSuggest an integer target of 1 to {target_cap} contracts. "
+                                      "The independent risk checks determine the allowed quantity.")
         account_snapshot_provider = read_paper_account_snapshot_from_environment
     else:
         trading_client = session_clients.trading
@@ -322,6 +343,8 @@ def run_production_autonomous_cycle(
     latest_spy_close = (
         spy_evidence.bars[-1].close
     )
+    if session_clients is not None and session_clients.observe_vix is not None:
+        session_clients.observe_vix(vix_evidence.bars[-1].close if vix_evidence.bars else None)
 
     if session_clients is not None and session_clients.observe_spy_price is not None:
         latest_spy_close = session_clients.observe_spy_price(latest_spy_close, intraday_context or {})
@@ -348,7 +371,10 @@ def run_production_autonomous_cycle(
             intraday_context=intraday_context,
         )
 
+    quotes_for_sizing = ()
+
     def candidate_quotes_provider():
+        nonlocal quotes_for_sizing
         if session_clients and session_clients.beta_cap is not None:
             # Validate shared SPY/VIX evidence before dispatch, including ETF-only signals.
             from lockean_lite.trade_proposal import TradeProposal
@@ -373,7 +399,11 @@ def run_production_autonomous_cycle(
             quotes = ()
         if session_clients and session_clients.observe_quotes:
             session_clients.observe_quotes(quotes)
+        quotes_for_sizing = quotes
         return quotes
+
+    def current_loss_loop():
+        return loss_loop_state_provider() if loss_loop_state_provider is not None else loss_loop_state
 
     def proposal_policy_checker(proposal, candidate_quotes):
         if (
@@ -408,11 +438,7 @@ def run_production_autonomous_cycle(
         )
         if not portfolio_decision.allowed:
             return portfolio_decision
-        refreshed_loss_loop_state = (
-            loss_loop_state_provider()
-            if loss_loop_state_provider is not None
-            else loss_loop_state
-        )
+        refreshed_loss_loop_state = current_loss_loop()
         if refreshed_loss_loop_state is None:
             return portfolio_decision
         capacity_decision = evaluate_session_stop_loss_capacity(
@@ -423,15 +449,104 @@ def run_production_autonomous_cycle(
         )
         if not capacity_decision.allowed:
             return capacity_decision
+        if (profit_first_risk is not None
+                and _committed_spread_units(portfolio_snapshot) + proposal.contracts
+                > refreshed_loss_loop_state.remaining_stop_loss_capacity):
+            return PortfolioEntryDecision(False, "session_stop_loss_capacity_reached")
         return evaluate_session_loss_loop_proposal(
             proposal=proposal,
             state=refreshed_loss_loop_state,
         )
 
+    sized = None
+    sizing_audit = {}
+
+    def legacy_vertical_risk(proposal):
+        # Import locally because the beta session composes this runtime.
+        from lockean_lite.beta_session import _fresh_option, _market_entry_check, read_dynamic_spread_risk
+        from lockean_lite.proposal_pricing import derive_bull_call_spread_limit_debit
+        from lockean_lite.risk_policy import positive_decimal
+
+        market, now = _market_entry_check(trading_client)
+        if not market.allowed or now is None:
+            raise ValueError(market.reason)
+        buy, sell = (next(leg for leg in proposal.legs if leg.side == side) for side in ("buy", "sell"))
+        pair = []
+        for leg in (buy, sell):
+            matches = [q for q in quotes_for_sizing if (q.underlying_symbol, q.option_type, q.expiration, q.strike)
+                       == (proposal.symbol, leg.option_type, leg.expiration, leg.strike)]
+            if len(matches) != 1 or not _fresh_option(matches[0].quote_timestamp, now):
+                raise ValueError("option_quote_stale")
+            pair.append(matches[0])
+        debit = derive_bull_call_spread_limit_debit(
+            symbol=proposal.symbol, buy_leg=buy, sell_leg=sell, buy_quote=pair[0], sell_quote=pair[1],
+        )
+        vix = positive_decimal(vix_evidence.bars[-1].close) if vix_evidence.bars else None
+        risk = read_dynamic_spread_risk(
+            trading_client, now, trusted_net_debit=debit, stop_loss_pct=profit_first_risk.stop_loss_pct,
+            hard_proposal_max_loss_usd=maximum_allowed_loss, daily_loss_limit_usd=profit_first_risk.daily_loss_limit_usd,
+            max_contracts_cap=target_cap, elevated_volatility=vix is None or vix >= 22,
+        )
+        sizing_audit.update(risk.evaluate().budget_fields(risk.confirmed_session_stops))
+        return risk
+
+    def legacy_size(proposal):
+        nonlocal sized
+        sizing_audit["proposed_contracts"] = proposal.contracts
+        risk = legacy_vertical_risk(proposal)
+        snapshot = read_live_paper_portfolio_snapshot(trading_client=trading_client)
+        committed = _committed_spread_units(snapshot)
+        remaining = profit_first_risk.maximum_open_spreads - committed
+        loss_loop = current_loss_loop()
+        if loss_loop is not None:
+            stop_capacity = loss_loop.remaining_stop_loss_capacity - committed
+            if stop_capacity <= 0:
+                raise ValueError("session_stop_loss_capacity_reached")
+            remaining = min(remaining, stop_capacity)
+        cash_capacity = int(snapshot.options_buying_power // (risk.trusted_net_debit * 100))
+        quantity = max(0, min(risk.evaluate().quantity, remaining, cash_capacity, proposal.contracts))
+        sizing_audit["sized_contracts"] = quantity
+        if not quantity:
+            if risk.confirmed_session_stops >= 2:
+                raise ValueError("session_stop_loss_limit_reached")
+            raise ValueError("dynamic_contract_limit_exceeded")
+        sized = replace(proposal, contracts=quantity, net_debit=risk.trusted_net_debit)
+        return sized
+
+    def legacy_recheck():
+        from lockean_lite.beta_session import _fresh_option, _market_entry_check
+
+        try:
+            risk = legacy_vertical_risk(sized)
+            if risk.trusted_net_debit != sized.net_debit or sized.contracts > risk.evaluate().quantity:
+                return PortfolioEntryDecision(False, "dynamic_contract_limit_exceeded")
+            snapshot = read_live_paper_portfolio_snapshot(trading_client=trading_client)
+            if _committed_spread_units(snapshot) + sized.contracts > profit_first_risk.maximum_open_spreads:
+                return PortfolioEntryDecision(False, "portfolio_spread_limit_reached")
+            if sized.net_debit * sized.contracts * 100 > snapshot.options_buying_power:
+                return PortfolioEntryDecision(False, "insufficient_options_buying_power")
+            decision = proposal_policy_checker(sized, quotes_for_sizing)
+            if not decision.allowed:
+                return decision
+            market, now = _market_entry_check(trading_client)
+            if market.allowed and not all(
+                _fresh_option(q.quote_timestamp, now) for q in quotes_for_sizing
+                if any((q.option_type, q.expiration, q.strike) == (leg.option_type, leg.expiration, leg.strike)
+                       for leg in sized.legs)
+            ):
+                return PortfolioEntryDecision(False, "option_quote_stale")
+            return market
+        except Exception:
+            return PortfolioEntryDecision(False, "dynamic_risk_evidence_unavailable")
+
+    if profit_first_risk is not None and (session_clients is not None or agent_activity_mode != "profit_first"):
+        raise ValueError("invalid_profit_first_risk_mode")
     beta_cap = session_clients.beta_cap if session_clients is not None else None
     authority = LockeanAuthority(
-        **({"beta_contract_cap": beta_cap, "beta_pdt_swing": session_clients.beta_pdt_swing}
+        **({"beta_contract_cap": beta_cap, "beta_pdt_swing": session_clients.beta_pdt_swing,
+            "vertical_risk_provider": session_clients.vertical_risk_provider}
            if beta_cap is not None else {}),
+        **({"vertical_risk_provider": legacy_vertical_risk} if profit_first_risk is not None else {}),
         maximum_allowed_loss=(
             maximum_allowed_loss
         ),
@@ -447,11 +562,13 @@ def run_production_autonomous_cycle(
                 authorization_signing_key
             ),
             **({"before_submit": session_clients.check_entry} if session_clients is not None else {}),
+            **({"before_submit": legacy_recheck} if profit_first_risk is not None else {}),
         )
     )
 
-    return run_autonomous_trade_cycle(
+    result = run_autonomous_trade_cycle(
         **({"beta_sizer": session_clients.beta_sizer} if beta_cap is not None else {}),
+        **({"beta_sizer": legacy_size} if profit_first_risk is not None else {}),
         spy_evidence=spy_evidence,
         vix_evidence=vix_evidence,
         intraday_context=intraday_context,
@@ -475,3 +592,9 @@ def run_production_autonomous_cycle(
             else None
         ),
     )
+    if sizing_audit:
+        sizing_audit["authorized_contracts"] = sized.contracts if sized is not None and result.authority_status == "AUTHORIZED" else 0
+        return replace(result, diagnostics=result.diagnostics + (
+            "spread_risk=" + json.dumps(sizing_audit, sort_keys=True),
+        ))
+    return result

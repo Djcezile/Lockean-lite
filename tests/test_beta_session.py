@@ -53,7 +53,7 @@ def beta(monkeypatch):
     monkeypatch.setattr(beta_session, "bear_put_trend_block", Mock(return_value=None))
     monkeypatch.setattr(beta_session, "fetch_spy_market_news", Mock(return_value=beta_session.MarketNews()))
     client = Mock()
-    client.get_account.return_value = SimpleNamespace(id="paper-account", equity="100000", cash="100000")
+    client.get_account.return_value = SimpleNamespace(id="paper-account", equity="100000", last_equity="100000", cash="100000")
     client.get_orders.return_value = []
     client.get_all_positions.return_value = []
     client.get.return_value = []
@@ -272,7 +272,7 @@ def test_baseline_paper_cycle_runs_without_openai(beta, monkeypatch, rising):
         )
         recommendation = provider(())
         if rising:
-            assert recommendation.contracts == 1
+            assert recommendation.contracts == 5
             assert (recommendation.buy_strike, recommendation.sell_strike) == (
                 Decimal("475"), Decimal("480"),
             )
@@ -1353,7 +1353,7 @@ def test_monitor_reconciled_option_close(beta, monkeypatch, kind, long, short, b
 @pytest.mark.parametrize("bearish", [True, False])
 @pytest.mark.parametrize("small", [True, False])
 @pytest.mark.parametrize("mode", ["baseline_rule", "ai_provider", "stale", "budget_rise", "opening", "trend_block", "trend_flip", "quote_ages", "tranche_appears", "tuned", "tuned_pause",
-                                  "stop_before", "stop_during", "stop_opposite", "below_quality", "adaptive_unavailable", "adaptive_offline", "adaptive_risk_changed"])
+                                  "stop_before", "stop_during", "stop_opposite", "stop_second", "stop_throttle_race", "elevated_vix", "below_quality", "adaptive_unavailable", "adaptive_offline", "adaptive_risk_changed"])
 def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, small, mode):
     import json
 
@@ -1380,20 +1380,35 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     kind = "put" if bearish else "call"
     stopped = []
     if mode.startswith("stop_"):
-        stopped_kind = ("call" if bearish else "put") if mode == "stop_opposite" else kind
+        stopped_kind = ("call" if bearish else "put") if mode in {"stop_opposite", "stop_second", "stop_throttle_race"} else kind
         stop = SimpleNamespace(
             id="stop", order_class="mleg", status="filled", filled_qty="1", filled_at=as_of - timedelta(minutes=1),
             client_order_id=f"lockean-sl-{stopped_kind}-confirmed",
             legs=[SimpleNamespace(symbol=f"SPY240105{stopped_kind[0].upper()}00460000", side="sell"),
                   SimpleNamespace(symbol=f"SPY240105{stopped_kind[0].upper()}00462000", side="buy")],
         )
-        if mode != "stop_during":
+        if mode in {"stop_before", "stop_opposite", "stop_second"}:
             stopped.append(stop)
+        if mode == "stop_second":
+            stopped.append(SimpleNamespace(**(vars(stop) | {"id": "second-stop"})))
+        if mode == "stop_throttle_race":
+            read_risk = module.read_dynamic_spread_risk
+            sampled = 0
+
+            def risk_changes_at_submission(*args, **kwargs):
+                nonlocal sampled
+                sampled += 1
+                if sampled == 3:
+                    stopped.append(stop)
+                return read_risk(*args, **kwargs)
+
+            monkeypatch.setattr(module, "read_dynamic_spread_risk", risk_changes_at_submission)
         client.get_orders.side_effect = lambda *, filter: stopped if filter.status == "all" else []
     upper = 471 if mode == "budget_rise" else (472 if small else 475)
     strikes = [upper, 470] if bearish else [470, upper]
     if small or mode == "budget_rise":
         client.get_account.return_value.equity = "120"
+        client.get_account.return_value.last_equity = "120"
         client.get_account.return_value.cash = "20" if mode == "budget_rise" else "100"
         client.get_calendar.return_value = [
             SimpleNamespace(date=date(2024, 1, 3) - timedelta(days=offset))
@@ -1404,7 +1419,10 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
                            *(Decimal(460+count-i if bearish else 480-count+i),)*4, 1000)
                  for i in range(count))
     spy = MarketEvidence("spy", "SPY", NOW, "alpaca", bars)
-    vix = MarketEvidence("vix", "VIX", NOW, "cboe", bars)
+    vix_level = Decimal(22 if mode == "elevated_vix" else 19)
+    vix = MarketEvidence("vix", "VIX", NOW, "cboe", tuple(
+        replace(bar, open=vix_level, high=vix_level, low=vix_level, close=vix_level) for bar in bars
+    ))
     symbols = [f"SPY240105{kind[0].upper()}{k*1000:08d}" for k in strikes]
     long_prices = {"budget_rise": ("1.14", "1.154"), "below_quality": ("1.63", "1.644")}
     bid, ask = long_prices.get(mode, ("1.69", "1.704") if small else ("2.19", "2.204"))
@@ -1422,7 +1440,7 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
         quotes += far_quotes
     module.create_openai_recommendation_model.return_value.return_value = json.dumps({
         "decision": "TRADE", "symbol": "SPY", "option_type": kind, "expiration": expiry.isoformat(),
-        "buy_strike": str(far[0]), "sell_strike": str(far[1]), "contracts": 1,
+        "buy_strike": str(far[0]), "sell_strike": str(far[1]), "contracts": 3,
     })
     for target in (runtime, autonomous_cycle):
         monkeypatch.setattr(target, "build_agent_market_context", Mock(return_value={}))
@@ -1478,6 +1496,16 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
         assert client.get_option_contracts.called == (mode == "stop_during")
         client.submit_order.assert_not_called()
         return
+    if mode == "stop_second":
+        assert result.reason == "session_stop_loss_limit_reached"
+        client.submit_order.assert_not_called()
+        return
+    if mode == "stop_throttle_race" and not small:
+        assert result.reason == "dynamic_contract_limit_exceeded"
+        assert Decimal(result.proposal["risk_sizing"]["effective_risk_budget"]) == 75
+        assert "post_stop_throttle" in result.proposal["risk_sizing"]["active_throttles"]
+        client.submit_order.assert_not_called()
+        return
     if mode == "tuned_pause":
         assert result.reason == "automatic_setup_pause"
         client.submit_order.assert_not_called()
@@ -1505,10 +1533,16 @@ def test_real_beta_pipeline_sizes_signed_spread(beta, monkeypatch, bearish, smal
     discovery_args = runtime.read_spy_directional_candidate_quotes.call_args.kwargs
     assert discovery_args["minimum_strike"] == Decimal(strikes[0]) - 20
     assert discovery_args["maximum_strike"] == Decimal(strikes[0]) + 20
-    assert result.worst_case_principal == ("70.00" if small else ({"opening": "120.00", "tuned": "240.00"}.get(mode, "480.00")))
+    qty = 1 if small or mode in {"opening", "stop_opposite", "elevated_vix"} else 2
+    debit = Decimal(".70" if small else "1.20")
+    assert result.worst_case_principal == f"{qty * debit * 100:.2f}"
+    sizing = result.proposal["risk_sizing"]
+    assert sizing["proposed_contracts"] == (3 if mode == "ai_provider" else 5)
+    assert (sizing["sized_contracts"], sizing["authorized_contracts"]) == (qty, qty)
+    assert Decimal(sizing["effective_risk_budget"]) == (75 if mode in {"stop_opposite", "elevated_vix", "stop_throttle_race"} else 150)
     assert result.receipt_fingerprint
     order = client.submit_order.call_args.kwargs["order_data"]
-    assert (order.qty, order.limit_price) == ((1, .70) if small else ({"opening": 1, "tuned": 2}.get(mode, 4), 1.20))
+    assert (order.qty, order.limit_price) == (qty, float(debit))
     assert [(leg.symbol, leg.position_intent) for leg in order.legs] == [
         (symbols[0], "buy_to_open"), (symbols[1], "sell_to_open"),
     ]

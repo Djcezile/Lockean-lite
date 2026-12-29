@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
@@ -381,6 +382,8 @@ def run_adaptive_session(client, creds, profile, journal, account, completed_thr
         if report:
             outcomes[report.status] = outcomes.get(report.status, 0) + 1
             print(f"PROFILE CYCLE: {report.status} | {report.reason}")
+            if report.proposal and (sizing := report.proposal.get("risk_sizing")):
+                print("PROFILE SPREAD RISK: " + json.dumps(sizing, sort_keys=True))
             if report.status == "SUBMISSION_UNCONFIRMED":
                 print("SESSION PAUSED: reconcile the previous unconfirmed paper submission before restarting.")
                 return 2

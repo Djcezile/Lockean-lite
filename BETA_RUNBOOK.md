@@ -89,3 +89,12 @@ Welcome visitors can open a prefilled GitHub issue for **Bug Report / Edge Case*
 The end-of-day flatten window starts five minutes before the scheduled close, normally 3:55 PM ET. A missing or stale executable quote, or an unavailable holdings read during an active protective or end-of-day close, raises an operator alert. Verify the remaining positions and any working close orders in Alpaca Paper. The runner keeps checking while the market is open. It uses fresh bounded limit pricing and can still leave positions open if the required evidence does not arrive before the bell.
 
 A change in signed holdings invalidates the proposed close size. The next poll must reconcile the remaining quantity and obtain a new approval before it can submit a smaller close. The private paper journal records deferred, bounded, and escalated checks with reason codes and available quantity bounds. These records exclude credentials and raw broker errors.
+
+
+## Dynamic option spread size
+
+The saved beta profile and web cycle start with a $150 stop-risk budget for a new SPY spread. Each contract reserves at least half its full debit, even if the configured stop is closer. A VIX close of 22 or higher, a choppy adaptive reading, or one confirmed stop reduces the budget. When high volatility and a stop both apply, the reductions multiply. Two confirmed stops halt new entries in option-capable profiles for the trading day. The dashboard counter reset does not restore this budget.
+
+The proposal's full debit still has to fit the configured loss ceiling and available buying power. Position, opening, and quality limits also apply. The profile spread risk log and decision journal show the requested size, sized and authorized quantities, effective stop-risk budget, and active reductions. The runner estimates realized daily P&L from broker equity change less intraday unrealized P&L and also caps headroom at the broker's marked daily P&L. Missing required broker evidence blocks an entry. This estimate does not separately reconcile cash transfers.
+
+The explicit profit-first launcher applies the same check with its existing $150 full-debit limit. Its tighter one-spread position and one-stop session limits still take precedence.

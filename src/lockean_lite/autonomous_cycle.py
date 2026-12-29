@@ -153,10 +153,9 @@ def run_autonomous_trade_cycle(
             ai_inference_requests=1,
         )
 
-    # Session portfolio capacity is counted in spread units. One autonomous
-    # decision may consume exactly one unit so a single recommendation cannot
-    # leap past the five-spread portfolio cap before the next Alpaca refresh.
-    if recommendation.contracts != 1:
+    # Legacy single-unit calls have no size reconstruction. A beta target
+    # enters the trusted sizing path before policy and Authority evaluation.
+    if beta_sizer is None and recommendation.contracts != 1:
         return AutonomousTradeCycleResult(
             status="REJECTED",
             reason="autonomous_contract_quantity_must_be_one",

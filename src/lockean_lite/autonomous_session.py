@@ -21,7 +21,7 @@ from lockean_lite.paper_portfolio_snapshot import (
 from lockean_lite.pending_entry_manager import maintain_pending_entry_orders
 from lockean_lite.portfolio_gate import evaluate_portfolio_entry
 from lockean_lite.position_exit_manager import run_paper_spread_exit_cycle
-from lockean_lite.production_runtime import run_live_production_autonomous_cycle
+from lockean_lite.production_runtime import ProfitFirstSpreadRisk, run_live_production_autonomous_cycle
 from lockean_lite.profitability_scorecard import (
     build_profitability_scorecard,
     render_profitability_scorecard,
@@ -1178,6 +1178,9 @@ def main(argv=None) -> int:
             agent_activity_mode=args.activity_mode,
             maximum_same_structure_units=args.maximum_same_structure_units,
             loss_loop_state=loss_loop_state,
+            **({"profit_first_risk": ProfitFirstSpreadRisk(
+                args.stop_loss_percent / 100, args.maximum_daily_loss, args.maximum_open_spreads,
+            )} if args.activity_mode == "profit_first" else {}),
             loss_loop_state_provider=lambda: loss_loop_state_provider(
                 datetime.now(timezone.utc)
             ),

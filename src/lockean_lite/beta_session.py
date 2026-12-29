@@ -50,7 +50,7 @@ from lockean_lite.market_evidence import MarketBar
 from lockean_lite.filled_spread_basis import recover_open_spread_entry_basis
 from lockean_lite.risk_policy import (
     ACTIVE_EQUITY_MINIMUM, CENT, MIN_BETA_OPTION_DEBIT, SAME_DIRECTION_STOP_COOLDOWN,
-    SessionEquity, positive_decimal, post_loss_cooldown_minutes, resolve_config_budgets,
+    DynamicSpreadRisk, SessionEquity, positive_decimal, post_loss_cooldown_minutes, resolve_config_budgets,
 )
 from lockean_lite.session_sync import bound_account
 from lockean_lite.trade_journal import (
@@ -149,6 +149,9 @@ _ACCOUNT_LOCKS = tuple(Lock() for _ in range(64))
 
 _HOLD_MESSAGES = {
     "portfolio_spread_limit_reached": "The account has reached its open or pending position cap.",
+    "dynamic_contract_limit_exceeded": "The spread is too large for the current risk budget.",
+    "dynamic_risk_evidence_unavailable": "The current risk budget could not be verified.",
+    "dynamic_trusted_debit_mismatch": "The spread price did not match the broker quotes.",
     "stop_loss_exit_pending": "New entries pause while a stop-loss exit is open.",
     "opening_option_entry_cooldown": "New option spreads are paused during the opening cooldown.",
     "bullish_intraday_put_block": "Bear put blocked because SPY is above its session VWAP and its 5-minute EMA is rising.",
@@ -644,16 +647,56 @@ def read_daily_stop_loss_status(
     return DailyStopLossStatus(len(filled_ids), pending)
 
 
+def read_dynamic_spread_risk(
+    trading, now, *, trusted_net_debit, stop_loss_pct, hard_proposal_max_loss_usd,
+    daily_loss_limit_usd, max_contracts_cap, elevated_volatility,
+):
+    # Deliberately ignore the UI reset cutoff. Dynamic throttles use all
+    # broker-confirmed stops in the trading day, including after a restart.
+    stops = read_daily_stop_loss_status(trading, now)
+    if stops.pending:
+        raise ValueError("stop_loss_exit_pending")
+    account = trading.get_account()
+    equity = positive_decimal(getattr(account, "equity", None))
+    previous = positive_decimal(getattr(account, "last_equity", None))
+    if equity is None or previous is None:
+        raise ValueError("dynamic_risk_evidence_unavailable")
+    positions = trading.get_all_positions()
+    if not isinstance(positions, (list, tuple)):
+        raise ValueError("dynamic_risk_evidence_unavailable")
+    intraday_unrealized = sum(
+        (Decimal(str(position.unrealized_intraday_pl)) for position in positions),
+        Decimal(0),
+    )
+    if not intraday_unrealized.is_finite():
+        raise ValueError("dynamic_risk_evidence_unavailable")
+    day_pnl = equity - previous
+    # Remove the intraday mark contribution to estimate realized P&L.
+    # Open losses may further restrict headroom but cannot expand it.
+    realized = min(day_pnl, day_pnl - intraday_unrealized)
+    return DynamicSpreadRisk(
+        trusted_net_debit=trusted_net_debit, stop_loss_pct=stop_loss_pct,
+        hard_proposal_max_loss_usd=hard_proposal_max_loss_usd, daily_loss_limit_usd=daily_loss_limit_usd,
+        max_contracts_cap=max_contracts_cap, confirmed_session_stops=stops.used,
+        daily_realized_pnl_usd=realized, elevated_volatility=elevated_volatility,
+    )
+
+
 def _reset_at_for_account(config, account):
     if config.stop_loss_reset_at is not None and config.stop_loss_reset_account == journal_id(account.id):
         return config.stop_loss_reset_at
     return None
 
 
-def _session_stop_loss_reason(trading_client, now: datetime, profile: ExecutionProfile, *, reset_at=None) -> str | None:
+def _session_stop_loss_reason(trading_client, now: datetime, profile: ExecutionProfile, *,
+                              reset_at=None, dynamic_spreads=False) -> str | None:
     state = read_daily_stop_loss_status(trading_client, now, reset_at=reset_at)
     if state.used >= profile.max_daily_stop_losses:
         return STOP_LOSS_HALT_REASON
+    if dynamic_spreads:
+        day_stops = state if reset_at is None else read_daily_stop_loss_status(trading_client, now)
+        if day_stops.used >= 2:
+            return STOP_LOSS_HALT_REASON
     if state.pending:
         return "stop_loss_exit_pending"
     return None
@@ -2920,7 +2963,7 @@ def _baseline_recommendation(
     maximum_allowed_loss: Decimal, strategy: StrategyConfig,
     ai_advisor=None, allow_short: bool = True, on_regime=None,
     instrument_mode="options_with_sh", quotes=None, force_sh=False, swing=False, spot=None,
-    select_fresh=None, quote_clock=None,
+    select_fresh=None, quote_clock=None, target_contracts=1,
 ) -> str:
     """Emit a local recommendation through the existing structured-provider contract."""
     evidence = read_spy_daily_evidence(
@@ -2976,7 +3019,7 @@ def _baseline_recommendation(
     return json.dumps({
         "decision": "TRADE", "symbol": "SPY", "expiration": expiration.isoformat(),
         "buy_strike": str(buy_leg.strike), "sell_strike": str(sell_leg.strike),
-        "contracts": 1, "option_type": kind,
+        "contracts": target_contracts, "option_type": kind,
         "rationale": rationale + f" A {kind} spread is available for evaluation.",
     })
 
@@ -3118,7 +3161,10 @@ def run_single_beta_cycle(
                 swing_spread_budget(account, proposal_limit, use_profile_budget=use_profile_budget)
                 if profile.pdt_limited else proposal_limit
             )
-            stop_reason = _session_stop_loss_reason(trading, clock_time, profile, reset_at=_reset_at_for_account(config, account))
+            stop_reason = _session_stop_loss_reason(
+                trading, clock_time, profile, reset_at=_reset_at_for_account(config, account),
+                dynamic_spreads=config.instrument_mode != "shares_only",
+            )
             if stop_reason:
                 return _hold(stop_reason)
             cancellation = _cancel_paper_entries(
@@ -3232,7 +3278,10 @@ def run_single_beta_cycle(
                 current = _read_execution_profile(config, current_account)
                 if current.pdt_limited != profile.pdt_limited:
                     return PortfolioEntryDecision(False, "execution_profile_changed")
-                stop_reason = _session_stop_loss_reason(trading, latest_time, current, reset_at=_reset_at_for_account(config, current_account))
+                stop_reason = _session_stop_loss_reason(
+                    trading, latest_time, current, reset_at=_reset_at_for_account(config, current_account),
+                    dynamic_spreads=not shares_only,
+                )
                 if stop_reason:
                     return PortfolioEntryDecision(False, stop_reason)
                 pdt = _pdt_gate(trading, config, latest_time)
@@ -3353,7 +3402,7 @@ def run_single_beta_cycle(
                 for leg in proposal.legs:
                     matches = [q for q in quotes if (q.underlying_symbol, q.option_type, q.expiration, q.strike)
                                == ("SPY", leg.option_type, leg.expiration, leg.strike)]
-                    if len(matches) != 1 or not _option_quote_is_two_sided(matches[0]):
+                    if len(matches) != 1 or matches[0].source != "alpaca" or not _option_quote_is_two_sided(matches[0]):
                         return "option_quote_invalid"
                     if not _fresh_option(matches[0].quote_timestamp, now):
                         return "option_quote_stale"
@@ -3372,8 +3421,42 @@ def run_single_beta_cycle(
                     raise OptionDiscoveryError("option_quote_stale")
                 return fresh
 
+            elevated_vix = True  # Missing volatility evidence never increases the budget.
+            sizing_audit = None
+            target_cap = min(5, config.max_position_cap)
+
+            def observe_vix(close):
+                nonlocal elevated_vix
+                vix = positive_decimal(close)
+                elevated_vix = vix is None or vix >= 22
+
+            def vertical_risk(proposal):
+                now = option_quote_clock()
+                if issue := quote_issue(proposal, now):
+                    raise ValueError(issue)
+                if now.astimezone(NEW_YORK).date() != today:
+                    raise ValueError("completed_session_mismatch")
+                buy = next(leg for leg in proposal.legs if leg.side == "buy")
+                sell = next(leg for leg in proposal.legs if leg.side == "sell")
+                buy_quote, sell_quote = (
+                    next(q for q in quotes if (q.underlying_symbol, q.option_type, q.expiration, q.strike)
+                         == ("SPY", leg.option_type, leg.expiration, leg.strike))
+                    for leg in (buy, sell)
+                )
+                debit = natural_entry_debit(buy_quote.ask_price, sell_quote.bid_price, abs(buy.strike - sell.strike))
+                risk = read_dynamic_spread_risk(
+                    trading, now, trusted_net_debit=debit, stop_loss_pct=profile.option_stop / 100,
+                    hard_proposal_max_loss_usd=option_limit, daily_loss_limit_usd=daily_loss,
+                    max_contracts_cap=target_cap,
+                    elevated_volatility=elevated_vix or bool(regime and regime.startswith("Regime: Choppy")),
+                )
+
+                if sizing_audit is not None:
+                    sizing_audit.update(risk.evaluate().budget_fields(risk.confirmed_session_stops))
+                return risk
+
             def size(proposal):
-                nonlocal sized, proposed
+                nonlocal sized, proposed, sizing_audit
                 proposed = _proposal_summary(proposal)
                 if issue := quote_issue(proposal):
                     raise ValueError(issue)
@@ -3420,7 +3503,22 @@ def run_single_beta_cycle(
                 candidate = replace(candidate, proposal_id=proposal.proposal_id)
                 if issue := quote_issue(candidate):
                     raise ValueError(issue)
-                sized = size_vertical(candidate, budget, remaining, swing=profile.pdt_limited)
+                terms = size_vertical(candidate, budget, remaining, swing=profile.pdt_limited)
+                risk = vertical_risk(terms)
+                sizing = risk.evaluate()
+                quantity = min(terms.contracts, proposal.contracts, sizing.quantity)
+                sizing_audit = {
+                    **sizing.budget_fields(risk.confirmed_session_stops),
+                    "proposed_contracts": proposal.contracts, "sized_contracts": quantity,
+                    "authorized_contracts": 0,
+                }
+                if not quantity:
+                    if risk.confirmed_session_stops >= 2:
+                        raise ValueError(STOP_LOSS_HALT_REASON)
+                    if "daily_loss_halt" in sizing.active_throttles:
+                        raise ValueError("daily_loss_limit_reached")
+                    raise ValueError("dynamic_contract_limit_exceeded")
+                sized = replace(terms, contracts=quantity)
                 return sized
 
             def check_inference():
@@ -3466,6 +3564,10 @@ def run_single_beta_cycle(
                     regime_source = "deterministic_adaptive"
 
             def spread_context(prompt):
+                prompt += (
+                    f"\nSuggest an integer target of 1 to {target_cap} contracts. "
+                    "The independent risk checks will determine the allowed quantity."
+                )
                 if not profile.pdt_limited:
                     return prompt + f"\nPrefer strikes near SPY and a natural debit of at least ${MIN_BETA_OPTION_DEBIT}."
                 return prompt + (
@@ -3548,7 +3650,7 @@ def run_single_beta_cycle(
                         instrument_mode=config.instrument_mode, quotes=quotes, force_sh=force_sh,
                         swing=profile.pdt_limited, spot=spot,
                         select_fresh=fresh_candidates if quotes and not no_options else None,
-                        quote_clock=option_quote_clock,
+                        quote_clock=option_quote_clock, target_contracts=target_cap,
                     )
             def recheck_spy_entry():
                 if sized is not None and _open_orders(trading):
@@ -3571,6 +3673,12 @@ def run_single_beta_cycle(
                         return PortfolioEntryDecision(False, "opening_option_entry_cooldown")
                     if snapshot.managed_spreads + sized.contracts > spread_cap:
                         return PortfolioEntryDecision(False, "portfolio_spread_limit_reached")
+                    try:
+                        risk = vertical_risk(sized)
+                        if risk.trusted_net_debit != sized.net_debit or sized.contracts > risk.evaluate().quantity:
+                            return PortfolioEntryDecision(False, "dynamic_contract_limit_exceeded")
+                    except Exception:
+                        return PortfolioEntryDecision(False, "dynamic_risk_evidence_unavailable")
                     if sized.strategy == "bear_put_spread":
                         reason = bear_put_trend_block(stock, now)
                         if reason:
@@ -3629,6 +3737,7 @@ def run_single_beta_cycle(
                         shares_only=shares_only, observe_quotes=remember_quotes,
                         allow_empty_chain=fallback and allow_short, option_quote_clock=option_quote_clock,
                         beta_pdt_swing=profile.pdt_limited, observe_spy_price=record_spy_price,
+                        vertical_risk_provider=vertical_risk, observe_vix=observe_vix,
                     ),
                     vix_history_source=ResilientVixHistorySource(fetcher=fetch_official_vix_history),
                 )
@@ -3670,6 +3779,11 @@ def run_single_beta_cycle(
             )
             authority_status = getattr(result, "authority_status", "NOT_REACHED")
             proof = getattr(result, "execution_proof", None) if result.status == "SUBMITTED" else None
+            proposal_details = _proposal_summary(sized) if sized is not None else proposed
+            if sizing_audit is not None:
+                if authority_status == "AUTHORIZED" and sized is not None:
+                    sizing_audit["authorized_contracts"] = sized.contracts
+                proposal_details = {**proposal_details, "risk_sizing": sizing_audit}
             return replace(
                 report,
                 authority_status=authority_status,
@@ -3681,7 +3795,7 @@ def run_single_beta_cycle(
                 ai_rationale=diagnostics.get("agent_rationale"),
                 regime=regime,
                 regime_source=regime_source,
-                proposal=_proposal_summary(sized) if sized is not None else proposed,
+                proposal=proposal_details,
             )
     except Exception as error:
         return replace(_error_report(error), regime=regime, regime_source=regime_source)

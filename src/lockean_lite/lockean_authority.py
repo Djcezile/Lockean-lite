@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
+from lockean_lite.risk_policy import DynamicSpreadRisk
 from lockean_lite.evidence_validation import ValidatedMarketEvidence
 from lockean_lite.proposal_fingerprint import fingerprint_trade_proposal
 
@@ -98,9 +99,11 @@ class LockeanAuthority:
        *, allow_beta_inverse_etf: bool = False, allow_beta_share_close: bool = False,
        beta_contract_cap: int | None = None, allow_beta_spy: bool = False,
        allow_vertical_close: bool = False, beta_pdt_swing: bool = False,
+       vertical_risk_provider=None,
    ):
        self.beta_contract_cap = beta_contract_cap
        self.beta_pdt_swing = beta_pdt_swing
+       self.vertical_risk_provider = vertical_risk_provider
        self.allow_beta_spy = allow_beta_spy
        self.allow_vertical_close = allow_vertical_close
        self.maximum_allowed_loss = maximum_allowed_loss
@@ -365,6 +368,20 @@ class LockeanAuthority:
                 reason="authorization_requirements_incomplete",
                 proposal_id=proposal.proposal_id,
             )
+
+        if self.vertical_risk_provider is not None:
+            try:
+                evidence = self.vertical_risk_provider(proposal)
+                if not isinstance(evidence, DynamicSpreadRisk):
+                    raise ValueError("invalid_dynamic_risk_evidence")
+                debit = Decimal(str(evidence.trusted_net_debit))
+                if debit != proposal.net_debit:
+                    return AuthorityDecision("REJECTED", "dynamic_trusted_debit_mismatch", proposal.proposal_id)
+                ceiling = evidence.evaluate().quantity
+            except Exception:
+                return AuthorityDecision("REJECTED", "dynamic_risk_evidence_unavailable", proposal.proposal_id)
+            if proposal.contracts > ceiling:
+                return AuthorityDecision("REJECTED", "dynamic_contract_limit_exceeded", proposal.proposal_id)
 
         return self._authorize(proposal)
 
