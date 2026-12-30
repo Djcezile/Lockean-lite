@@ -51,3 +51,7 @@ For historical exploration, supply --manifest and --manifest-sha256 using the ex
 SMA50/200, RSI-14 and Wilder-style ADX use completed intraday bars. VWAP resets daily. The 1, 3 and 7 calendar-day expirations are theoretical; contract listings and executable option quotes are outside this model. The sweep uses theoretical $2 spreads because a wider near-the-money spread can exceed the $150 premium cap even at one contract. The entry and exit model uses the next completed bar and charges spread crossing and fees on every closed trade. Both sizing modes share the study's two-stop and daily-loss halts. Drawdown includes intratrade liquidation marks after costs. Annualized Sharpe uses daily returns.
 
 Treat the ranking as exploratory. Below 30 trades the report flags insufficient sample, and even positive results above that threshold require separate out-of-sample confirmation.
+
+The historical CLI also accepts the Founder-approved flat SPY 1Min bars and VIX records wrappers by digest. The adapter interprets SPY timestamps as minute starts and uses the minute end for availability. It omits sessions with missing minutes or without a prior VIX close and exposes each exclusion in the reports. Option prices remain theoretical even with historical SPY and VIX inputs.
+
+The flat wrapper does not attest to early-closing schedules. Only contiguous full 09:30–16:00 ET sessions are evaluated. A VIX close from this wrapper is eligible only when its date appears in the approved SPY input, even if that SPY session was incomplete.

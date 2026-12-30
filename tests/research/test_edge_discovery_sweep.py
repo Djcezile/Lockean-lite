@@ -51,6 +51,10 @@ def test_local_vix_uses_prior_close_and_rejects_protected_dates(tmp_path):
     prior = {"date": "2026-01-02", "close": "19"}
     same_day = {"date": session.day.isoformat(), "close": "29"}
     assert read([prior, same_day])[session.day] == D(19)
+    evidence = {}
+    assert approved_vix(path, sha256(path.read_bytes()).hexdigest(), [session],
+                        allow_initial_missing=True, evidence=evidence, observed_spy_days={session.day}) == {}
+    assert evidence["vix_dates_without_spy_excluded"] == ["2026-01-02"]
     with pytest.raises(ValueError, match="pre-R&D"):
         read([prior, {"date": "2026-10-20", "close": "22"}])
 
@@ -68,9 +72,38 @@ def test_grid_has_matched_sizing_and_approved_dimensions():
 
 
 def test_next_bar_gap_prices_the_strike_fixed_at_signal_close():
-    from research.edge_discovery_sweep import _vertical_path
+    from research.edge_discovery_sweep import _signal_strike, _vertical_marks
 
     frames = synthetic_sessions(1)[0].frames[:2]
-    flat = _vertical_path(frames, [500, 500], 1, 1, 3, D(19))
-    gap = _vertical_path(frames, [500, 505], 1, 1, 3, D(19))
-    assert gap[0] > flat[0]
+    flat, gap = [500, 500], [500, 505]
+    strike = _signal_strike(flat, 1)
+    assert _signal_strike(gap, 1) == strike
+    assert _vertical_marks(frames, gap, strike, 1, 3, D(19))[1] > _vertical_marks(frames, flat, strike, 1, 3, D(19))[1]
+
+
+
+def test_founder_wrapper_uses_bar_end_and_skips_incomplete_sessions(tmp_path):
+    from datetime import date, timedelta
+    from hashlib import sha256
+    import json
+
+    from research.edge_discovery_sweep import load_historical_spy
+    from research.audit_baseline import NY
+    from datetime import datetime
+
+    opening = datetime(2024, 1, 3, 9, 30, tzinfo=NY)
+    bars = [
+        {"timestamp": (opening + timedelta(minutes=i)).isoformat(),
+         "open": 470, "high": 471, "low": 469, "close": 470, "volume": 100}
+        for i in range(390)
+    ]
+    bars.append({**bars[0], "timestamp": (opening + timedelta(days=1)).isoformat()})
+    path = tmp_path / "study_manifest.json"
+    raw = json.dumps({"symbol": "SPY", "timeframe": "1Min", "start_date": "2024-01-01",
+                      "end_date": "2026-10-19", "bars": bars, "bar_count": 391}).encode()
+    path.write_bytes(raw)
+    sessions, evidence = load_historical_spy(path, sha256(raw).hexdigest())
+    assert len(sessions) == 1
+    assert evidence["incomplete_sessions_excluded"] == ["2024-01-04"]
+    assert sessions[0].frames[0].at == opening + timedelta(minutes=1)
+    assert sessions[0].day == date(2024, 1, 3)
